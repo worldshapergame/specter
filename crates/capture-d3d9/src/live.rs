@@ -8,6 +8,7 @@ use ash::vk;
 use specter_core::game::{Drawing, Game};
 use specter_core::known::Known;
 use specter_core::say;
+use specter_core::scene::Lamp;
 use specter_core::view;
 use specter_render::{Captured, Gpu, Options, QueueLock, Renderer, Shot, Target, View};
 use std::ffi::c_void;
@@ -104,6 +105,8 @@ struct Job {
     shot: Shot,
     target: (u32, u32),
     haul: Haul,
+    lamps: Vec<Lamp>,
+    flickers: Vec<f32>,
 }
 
 /// DXVK's command thread is at the place in the game's frame where the picture goes.
@@ -134,6 +137,8 @@ unsafe extern "system" fn record(
                 drawn: &seen.drawn,
                 lasting: seen.lasting.as_deref(),
                 sky: seen.sky,
+                lamps: &job.lamps,
+                flickers: &job.flickers,
             };
             some.then(|| renderer.record(&job.shot, seen, Some(target)))
         })
@@ -641,7 +646,13 @@ impl Live {
                     *self.surface.insert(Com(made))
                 }
             };
-            let job = Job { shared: self.shared.clone(), shot, target: (width, height), haul };
+            let (mut lamps, mut flickers) = (Vec::new(), Vec::new());
+            if let Some(game) = &self.game {
+                game.lamps(&mut lamps);
+                game.flickers(&mut flickers);
+            }
+            let shared = self.shared.clone();
+            let job = Job { shared, shot, target: (width, height), haul, lamps, flickers };
             let job = Box::into_raw(Box::new(job));
             let result = std::mem::transmute::<*const c_void, Record>(hand_in)(
                 device.0,

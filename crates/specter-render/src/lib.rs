@@ -5,6 +5,7 @@ mod clock;
 mod geometry;
 mod gpu;
 mod kernel;
+mod light;
 mod moving;
 mod options;
 mod renderer;
@@ -13,7 +14,7 @@ mod textures;
 
 pub use gpu::{Device, Gpu, QueueLock};
 pub use moving::{Captured, Drawn, FOLDED, Shape};
-pub use options::Options;
+pub use options::{Light, Options};
 pub use renderer::{Game, Renderer, Shot, Target, View};
 pub use specter_vendor::reconstruction::Model;
 pub use store::{Finish, Shown, Still, Store};

@@ -67,6 +67,7 @@ impl Buffer {
     }
 }
 
+#[derive(Default)]
 pub struct Image {
     pub raw: vk::Image,
     pub view: vk::ImageView,
@@ -194,13 +195,38 @@ impl Gpu {
         mips: u32,
         usage: vk::ImageUsageFlags,
     ) -> Result<Image> {
-        // SAFETY: a plain two-dimensional image; its memory is bound before the view is made.
+        let kind = (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D);
+        self.any_image(name, kind, extent.into(), format, mips, usage)
+    }
+
+    /// An image with a depth.
+    pub fn volume(
+        &self,
+        name: &str,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Image> {
+        let kind = (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D);
+        self.any_image(name, kind, extent, format, 1, usage)
+    }
+
+    fn any_image(
+        &self,
+        name: &str,
+        (kind, view_kind): (vk::ImageType, vk::ImageViewType),
+        extent: vk::Extent3D,
+        format: vk::Format,
+        mips: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Image> {
+        // SAFETY: a plain image; its memory is bound before the view is made.
         unsafe {
             let raw = self.device.create_image(
                 &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
+                    .image_type(kind)
                     .format(format)
-                    .extent(extent.into())
+                    .extent(extent)
                     .mip_levels(mips)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
@@ -225,11 +251,12 @@ impl Gpu {
             let view = self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(raw)
-                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .view_type(view_kind)
                     .format(format)
                     .subresource_range(whole(mips)),
                 None,
             )?;
+            let extent = vk::Extent2D { width: extent.width, height: extent.height };
             Ok(Image { raw, view, extent, format, allocation: Some(allocation) })
         }
     }

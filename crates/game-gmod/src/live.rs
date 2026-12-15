@@ -1,9 +1,9 @@
 //! The running game, asked through the interfaces its own DLLs hand out to each other.
 
 use crate::files::Files;
-use crate::world;
+use crate::{lights, world};
 use specter_core::game::{Constants, Drawing, Game};
-use specter_core::scene::Scene;
+use specter_core::scene::{Lamp, Scene};
 use specter_core::{say, view, vtable};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
@@ -25,13 +25,13 @@ fn root() -> Option<PathBuf> {
 }
 
 /// An object one of the game's DLLs gives out by name.
-struct Interface(*mut c_void);
+pub struct Interface(*mut c_void);
 // SAFETY: the engine keeps these objects, at one place, until the process ends.
 unsafe impl Send for Interface {}
 // SAFETY: as above; only functions that read are called on them.
 unsafe impl Sync for Interface {}
 
-fn interface(module: &str, name: &CStr) -> Option<Interface> {
+pub fn interface(module: &str, name: &CStr) -> Option<Interface> {
     type Create = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
     let wide: Vec<u16> = module.encode_utf16().chain([0]).collect();
     // SAFETY: every engine DLL exports CreateInterface with this signature; it gives null for a name it does not know.
@@ -48,11 +48,23 @@ fn interface(module: &str, name: &CStr) -> Option<Interface> {
 }
 
 impl Interface {
+    /// One that another gave out.
+    ///
+    /// # Safety
+    /// The object lives for as long as this is used, and begins with the address of its function table.
+    pub unsafe fn at(object: *mut c_void) -> Self {
+        Interface(object)
+    }
+
+    pub fn object(&self) -> *mut c_void {
+        self.0
+    }
+
     /// A function of the object, by its place in the table.
     ///
     /// # Safety
     /// The table is that long, and `F` is the signature of the function there.
-    unsafe fn function<F: Copy>(&self, place: usize) -> F {
+    pub unsafe fn function<F: Copy>(&self, place: usize) -> F {
         // SAFETY: by the caller's word; a function's address is as large as `F`, a function pointer.
         unsafe {
             let table = *self.0.cast::<*const *const c_void>();
@@ -374,6 +386,8 @@ impl Game for Gmod {
         unsafe {
             type IsInGame = unsafe extern "C" fn(*mut c_void) -> bool;
             type GetLevelName = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+            // (projectors say where they are when they are made, and when they move)
+            lights::step_in();
             if !engine.function::<IsInGame>(IS_IN_GAME)(engine.0) {
                 return None;
             }
@@ -426,6 +440,14 @@ impl Game for Gmod {
             now if now == Drawing::Own as u8 => Drawing::Own,
             _ => Drawing::Usual,
         }
+    }
+
+    fn flickers(&self, into: &mut Vec<f32>) {
+        lights::flickers(into);
+    }
+
+    fn lamps(&self, into: &mut Vec<Lamp>) {
+        lights::lamps(&self.root, into);
     }
 
     fn scene(&self, place: &str) -> Result<Scene, Box<dyn std::error::Error + Send + Sync>> {

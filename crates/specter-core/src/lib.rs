@@ -5,6 +5,7 @@ pub mod home;
 pub mod known;
 pub mod log;
 pub mod scene;
+pub mod spectral;
 pub mod view;
 #[cfg(windows)]
 pub mod vtable;

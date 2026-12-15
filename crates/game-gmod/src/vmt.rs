@@ -129,7 +129,8 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         two_sided: on("$nocull"),
         color: std::array::from_fn(|i| one[i] * two[i]),
         alpha: number("$alpha").unwrap_or(1.0),
-        self_lit: on("$selfillum"),
+        // (a picture of its own for that is not read yet)
+        self_lit: on("$selfillum") && texture("$selfillummask").is_none(),
         unlit: shader.starts_with("unlit") || shader == "sky",
         invisible: on("$no_draw") || on("%compilenodraw"),
         shader,

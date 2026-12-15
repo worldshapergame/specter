@@ -90,10 +90,14 @@ pub struct Lamp {
     pub direction: [f32; 3],
     /// Cosines of a spot's inner and outer angle.
     pub cone: [f32; 2],
-    /// The engine's fall-off: constant, linear and square parts.
-    pub falloff: [f32; 3],
-    pub radius: f32,
+    /// The power the light falls by from the one to the other.
+    pub power: f32,
+    /// How strong it has to be, over its colour, to give off as much light in all when its light fades as real light does
+    /// and not by the engine's own fall-off.
+    pub strength: f32,
     pub style: i32,
+    /// In the small room that is drawn as the far surroundings.
+    pub in_sky: bool,
 }
 
 pub type Entity = Vec<(String, String)>;
@@ -182,6 +186,7 @@ struct Displacement {
 }
 
 struct Leaf {
+    solid: bool,
     area: i16,
     faces: (usize, usize),
 }
@@ -370,6 +375,95 @@ fn finish(parts: HashMap<usize, Part>) -> Vec<Part> {
     parts
 }
 
+/// The engine's tree of planes, which ends in leaves that are either solid or not.
+struct Tree<'a> {
+    planes: &'a [([f32; 3], f32)],
+    /// A plane and what lies before and behind it: another node, or a leaf.
+    nodes: &'a [(usize, [i32; 2])],
+    leaves: &'a [Leaf],
+}
+
+impl Tree<'_> {
+    fn leaf(&self, point: [f32; 3]) -> Option<&Leaf> {
+        let mut node = 0i32;
+        for _ in 0..=self.nodes.len() {
+            let Ok(number) = usize::try_from(node) else {
+                return self.leaves.get(!node as usize);
+            };
+            let (plane, children) = self.nodes.get(number)?;
+            let (normal, distance) = self.planes.get(*plane)?;
+            node = children[usize::from(dot(*normal, point) < *distance)];
+        }
+        None
+    }
+
+    /// How far it is from a place to the next wall, up to `most`.
+    fn open(&self, from: [f32; 3], along: [f32; 3], most: f32) -> f32 {
+        // Parts of the way still to be looked at, the nearest last
+        let mut waiting = vec![(0i32, 0.0, most)];
+        // (each node is come by once at most, in a tree that is one)
+        for _ in 0..=2 * self.nodes.len() {
+            let Some((node, start, end)) = waiting.pop() else { break };
+            let Ok(number) = usize::try_from(node) else {
+                if self.leaves.get(!node as usize).is_some_and(|leaf| leaf.solid) {
+                    return start;
+                }
+                continue;
+            };
+            let Some((plane, children)) = self.nodes.get(number) else { break };
+            let Some((normal, distance)) = self.planes.get(*plane) else { break };
+            let (here, speed) = (dot(*normal, from) - distance, dot(*normal, along));
+            let side = usize::from(here + speed * start < 0.0);
+            let meets = -here / speed;
+            if meets > start && meets < end {
+                waiting.push((children[1 - side], meets, end));
+                waiting.push((children[side], start, meets));
+            } else {
+                // (a start right on the plane belongs to where the way goes)
+                let middle = here + speed * (start + end) / 2.0;
+                waiting.push((children[usize::from(middle < 0.0)], start, end));
+            }
+        }
+        most
+    }
+
+    /// [`Lamp::strength`] of a lamp as the file has it.
+    fn strength(&self, r: Bytes) -> Result<f32> {
+        const WAYS: usize = 256;
+        const FURTHEST: f32 = 2048.0;
+        let (from, along) = (r.vec3(0)?, r.vec3(24)?);
+        let (inner, outer, power, radius) = (r.f32(48)?, r.f32(52)?, r.f32(56)?, r.f32(60)?);
+        let [constant, linear, square] = r.vec3(64)?;
+        if constant == 0.0 && linear == 0.0 {
+            return Ok(if square > 0.0 { 1.0 / square } else { 1.0 });
+        }
+        let furthest = if radius > 0.0 { radius.min(FURTHEST) } else { FURTHEST };
+        let (mut sum, mut weights) = (0.0, 0.0);
+        for number in 0..WAYS {
+            // (evenly over a ball, each turned on from the last by the golden angle)
+            let up = 1.0 - (2 * number + 1) as f32 / WAYS as f32;
+            let (sin, cos) = (number as f32 * 2.399_963).sin_cos();
+            let flat = (1.0 - up * up).sqrt();
+            let way = [flat * cos, flat * sin, up];
+            let weight = match r.i32(40)? {
+                1 => 1.0,
+                kind => {
+                    let ahead = dot(way, along);
+                    let part = (ahead - outer) / (inner - outer).max(1e-4);
+                    let part = if kind == 2 { part.clamp(0.0, 1.0) } else { 1.0 };
+                    ahead.max(0.0) * part.powf(if power > 0.0 { power } else { 1.0 })
+                }
+            };
+            if weight > 0.0 {
+                let d = self.open(from, way, furthest).max(1.0);
+                sum += weight * d * d / (constant + linear * d + square * d * d);
+                weights += weight;
+            }
+        }
+        Ok(if weights > 0.0 { sum / weights } else { 1.0 })
+    }
+}
+
 pub fn read(file: &[u8]) -> Result<Map> {
     let bytes = Bytes(file);
     if bytes.array(0)? != *b"VBSP" {
@@ -442,21 +536,11 @@ pub fn read(file: &[u8]) -> Result<Map> {
     let leaf_version = bytes.u32(8 + LEAVES * 16 + 8)?;
     let leaves = all(&lumps.get(LEAVES)?, if leaf_version == 0 { 56 } else { 32 }, |r| {
         let faces = (r.u16(20)? as usize, r.u16(22)? as usize);
-        Ok(Leaf { area: r.i16(6)? & 0x1FF, faces })
+        Ok(Leaf { solid: r.i32(0)? & 1 != 0, area: r.i16(6)? & 0x1FF, faces })
     })?;
     let nodes = all(&lumps.get(NODES)?, 32, |r| Ok((r.index(0)?, [r.i32(4)?, r.i32(8)?])))?;
-    let area_at = |point: [f32; 3]| -> Option<i16> {
-        let mut node = 0i32;
-        for _ in 0..=nodes.len() {
-            let Ok(number) = usize::try_from(node) else {
-                return leaves.get(!node as usize).map(|leaf| leaf.area);
-            };
-            let (plane, children) = nodes.get(number)?;
-            let (normal, distance) = build.planes.get(*plane)?;
-            node = children[usize::from(dot(*normal, point) < *distance)];
-        }
-        None
-    };
+    let tree = Tree { planes: &build.planes, nodes: &nodes, leaves: &leaves };
+    let area_at = |point: [f32; 3]| tree.leaf(point).map(|leaf| leaf.area);
     let camera = entities.iter().find(|e| value(e, "classname") == Some("sky_camera"));
     let sky_room = camera.and_then(|camera| {
         let scale = value(camera, "scale").and_then(|text| text.parse().ok()).unwrap_or(16.0);
@@ -526,13 +610,18 @@ pub fn read(file: &[u8]) -> Result<Map> {
             direction: r.vec3(24)?,
             style: r.i32(44)?,
             cone: [r.f32(48)?, r.f32(52)?],
-            radius: r.f32(60)?,
-            falloff: r.vec3(64)?,
+            power: r.f32(56)?,
+            strength: tree.strength(r)?,
+            in_sky: false,
         }))
     })?;
     let mut props = props(&lumps)?;
     for prop in &mut props {
         prop.in_sky = sky_area.is_some() && area_at(prop.origin) == sky_area;
+    }
+    let mut lamps: Vec<Lamp> = lamps.into_iter().flatten().collect();
+    for lamp in &mut lamps {
+        lamp.in_sky = sky_area.is_some() && area_at(lamp.origin) == sky_area;
     }
     let packed = lumps.get(FILES)?;
     let files = if packed.is_empty() { HashMap::new() } else { zip::read(Bytes(&packed))? };
@@ -545,7 +634,7 @@ pub fn read(file: &[u8]) -> Result<Map> {
         sky_parts,
         brushes,
         props,
-        lamps: lamps.into_iter().flatten().collect(),
+        lamps,
         files,
     })
 }
@@ -641,6 +730,22 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(vector(&all[0], "origin"), Some([1.0, -2.0, 3.5]));
         assert_eq!(value(&all[1], "a"), Some(""));
+    }
+
+    #[test]
+    fn ways_end_at_walls() {
+        // Open between x = -50 and x = 100
+        let planes = [([1.0, 0.0, 0.0], 100.0), ([1.0, 0.0, 0.0], -50.0)];
+        let nodes = [(0, [!0, 1]), (1, [!1, !0])];
+        let leaf = |solid| Leaf { solid, area: 0, faces: (0, 0) };
+        let leaves = [leaf(true), leaf(false)];
+        let tree = Tree { planes: &planes, nodes: &nodes, leaves: &leaves };
+        let open = |along| tree.open([0.0; 3], along, 1000.0);
+        assert_eq!(open([1.0, 0.0, 0.0]), 100.0);
+        assert_eq!(open([-1.0, 0.0, 0.0]), 50.0);
+        assert_eq!(open([0.0, 1.0, 0.0]), 1000.0);
+        assert_eq!(open([0.6, 0.8, 0.0]).round(), 167.0);
+        assert!(tree.leaf([200.0, 0.0, 0.0]).unwrap().solid);
     }
 
     #[test]

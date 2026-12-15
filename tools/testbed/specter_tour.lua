@@ -59,7 +59,9 @@ if SERVER then
     local placed = false
     net.Receive("specter_stop", function(_, ply)
         if not game.SinglePlayer() then return end
-        local pos, ang, weapon = net.ReadVector(), net.ReadAngle(), net.ReadString()
+        local s = plan.stops[net.ReadUInt(16)]
+        if not s then return end
+        local pos, ang = Vector(unpack(s.pos)), Angle(s.ang[1], s.ang[2], 0)
         if not placed then
             placed = true
             for _, thing in ipairs(plan.things or {}) do place(thing) end
@@ -70,7 +72,12 @@ if SERVER then
         ply:SetPos(pos - Vector(0, 0, 64))
         ply:SetEyeAngles(ang)
         ply:StripWeapons()
-        if weapon ~= "" then ply:Give(weapon) end
+        if s.weapon then ply:Give(s.weapon) end
+        if ply:FlashlightIsOn() ~= (s.flashlight or false) then ply:Flashlight(s.flashlight or false) end
+        -- Switches of the map's own, such as { "ColourRoomLights", "TurnOn" }
+        for _, switch in ipairs(s.switches or {}) do
+            for _, ent in ipairs(ents.FindByName(switch[1])) do ent:Fire(switch[2]) end
+        end
     end)
     return
 end
@@ -78,10 +85,49 @@ end
 local out = "specter/out/"
 local stop, frame, times, last, results, away = 0, 0, {}, 0, {}, false
 local origin, angles
+local thrown = {}
+
+-- A stop's own lights: `flare` is what muzzle flashes are, `projector` what lamps and flashlights are
+local function lights(of)
+    for _, old in ipairs(thrown) do old:Remove() end
+    thrown = {}
+    for _, light in ipairs(of) do
+        if light.kind == "projector" then
+            local one = ProjectedTexture()
+            one:SetTexture(light.texture or "effects/flashlight001")
+            one:SetPos(Vector(unpack(light.pos)))
+            one:SetAngles(Angle(light.ang[1], light.ang[2], 0))
+            one:SetFOV(light.fov or 90)
+            one:SetFarZ(light.far or 1000)
+            one:SetBrightness(light.brightness or 1)
+            one:SetColor(Color(unpack(light.color or { 255, 255, 255 })))
+            one:Update()
+            thrown[#thrown + 1] = one
+        end
+    end
+end
+
+hook.Add("Think", "specter_tour_flares", function()
+    local s = plan.stops[stop]
+    for number, light in ipairs(s and s.lights or {}) do
+        if light.kind == "flare" then
+            local one = DynamicLight(4000 + number)
+            if one then
+                one.pos = Vector(unpack(light.pos))
+                one.r, one.g, one.b = unpack(light.color or { 255, 255, 255 })
+                one.brightness = light.brightness or 1
+                one.size = light.size or 256
+                one.decay = 0
+                one.dietime = CurTime() + 0.5
+            end
+        end
+    end
+end)
 
 local function go(n)
     stop, frame, times = n, 0, {}
     local s = plan.stops[n]
+    lights(s and s.lights or {})
     if not s then
         file.Write(out .. "times.json", util.TableToJSON(results, true))
         file.Write(out .. "done.txt", "done")
@@ -90,9 +136,7 @@ local function go(n)
     end
     origin, angles = Vector(s.pos[1], s.pos[2], s.pos[3]), Angle(s.ang[1], s.ang[2], 0)
     net.Start("specter_stop")
-    net.WriteVector(origin)
-    net.WriteAngle(angles)
-    net.WriteString(s.weapon or "")
+    net.WriteUInt(n, 16)
     net.SendToServer()
 end
 
@@ -129,7 +173,9 @@ hook.Add("PostRender", "specter_tour", function()
         table.sort(times)
         local slow, count = 0, math.max(1, math.floor(#times / 100))
         for i = #times - count + 1, #times do slow = slow + times[i] end
-        results[#results + 1] = { name = s.name, mean_ms = sum / #times, slowest_1pct_ms = slow / count, away = away }
+        -- (the engine makes dark places brighter and bright ones darker by this much)
+        local exposure = render.GetToneMappingScaleLinear().x
+        results[#results + 1] = { name = s.name, mean_ms = sum / #times, slowest_1pct_ms = slow / count, away = away, exposure = exposure, hdr = render.GetHDREnabled() }
         file.Write(out .. s.name .. ".png", render.Capture({
             format = "png", x = 0, y = 0, w = ScrW(), h = ScrH(), alpha = false,
         }))
@@ -140,5 +186,6 @@ end)
 
 hook.Add("InitPostEntity", "specter_tour", function()
     file.CreateDir("specter/out")
+    for _, command in ipairs(plan.console or {}) do LocalPlayer():ConCommand(command) end
     timer.Simple(plan.wait or 5, function() go(1) end)
 end)

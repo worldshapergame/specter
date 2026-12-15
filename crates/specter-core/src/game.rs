@@ -1,7 +1,7 @@
 //! What Specter asks of a game it knows. Without an adapter there is none of this, and everything has to be learnt from
 //! the game's draws alone.
 
-use crate::scene::Scene;
+use crate::scene::{Lamp, Scene};
 
 /// Where a game keeps what among its shaders' constants.
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +49,17 @@ pub trait Game: Send + Sync {
     /// What the game is drawing now. Asked at each draw.
     fn drawing(&self) -> Drawing {
         Drawing::Usual
+    }
+
+    /// How bright the lamps are now that follow each of the game's flickers, 1 being their own strength.
+    fn flickers(&self, into: &mut Vec<f32>) {
+        let _ = into;
+    }
+
+    /// The lamps that come, go and move. One that stays from frame to frame keeps its place in the list; a place where
+    /// there is none now has no strength.
+    fn lamps(&self, into: &mut Vec<Lamp>) {
+        let _ = into;
     }
 
     /// Everything about a place that stands still. Slow: for a thread of its own.

@@ -5,13 +5,15 @@ use crate::clock::{Clock, Times};
 use crate::geometry::{Placed, Top};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
 use crate::kernel::Kernel;
+use crate::light::{GpuLamp, Lamps};
 use crate::moving::{Around, Drawn, Makers, Moving, Trail};
 use crate::store::{Shown, Still, Store};
-use crate::{Error, Options, Result};
+use crate::{Error, Light, Options, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
-use specter_core::scene::Camera;
+use specter_core::scene::{Beam, Camera, Lamp};
+use specter_core::spectral::Bands;
 use specter_vendor::reconstruction::Inputs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,11 +21,13 @@ use std::time::{Duration, Instant};
 /// What the picture shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
-    /// The surfaces' own colour, without light.
+    /// What the eye sees.
     Color,
     Normal,
     /// A colour for each material.
     Material,
+    /// The surfaces' own colour, without light.
+    Plain,
 }
 
 /// A camera as the kernels read it: to the right and upwards as long as the tangents of half the picture.
@@ -69,6 +73,32 @@ struct Frame {
     /// Not 0: the picture is taken from what was cleaned.
     cleaned: u32,
     number: u32,
+    seen: u64,
+    state: u64,
+    sum: u64,
+    summed: u32,
+    flags: u32,
+    lamps: u64,
+    lamp_count: u32,
+    sky_strength: f32,
+    sun: Bands,
+    sun_towards: [f32; 3],
+    sun_radius: f32,
+    sky_plain: Bands,
+}
+
+/// For `Frame::flags`.
+const CLOSED: u32 = 1;
+
+/// `Seen` in shaders/scene.slang: so many bytes for each pixel traced.
+const SEEN: u64 = 32;
+/// And what the slow way adds up there.
+const SUM: u64 = 16;
+/// `State` there, with room to grow.
+const STATE: u64 = 256;
+
+fn brightness([red, green, blue]: [f32; 3]) -> f32 {
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
 }
 
 /// A number below 1 that no earlier one is close to, for each number from 1: Halton's.
@@ -114,6 +144,10 @@ pub struct Game<'a> {
     pub lasting: Option<&'a [Drawn]>,
     /// What it draws behind everything, all round: six pictures in one, as `skyAt` in shaders/scene.slang wants them.
     pub sky: Option<Shown>,
+    /// The lamps that come, go and move.
+    pub lamps: &'a [Lamp],
+    /// How bright the lamps are that follow each of the game's flickers; 1 for those it does not say.
+    pub flickers: &'a [f32],
 }
 
 /// How many frames may be on their way at once; DXVK lets three wait.
@@ -130,6 +164,7 @@ struct Slot {
     clock: Clock,
     top: Top,
     moving: Moving,
+    lamps: Lamps,
     held: Held,
     /// Which frame it was used for last; 0: none.
     frame: u32,
@@ -140,6 +175,18 @@ struct Traced {
     /// The light, what comes back evenly, what as from a mirror, the normal and roughness, the depth, the motion.
     images: [Image; 6],
     fresh: bool,
+    /// What light falls on in each pixel.
+    seen: Buffer,
+    /// For the slow way, what it has come to so far.
+    sum: Option<Buffer>,
+}
+
+impl Traced {
+    fn retire(self, held: &mut Held) {
+        held.images.extend(self.images);
+        held.buffers.push(self.seen);
+        held.buffers.extend(self.sum);
+    }
 }
 
 const TRACED: [(&str, vk::Format); 6] = [
@@ -150,6 +197,8 @@ const TRACED: [(&str, vk::Format); 6] = [
     ("depth", vk::Format::R32_SFLOAT),
     ("motion", vk::Format::R16G16_SFLOAT),
 ];
+/// Where the table of what surfaces give back is bound, with its sampler behind it.
+const SURFACES: u32 = 10;
 const CLEAN: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 /// The last frame's, for the next one.
@@ -164,8 +213,16 @@ pub struct Renderer {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
+    sky: Kernel,
     primary: Kernel,
+    light: Kernel,
+    truth: Kernel,
     finish: Kernel,
+    /// What the card keeps for itself from frame to frame.
+    state: Buffer,
+    /// How many pictures the slow way has added up, and how the last one was taken.
+    summed: (u32, Option<Camera>),
+    summed_lamps: Vec<u8>,
     makers: Makers,
     cleaner: Cleaner,
     slots: Vec<Slot>,
@@ -201,6 +258,8 @@ impl Renderer {
         let mut kinds =
             vec![vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, vk::DescriptorType::SAMPLER];
         kinds.resize(2 + 1 + TRACED.len() + 1, vk::DescriptorType::STORAGE_IMAGE);
+        kinds.extend([vk::DescriptorType::SAMPLED_IMAGE; 2]);
+        kinds.push(vk::DescriptorType::SAMPLER);
         let bindings: Vec<_> = (0..)
             .zip(&kinds)
             .map(|(number, kind)| {
@@ -228,6 +287,7 @@ impl Renderer {
             )?;
             let size = |ty: &_| vk::DescriptorPoolSize { ty: *ty, descriptor_count: SLOTS as u32 };
             let sizes: Vec<_> = kinds.iter().map(size).collect();
+            const { assert!(2 + 1 + TRACED.len() + 1 == SURFACES as usize) };
             let pool = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default().max_sets(SLOTS as u32).pool_sizes(&sizes),
                 None,
@@ -237,8 +297,14 @@ impl Renderer {
                     .descriptor_pool(pool)
                     .set_layouts(&[set_layout; SLOTS]),
             )?;
+            let sky = include_bytes!(concat!(env!("OUT_DIR"), "/sky.spv"));
+            let sky = Kernel::new(device, layout, sky)?;
             let primary = include_bytes!(concat!(env!("OUT_DIR"), "/primary.spv"));
             let primary = Kernel::new(device, layout, primary)?;
+            let light = include_bytes!(concat!(env!("OUT_DIR"), "/light.spv"));
+            let light = Kernel::new(device, layout, light)?;
+            let truth = include_bytes!(concat!(env!("OUT_DIR"), "/truth.spv"));
+            let truth = Kernel::new(device, layout, truth)?;
             let finish = include_bytes!(concat!(env!("OUT_DIR"), "/finish.spv"));
             let finish = Kernel::new(device, layout, finish)?;
             let vertices = include_bytes!(concat!(env!("OUT_DIR"), "/moving_vertices.spv"));
@@ -250,24 +316,49 @@ impl Renderer {
             };
             let mut slots = Vec::new();
             for set in sets {
-                let samplers = [vk::DescriptorImageInfo::default().sampler(store.sampler)];
-                let write = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(&samplers);
-                device.update_descriptor_sets(&[write], &[]);
+                let image = |image: &Image| {
+                    [vk::DescriptorImageInfo::default()
+                        .image_view(image.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
+                };
+                let sampler = |one| [vk::DescriptorImageInfo::default().sampler(one)];
+                let infos = [
+                    (1, sampler(store.sampler)),
+                    (SURFACES, image(&store.surfaces[0])),
+                    (SURFACES + 1, image(&store.surfaces[1])),
+                    (SURFACES + 2, sampler(store.within)),
+                ];
+                let writes = infos.each_ref().map(|(binding, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(*binding)
+                        .descriptor_type(kinds[*binding as usize])
+                        .image_info(info)
+                });
+                device.update_descriptor_sets(&writes, &[]);
                 slots.push(Slot::new(gpu, set)?);
             }
             let usage = vk::BufferUsageFlags::TRANSFER_DST;
             let mut finished = gpu.buffer("finished", 4, usage, MemoryLocation::GpuToCpu)?;
             finished.bytes().ok_or_else(|| Error("memory the CPU cannot reach".into()))?.fill(0);
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+            let state = gpu.buffer("state", STATE, usage, MemoryLocation::GpuOnly)?;
+            gpu.once(|work| {
+                device.cmd_fill_buffer(work.commands, state.raw, 0, vk::WHOLE_SIZE, 0);
+                Ok(())
+            })?;
             Ok(Renderer {
                 set_layout,
                 layout,
                 pool,
+                sky,
                 primary,
+                light,
+                truth,
                 finish,
+                state,
+                summed: (0, None),
+                summed_lamps: Vec::new(),
                 makers,
                 cleaner,
                 options,
@@ -302,6 +393,7 @@ impl Renderer {
             old.retire(&mut self.leaving);
         }
         self.before = None;
+        self.summed = (0, None);
         // What stays does so in its own place only
         self.lasting.retire(&mut self.leaving);
         self.lasting_placed.clear();
@@ -369,7 +461,9 @@ impl Renderer {
     fn make_images(&mut self, traced: [u32; 2], shown: [u32; 2], cleaned: bool) -> Result<()> {
         let gpu = &self.store.gpu;
         let of = |[width, height]: [u32; 2]| vk::Extent2D { width, height };
-        let both = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+        let both = vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC;
         if self.picture.as_ref().is_none_or(|picture| picture.extent != of(shown)) {
             self.leaving.images.extend(self.picture.take());
             let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
@@ -377,7 +471,17 @@ impl Renderer {
             self.picture = Some(gpu.image("picture", of(shown), format, 1, usage)?);
         }
         if self.traced.as_ref().is_none_or(|old| old.images[0].extent != of(traced)) {
-            self.leaving.images.extend(self.traced.take().into_iter().flat_map(|old| old.images));
+            if let Some(old) = self.traced.take() {
+                old.retire(&mut self.leaving);
+            }
+            self.summed.0 = 0;
+            let pixels = u64::from(traced[0]) * u64::from(traced[1]);
+            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let buffer =
+                |name, size| gpu.buffer(name, pixels * size, storage, MemoryLocation::GpuOnly);
+            let seen = buffer("seen", SEEN)?;
+            let slow = self.options.light == Light::Truth;
+            let sum = slow.then(|| buffer("sum", SUM)).transpose()?;
             let mut images = Vec::new();
             for (name, format) in TRACED {
                 match gpu.image(name, of(traced), format, 1, both) {
@@ -389,15 +493,14 @@ impl Renderer {
                 }
             }
             if let Ok(images) = images.try_into() {
-                self.traced = Some(Traced { images, fresh: true });
+                self.traced = Some(Traced { images, fresh: true, seen, sum });
             }
         }
         // (without a cleaner there is still something to name in its place, as small as can be)
         let size = of(if cleaned { shown } else { [1, 1] });
         if self.clean.as_ref().is_none_or(|(clean, _)| clean.extent != size) {
             self.leaving.images.extend(self.clean.take().map(|(clean, _)| clean));
-            let usage =
-                both | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            let usage = both | vk::ImageUsageFlags::TRANSFER_DST;
             self.clean = Some((gpu.image("clean", size, CLEAN, 1, usage)?, true));
         }
         Ok(())
@@ -438,6 +541,10 @@ impl Renderer {
         let cleaned = shot.view == View::Color && self.cleaner.ready();
         let traced = if cleaned { self.options.traced(shown) } else { shown };
         self.make_images(traced, shown, cleaned)?;
+        if self.summed.1 != Some(shot.camera) {
+            self.summed = (0, Some(shot.camera));
+        }
+        self.summed.0 += 1;
         let cut = self.cut(&shot.camera);
         let store = self.store.clone();
         let gpu = &store.gpu;
@@ -480,6 +587,31 @@ impl Renderer {
             moving.extend_from_slice(&self.lasting_placed);
             let sky = game.sky.map(|sky| store.name_sky(at as u32, sky)).transpose()?;
             let (top, instances) = slot.top.build(&mut work, (placed, still_number), &moving)?;
+            let lights = self.still.as_ref().map(|still| &still.lights);
+            let flicker = |style: u32| game.flickers.get(style as usize).copied().unwrap_or(1.0);
+            let of_map = lights.map_or(&[][..], |lights| &lights.lamps);
+            let lamps = of_map.iter().map(|(lamp, style)| lamp.dimmed(flicker(*style)));
+            let mut work = Work { gpu, commands, held: &mut slot.held };
+            let mut moving = Vec::with_capacity(game.lamps.len());
+            for lamp in game.lamps {
+                let picture = match &lamp.beam {
+                    Beam::Picture { picture: Some(picture), .. } => {
+                        store.picture(&mut work, picture)
+                    }
+                    _ => None,
+                };
+                moving.push(GpuLamp::new(lamp, picture).dimmed(flicker(lamp.style)));
+            }
+            let (lamps, lamp_count) = slot.lamps.write(&mut work, lamps.chain(moving))?;
+            if images.sum.is_some() {
+                let now: &[u8] = bytemuck::cast_slice(slot.lamps.list());
+                if self.summed_lamps != now {
+                    self.summed_lamps = now.to_vec();
+                    self.summed.0 = 1;
+                }
+            }
+            let sun = lights.and_then(|lights| lights.sun.as_ref());
+            let sky_light = lights.and_then(|lights| lights.sky.as_ref());
             slot.clock.part(gpu, commands, "scene");
 
             let camera = &shot.camera;
@@ -499,6 +631,22 @@ impl Renderer {
                 view: shot.view as u32,
                 cleaned: 0,
                 number,
+                seen: images.seen.address,
+                state: self.state.address,
+                sum: images.sum.as_ref().map_or(0, |sum| sum.address),
+                summed: self.summed.0,
+                flags: if lights.is_some_and(|lights| lights.closed) { CLOSED } else { 0 },
+                lamps,
+                lamp_count,
+                // (without a word on it, the sky is as bright as its picture)
+                sky_strength: sky_light.map_or(0.0, |(color, _)| brightness(*color)),
+                sun: sun.map_or([0.0; 8], |(sun, bands)| {
+                    let now = flicker(sun.style);
+                    bands.map(|band| band * now)
+                }),
+                sun_towards: sun.map_or([0.0, 0.0, 1.0], |(sun, _)| sun.towards),
+                sun_radius: sun.map_or(0.0, |(sun, _)| sun.radius),
+                sky_plain: sky_light.map_or([0.0; 8], |(_, bands)| *bands),
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -550,8 +698,20 @@ impl Renderer {
                 device.cmd_dispatch(commands, width.div_ceil(8), height.div_ceil(8), 1);
                 gpu::full_barrier(device, commands);
             };
-            run(&self.primary, traced);
-            slot.clock.part(gpu, commands, "first");
+            if sky.is_some() {
+                run(&self.sky, [1, 1]);
+            }
+            if images.sum.is_some() && shot.view == View::Color {
+                run(&self.truth, traced);
+                slot.clock.part(gpu, commands, "truth");
+            } else {
+                run(&self.primary, traced);
+                slot.clock.part(gpu, commands, "first");
+                if shot.view == View::Color {
+                    run(&self.light, traced);
+                    slot.clock.part(gpu, commands, "light");
+                }
+            }
             if cleaned {
                 let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 gpu::transitions(device, commands, &list, general, read);
@@ -609,22 +769,53 @@ impl Renderer {
         let work = vk::SubmitInfo::default().command_buffers(&commands);
         self.store.gpu.submit(&work, vk::Fence::null())?;
         self.wait(self.frame)?;
-        let gpu = &self.store.gpu;
         let Some(picture) = &self.picture else { return Err(Error("no picture".into())) };
-        let size = u64::from(picture.extent.width) * u64::from(picture.extent.height) * 4;
+        self.bring_back(picture, 4)
+    }
+
+    /// The light of the last picture before it is made fit for a screen, with its width: red, green, blue and one more
+    /// for each pixel. For tests.
+    pub fn light(&self) -> Result<(u32, Vec<[f32; 4]>)> {
+        let traced = self.traced.as_ref().map(|traced| &traced.images[0]);
+        let clean = self.clean.as_ref().map(|(clean, _)| clean);
+        let image = clean.filter(|clean| clean.extent.width > 1).or(traced);
+        let image = image.ok_or_else(|| Error("no picture".into()))?;
+        let bytes = self.bring_back(image, 8)?;
+        let whole = |half: &[u8; 2]| {
+            let half = u16::from_le_bytes(*half);
+            let (power, rest) = (i32::from(half >> 10 & 31), f32::from(half & 1023));
+            let size = match power {
+                0 => rest * 2f32.powi(-24),
+                31 => f32::INFINITY,
+                _ => (1.0 + rest / 1024.0) * 2f32.powi(power - 15),
+            };
+            if half >> 15 == 1 { -size } else { size }
+        };
+        let pixels = bytes.as_chunks::<8>().0.iter();
+        let pixels = pixels.map(|pixel| {
+            let halves = pixel.as_chunks::<2>().0;
+            std::array::from_fn(|i| whole(&halves[i]))
+        });
+        Ok((image.extent.width, pixels.collect()))
+    }
+
+    /// The bytes of an image in the general layout, `each` for a pixel.
+    fn bring_back(&self, image: &Image, each: u64) -> Result<Vec<u8>> {
+        let gpu = &self.store.gpu;
+        let size = u64::from(image.extent.width) * u64::from(image.extent.height) * each;
         let usage = vk::BufferUsageFlags::TRANSFER_DST;
         let mut back = gpu.buffer("picture back", size, usage, MemoryLocation::GpuToCpu)?;
         gpu.once(|work| {
             let copy = vk::BufferImageCopy::default()
                 .image_subresource(LAYERS)
-                .image_extent(picture.extent.into());
+                .image_extent(image.extent.into());
             let general = vk::ImageLayout::GENERAL;
             gpu::full_barrier(&gpu.device, work.commands);
             // SAFETY: the buffer holds the whole picture, and both live until `once` returns.
             unsafe {
                 gpu.device.cmd_copy_image_to_buffer(
                     work.commands,
-                    picture.raw,
+                    image.raw,
                     general,
                     back.raw,
                     &[copy],
@@ -696,6 +887,7 @@ impl Slot {
                 clock,
                 top: Top::default(),
                 moving: Moving::default(),
+                lamps: Lamps::default(),
                 held: Held::default(),
                 frame: 0,
             })
@@ -712,7 +904,9 @@ impl Drop for Renderer {
         }
         self.show(None);
         self.leaving.images.extend(self.picture.take());
-        self.leaving.images.extend(self.traced.take().into_iter().flat_map(|traced| traced.images));
+        if let Some(traced) = self.traced.take() {
+            traced.retire(&mut self.leaving);
+        }
         self.leaving.images.extend(self.clean.take().map(|(clean, _)| clean));
         let store = self.store.clone();
         let gpu = &store.gpu;
@@ -721,6 +915,7 @@ impl Drop for Renderer {
             slot.top.retire(&mut slot.held);
             slot.moving.retire(&mut slot.held);
             slot.held.buffers.push(slot.numbers);
+            slot.held.buffers.extend(slot.lamps.retire());
             store.free(&mut slot.held);
             // SAFETY: the card is done with every frame.
             unsafe {
@@ -729,10 +924,12 @@ impl Drop for Renderer {
             slot.clock.free(gpu);
         }
         gpu.free(std::mem::take(&mut self.finished));
+        gpu.free(std::mem::take(&mut self.state));
         // SAFETY: as above; nothing made here is used after this.
         unsafe {
             let device = &gpu.device;
-            let kernels = [&self.primary, &self.finish].map(|kernel| kernel.pipeline);
+            let kernels = [&self.sky, &self.primary, &self.light, &self.truth, &self.finish];
+            let kernels = kernels.map(|kernel| kernel.pipeline);
             for pipeline in kernels.into_iter().chain([self.makers.vertices, self.makers.triangles])
             {
                 device.destroy_pipeline(pipeline, None);

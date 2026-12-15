@@ -1,4 +1,5 @@
-// The scene as the kernels see it. The records match specter-render's geometry.rs and renderer.rs.
+// The scene as the kernels see it. The records match specter-render's geometry.rs, light.rs and renderer.rs.
+import spectral;
 
 struct Vertex
 {
@@ -82,6 +83,39 @@ struct Eye
     }
 };
 
+struct Lamp
+{
+    float3 place;
+    float radius;
+    Bands strength; // what falls on a surface facing it one unit away
+    float3 along;   // the middle of where it shines to
+    float power;    // 0: it shines all round
+    float inner;    // cosines of where its light begins to get less, and where it ends
+    float outer;
+    uint far;       // it lights the surroundings, and nothing else
+    float holder;   // nothing this near stops its light
+    float3 right;   // how far to the right and up of a picture's middle a way goes, 1 being its edge
+    int picture;
+    float3 up;
+    uint throws;    // not 0: it throws that picture
+};
+
+// What light falls on in a pixel of the traced picture.
+struct Seen
+{
+    float3 place;
+    uint flat;
+    uint2 color; // how much of the light that falls there comes to the eye, of each wavelength; all 0: nothing does
+    uint normal;
+    uint layer;  // LAYER_ it belongs to
+};
+
+// What the card keeps from frame to frame, for itself.
+struct State
+{
+    float skyMean; // the brightness of what the picture of the sky sends down
+};
+
 struct Frame
 {
     Eye eye;
@@ -97,16 +131,33 @@ struct Frame
     uint view;
     uint cleaned;
     uint number;
+    Seen* seen;
+    State* state;
+    float4* sum;    // for the slow way: the light of all pictures so far
+    uint summed;    // and how many those are, with this one
+    uint flags;
+    Lamp* lamps;
+    uint lampCount;
+    float skyStrength; // the brightness of what the sky sends down; its picture is made to fit that, if it is not 0
+    Bands sun;      // what falls on a surface facing it
+    float3 sunTowards;
+    float sunRadius;
+    Bands skyPlain; // the sky's light, where there is no picture of it
 };
+
+// The scene says where the world ends in sky: light comes from nowhere else.
+static const uint FRAME_CLOSED = 1;
 
 static const uint VIEW_COLOR = 0;
 static const uint VIEW_NORMAL = 1;
 static const uint VIEW_MATERIAL = 2;
+static const uint VIEW_PLAIN = 3; // colours without light
 
 static const uint LAYER_WORLD = 1;
 static const uint LAYER_FAR = 2;
 static const uint LAYER_HELD = 4;
 static const uint LAYER_OWN = 8; // only for rays that do not come straight from the eye
+static const uint LAYER_OPENING = 16; // where the world ends in sky
 
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure scene;
 [[vk::binding(1, 0)]] SamplerState smooth;
@@ -144,6 +195,15 @@ struct Surface
     uint material;
     float texelSpread; // texture widths crossed by one unit of length along the surface
 };
+
+uint packDirection(float3 n)
+{
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-20);
+    if (n.z < 0)
+        n.xy = (1 - abs(n.yx)) * select(n.xy >= 0, 1.0, -1.0);
+    int2 both = int2(round(clamp(n.xy, -1.0, 1.0) * 32767));
+    return uint(both.x & 0xffff) | uint(both.y) << 16;
+}
 
 float3 toLight(float3 c)
 {

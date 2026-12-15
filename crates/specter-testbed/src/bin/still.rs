@@ -1,8 +1,11 @@
 //! Draws places of a Garry's Mod map without the game, from the same list of stops the test tour uses:
-//! `still <game folder> <map> <stops.json> <out folder> [color|normal|material] [WxH] [frames] [degrees]`
+//! `still <game folder> <map> <stops.json> <out folder> [color|plain|normal|material] [WxH] [frames] [degrees]`
 //!
 //! Each place is drawn that many times over, from a camera that turns by so much with each frame and ends where the stop
 //! is, so that what is put together from many frames can be seen at rest and in motion.
+//!
+//! With `SPECTER_SUM=1` the light of all frames but the first quarter is also averaged, and written beside the picture as
+//! `<name>.light`: width and height, then three numbers for each pixel. tools/testbed/same_light.py compares such files.
 
 use game_gmod::{files::Files, world};
 use specter_render::{Gpu, Options, Renderer, Shot, View};
@@ -15,22 +18,26 @@ struct Stop {
     angles: [f32; 3],
 }
 
-/// The tour's stops: names, places and angles picked out of its JSON, which is ours and simple.
+/// The tour's stops: names, places and angles picked out of its JSON, which is ours and simple. A stop's place and angles
+/// are said before all else that has such.
 fn stops(text: &str) -> Vec<Stop> {
+    let text = text.split_once("\"stops\"").map_or(text, |(_, stops)| stops);
     let plain: String = text.chars().map(|c| if ":,[]".contains(c) { ' ' } else { c }).collect();
     let mut words = plain.split_whitespace().map(|word| word.trim_matches(['{', '}', '"']));
-    let mut all = Vec::new();
+    let mut all: Vec<Stop> = Vec::new();
+    let (mut placed, mut turned) = (false, false);
     while let Some(word) = words.next() {
         let mut number = || words.next().and_then(|word| word.parse().ok()).unwrap_or(0.0);
         match word {
             "pos" => {
-                if let Some(stop) = all.last_mut() {
-                    let stop: &mut Stop = stop;
+                if let Some(stop) = all.last_mut().filter(|_| !std::mem::replace(&mut placed, true))
+                {
                     stop.position = [number(), number(), number()];
                 }
             }
             "ang" => {
-                if let Some(stop) = all.last_mut() {
+                if let Some(stop) = all.last_mut().filter(|_| !std::mem::replace(&mut turned, true))
+                {
                     stop.angles = [number(), number(), 0.0];
                 }
             }
@@ -39,6 +46,7 @@ fn stops(text: &str) -> Vec<Stop> {
         if word == "name" {
             let name = words.next().unwrap_or_default().to_owned();
             all.push(Stop { name, position: [0.0; 3], angles: [0.0; 3] });
+            (placed, turned) = (false, false);
         }
     }
     all
@@ -52,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(usage.into());
     };
     let view = match rest.first().map(String::as_str) {
+        Some("plain") => View::Plain,
         Some("normal") => View::Normal,
         Some("material") => View::Material,
         _ => View::Color,
@@ -76,8 +85,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scene = renderer.store().load(&scene)?;
     renderer.show(Some(scene));
     println!("scene on the card in {:?}", start.elapsed());
+    let sum = std::env::var_os("SPECTER_SUM").is_some();
     for stop in stops(&std::fs::read_to_string(list)?) {
         let mut picture = Vec::new();
+        let (mut wide, mut added, mut light) = (0, 0.0, Vec::new());
         for left in (0..frames.max(1)).rev() {
             let [down, across, roll] = stop.angles;
             let angles = [down, across - degrees * left as f32, roll];
@@ -87,6 +98,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if left == frames / 2 && frames > 2 {
                 renderer.card_times();
             }
+            if sum && frames - left > frames / 4 {
+                let (width, one) = renderer.light()?;
+                (wide, added) = (width, added + 1.0);
+                light.resize(one.len(), [0.0; 3]);
+                for (all, one) in light.iter_mut().zip(one) {
+                    *all = std::array::from_fn(|i| all[i] + one[i]);
+                }
+            }
         }
         let (_, parts) = renderer.card_times();
         let all: f32 = parts.iter().map(|(_, time)| time).sum();
@@ -94,6 +113,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}: {all:.3} ms on the card: {}", stop.name, parts.join(", "));
         let path = Path::new(out).join(format!("{}.png", stop.name));
         specter_testbed::save_png(&path, width, height, &picture)?;
+        if sum {
+            let size = [wide, light.len() as u32 / wide.max(1)];
+            let mut file = size.map(u32::to_le_bytes).as_flattened().to_vec();
+            let numbers = light.as_flattened().iter().map(|value| value / added);
+            file.extend(numbers.flat_map(f32::to_le_bytes));
+            std::fs::write(path.with_extension("light"), file)?;
+        }
     }
     Ok(())
 }

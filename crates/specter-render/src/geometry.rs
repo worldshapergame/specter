@@ -337,6 +337,7 @@ pub fn mask(layer: Layer) -> u8 {
         Layer::Far => 2,
         Layer::Held => 4,
         Layer::Own => 8,
+        Layer::Opening => 16,
     }
 }
 

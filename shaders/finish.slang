@@ -15,5 +15,9 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(pixel >= frame->shown))
         return;
     float3 c = frame->cleaned != 0 ? clean[pixel].rgb : light[pixel * frame->size / frame->shown].rgb;
-    picture[pixel] = float4(frame->view == VIEW_COLOR ? screenCurve(c) : c, 1);
+    if (frame->view == VIEW_COLOR)
+        c = screenCurve(c * 0.8 * (1 + c / 16) / (1 + c * 0.5));
+    else if (frame->view == VIEW_PLAIN)
+        c = screenCurve(c);
+    picture[pixel] = float4(c, 1);
 }

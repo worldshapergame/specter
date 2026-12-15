@@ -58,6 +58,10 @@ quickest check that a build works.
 `target/release/still <game folder> gm_construct tools/testbed/gm_construct.json <out folder>` draws places of a map
 through Specter's ray tracer, also without the game.
 
+`target/release/proof` measures the light in scenes whose answer is known, such as a white room that has to come out at
+exactly 1 and a sealed one that has to stay black. With `SPECTER_LIGHT=truth` that, `still` and the game itself show the
+slow reference, which keeps and guesses nothing; `tools/testbed/same_light.py` compares the two.
+
 `tools/testbed/tour.py <name>` runs a separate copy of Garry's Mod in `testbed/` through the same places, and keeps
 pictures and frame times in `runs/<name>`. With `SPECTER_GAME=none` Specter plays the stranger there: it uses nothing it
 knows of Garry's Mod, which is how other games will look to it. The goal is 150 frames a second at 1366x768 on a GeForce

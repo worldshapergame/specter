@@ -8,6 +8,7 @@
 | [bytemuck](https://github.com/Lokathor/bytemuck), [memmap2](https://github.com/RazrFalcon/memmap2-rs), [lzma-rs](https://github.com/gendx/lzma-rs), [png](https://github.com/image-rs/image-png) | Reading and writing files | MIT, some also Apache-2.0 or Zlib |
 | [Slang](https://github.com/shader-slang/slang) | Compiles the kernels; only at build time | Apache-2.0 with LLVM exception |
 | [windows-rs](https://github.com/microsoft/windows-rs) | Windows from Rust | MIT or Apache-2.0 |
+| [CIE](https://cie.co.at/data-tables) tables of how eyes see colour, and of daylight, in `data/spectral` | The eight wavelengths and their colours; read by `tools/spectral` and a test, not by what is installed | CC BY-SA 4.0, for those tables only |
 | [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) | Ray Reconstruction; optional, fetched by whoever builds it, not in this repository | [NVIDIA RTX SDKs licence](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt) |
 
 DXVK's own licence and those of what it includes are in `third_party/dxvk`.

@@ -73,12 +73,3 @@ float3 loadPlace(uint64_t address)
 {
     return float3(asfloat(load(address)), asfloat(load(address + 4)), asfloat(load(address + 8)));
 }
-
-uint packDirection(float3 n)
-{
-    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-20);
-    if (n.z < 0)
-        n.xy = (1 - abs(n.yx)) * select(n.xy >= 0, 1.0, -1.0);
-    int2 both = int2(round(clamp(n.xy, -1.0, 1.0) * 32767));
-    return uint(both.x & 0xffff) | uint(both.y) << 16;
-}

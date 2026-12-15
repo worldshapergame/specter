@@ -1,64 +1,8 @@
-// What the eye meets first, without light: the check that the scene stands where the game's does.
+// What the eye meets first: what shines there, the surface that light falls on, and what Ray Reconstruction wants to know.
 import scene;
-
-// The most see-through surfaces looked through along one ray.
-static const uint MOST_LAYERS = 24;
-
-struct Hit
-{
-    bool any;
-    float distance;
-    Surface surface;
-    uint instance, part, triangle;
-    float2 corner;
-    float3x4 toWorld;
-
-    Places places()
-    {
-        return placesAt(instance, part, triangle, corner, toWorld);
-    }
-};
-
-float footprint(Surface s, float3 along, float distance, float spread)
-{
-    return distance * spread / max(abs(dot(along, s.flat)), 0.1) * s.texelSpread;
-}
-
-// The first surface along a ray that is there where the ray meets it. Holes are passed, see-through surfaces are not.
-Hit trace(float3 from, float3 along, float nearest, uint layer, float spread)
-{
-    RayDesc ray;
-    ray.Origin = from;
-    ray.Direction = along;
-    ray.TMin = nearest;
-    ray.TMax = 1e7;
-    // (what is seen from both sides has triangles for each)
-    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, layer, ray);
-    while (query.Proceed())
-    {
-        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
-            continue;
-        Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
-            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
-        Material m = frame->materials[s.material];
-        if ((m.flags & MATERIAL_CUTOUT) == 0
-            || shownAt(m, s, footprint(s, along, query.CandidateTriangleRayT(), spread)).alpha >= m.cutout)
-            query.CommitNonOpaqueTriangleHit();
-    }
-    Hit hit = {};
-    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-        return hit;
-    hit.any = true;
-    hit.distance = query.CommittedRayT();
-    hit.instance = query.CommittedInstanceID();
-    hit.part = query.CommittedGeometryIndex();
-    hit.triangle = query.CommittedPrimitiveIndex();
-    hit.corner = query.CommittedTriangleBarycentrics();
-    hit.toWorld = query.CommittedObjectToWorld3x4();
-    hit.surface = surfaceAt(hit.instance, hit.part, hit.triangle, hit.corner, hit.toWorld);
-    return hit;
-}
+import spectral;
+import random;
+import rays;
 
 // What a pixel shows most of. What is seen in a mirror is where it seems to be, behind the mirror.
 struct Guide
@@ -77,15 +21,20 @@ struct Sight
     float3 from;
     float3 along;
     float spread;
-    float3 color;
-    float3 clear;
-    uint layers;
+    Bands found;
+    Bands clear;
+    Random random;
     // LAYER_OWN, once it has been turned back
     uint own;
-    // The water the ray is in, if half is not 0, and how far along the ray it began
+    // The water the ray is in, if half is not 0, how far along the ray it began, and where
     float3 within;
     float half;
     float since;
+    Seen water;
+    // The one surface in the pixel that light is gathered for, picked by how much of the pixel it is, for all there are
+    Seen lit;
+    Bands share;
+    float weights;
     // From the world to where what the ray meets now seems to be
     float3x3 turn;
     float3 shift;
@@ -94,7 +43,7 @@ struct Sight
     [mutating]
     void see(Hit hit, float3 shown, float share)
     {
-        float weight = dot(clear, float3(0.2126, 0.7152, 0.0722)) * share;
+        float weight = clear.brightness() * share;
         if (weight <= guide.weight)
             return;
         guide.weight = weight;
@@ -105,12 +54,32 @@ struct Sight
         guide.shift = shift;
     }
 
+    // A surface that gives back this much of the light that falls on it
     [mutating]
-    void fade(float3 to, float by, float length)
+    void offer(Seen here, float3 color, float share)
     {
-        float gone = 1 - exp2(-length / by);
-        color += clear * gone * to;
-        clear *= 1 - gone;
+        Bands part = clear * surfaceBands(color) * share;
+        if (frame->view != VIEW_COLOR)
+        {
+            found = found + clear * lightBands(color) * share;
+            return;
+        }
+        float weight = part.brightness();
+        weights += weight;
+        if (weight > 0 && random.next() * weights < weight)
+        {
+            lit = here;
+            this.share = part * (1 / weight);
+        }
+    }
+
+    // Looks through so much of the water: what does not get through comes from its surface, as if it lay there
+    [mutating]
+    void fade(float length)
+    {
+        float gone = 1 - exp2(-length / half);
+        offer(water, within, gone);
+        clear = clear * (1 - gone);
     }
 
     // Looks along one layer; false once nothing further on can be seen.
@@ -118,7 +87,7 @@ struct Sight
     bool look(uint layer)
     {
         float nearest = 0;
-        for (; layers < MOST_LAYERS; layers++)
+        while (true)
         {
             Hit hit = trace(from, along, nearest, layer | own, spread);
             Material m = {};
@@ -127,39 +96,57 @@ struct Sight
             if (!hit.any || (m.flags & MATERIAL_OPENING) != 0)
             {
                 if (half > 0)
-                    fade(within, half, 1e9);
-                return true;
+                    fade(1e9);
+                return hit.any || layer == LAYER_HELD || (frame->flags & FRAME_CLOSED) == 0;
             }
             Surface s = hit.surface;
             nearest = hit.distance * 1.000001 + 1e-4;
-            if ((m.flags & MATERIAL_MEDIUM) != 0 && frame->view == VIEW_COLOR)
+            Seen here;
+            here.place = reached(from, along, hit.distance);
+            here.flat = packDirection(s.flat);
+            here.color = 0;
+            here.normal = packDirection(s.normal);
+            here.layer = layer & ~LAYER_OPENING;
+            if ((m.flags & MATERIAL_MEDIUM) != 0)
             {
-                bool leaving = (m.flags & MATERIAL_LEAVING) != 0;
-                if (leaving)
-                    fade(m.glow, m.half, hit.distance - since);
+                bool leaves = (m.flags & MATERIAL_LEAVING) != 0;
+                water = here;
                 within = m.glow;
-                half = leaving ? 0 : m.half;
+                half = m.half;
+                if (leaves)
+                {
+                    water.flat = packDirection(-s.flat);
+                    water.normal = packDirection(-s.normal);
+                    fade(hit.distance - since);
+                    half = 0;
+                }
                 since = hit.distance;
                 continue;
             }
             if (half > 0)
-                fade(within, half, hit.distance - since);
+                fade(hit.distance - since);
             since = hit.distance;
             Shown shown = shownAt(m, s, footprint(s, along, hit.distance, spread));
-            float3 c = shown.color + shown.glow;
-            if (frame->view == VIEW_NORMAL)
-                c = s.normal * 0.5 + 0.5;
-            else if (frame->view == VIEW_MATERIAL)
-                c = frac(float3(0.61803, 0.75488, 0.56984) * (s.material + 1));
+            if (frame->view == VIEW_NORMAL || frame->view == VIEW_MATERIAL)
+            {
+                shown.color = 0;
+                shown.glow = frame->view == VIEW_NORMAL ? s.normal * 0.5 + 0.5
+                    : frac(float3(0.61803, 0.75488, 0.56984) * (s.material + 1));
+            }
             else if ((m.flags & MATERIAL_MIRROR) != 0)
             {
-                from += along * hit.distance;
+                // However many mirrors follow each other, chance ends it: the less is left, the sooner
+                clear = clear * SILVER;
+                float left = clear.most();
+                if (random.next() >= left)
+                    return false;
+                clear = clear * (1 / left);
+                from = outOf(here.place, s.flat);
                 along = reflect(along, s.flat);
                 // x - 2 n (n . (x - from)), and then as before
                 float3 n = mul(turn, s.flat);
                 shift += 2 * dot(from, s.flat) * n;
                 turn -= 2 * float3x3(n.x * s.flat, n.y * s.flat, n.z * s.flat);
-                from += along * 1e-2;
                 nearest = 0;
                 own = LAYER_OWN;
                 since = 0;
@@ -167,21 +154,35 @@ struct Sight
             }
             if ((m.flags & MATERIAL_MULTIPLY) != 0)
             {
-                clear *= m.cutout * c;
+                clear = clear * surfaceBands(min(m.cutout * (shown.color + shown.glow), 1));
                 continue;
             }
             float a = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
-            color += clear * c * ((m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : a);
+            float amount = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : a;
+            if (any(shown.glow > 0))
+                found = found + clear * lightBands(shown.glow) * amount;
+            if (any(shown.color > 0))
+                offer(here, shown.color, amount);
             if ((m.flags & MATERIAL_ADD) != 0)
                 continue;
             see(hit, shown.color, a);
-            clear *= 1 - a;
-            if (all(clear < 0.002))
+            if (a >= 1)
                 return false;
+            clear = clear * (1 - a);
+            // What is nearly hidden is left out by chance, and counts for more when it is not
+            float left = clear.most();
+            if (left < FAINT)
+            {
+                if (random.next() * FAINT >= left)
+                    return false;
+                clear = clear * (FAINT / left);
+            }
         }
         return false;
     }
 };
+
+static const float FAINT = 0.05;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -199,16 +200,19 @@ void main(uint3 id : SV_DispatchThreadID)
     sight.from = eye.position;
     sight.along = along;
     sight.spread = frame->spread;
-    sight.clear = 1;
+    sight.clear = Bands(1);
+    sight.random = Random(pixel, frame->number, 0);
     sight.turn = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
-    if (sight.look(LAYER_HELD) && sight.look(LAYER_WORLD) && sight.look(LAYER_FAR))
+    if (sight.look(LAYER_HELD) && sight.look(LAYER_WORLD | LAYER_OPENING) && sight.look(LAYER_FAR))
     {
-        sight.color += sight.clear * skyAt(sight.along);
-        float weight = dot(sight.clear, float3(0.2126, 0.7152, 0.0722));
-        if (weight > sight.guide.weight)
+        sight.found = sight.found + sight.clear
+            * (frame->view == VIEW_COLOR ? skyBands(sight.along) : lightBands(skyAt(sight.along)));
+        if (sight.clear.brightness() > sight.guide.weight)
             sight.guide.any = false;
     }
-    light[pixel] = float4(sight.color, 1);
+    light[pixel] = float4(sight.found.color(), 1);
+    sight.lit.color = pack(sight.share * sight.weights, sight.random.next());
+    frame->seen[pixel.y * frame->size.x + pixel.x] = sight.lit;
 
     Guide guide = sight.guide;
     if (!guide.any)

@@ -1,0 +1,358 @@
+// Rays through the scene, and what they meet.
+import scene;
+import spectral;
+import random;
+
+struct Hit
+{
+    bool any;
+    float distance;
+    Surface surface;
+    uint instance, part, triangle;
+    float2 corner;
+    float3x4 toWorld;
+
+    Places places()
+    {
+        return placesAt(instance, part, triangle, corner, toWorld);
+    }
+};
+
+float footprint(Surface s, float3 along, float distance, float spread)
+{
+    return distance * spread / max(abs(dot(along, s.flat)), 0.1) * s.texelSpread;
+}
+
+// The first surface along a ray that is there where the ray meets it. Holes are passed, see-through surfaces are not.
+Hit trace(float3 from, float3 along, float nearest, uint layers, float spread)
+{
+    RayDesc ray;
+    ray.Origin = from;
+    ray.Direction = along;
+    ray.TMin = nearest;
+    ray.TMax = 1e7;
+    // (what is seen from both sides has triangles for each)
+    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+            continue;
+        Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
+            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
+        Material m = frame->materials[s.material];
+        if ((m.flags & MATERIAL_CUTOUT) == 0
+            || shownAt(m, s, footprint(s, along, query.CandidateTriangleRayT(), spread)).alpha >= m.cutout)
+            query.CommitNonOpaqueTriangleHit();
+    }
+    Hit hit = {};
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        return hit;
+    hit.any = true;
+    hit.distance = query.CommittedRayT();
+    hit.instance = query.CommittedInstanceID();
+    hit.part = query.CommittedGeometryIndex();
+    hit.triangle = query.CommittedPrimitiveIndex();
+    hit.corner = query.CommittedTriangleBarycentrics();
+    hit.toWorld = query.CommittedObjectToWorld3x4();
+    hit.surface = surfaceAt(hit.instance, hit.part, hit.triangle, hit.corner, hit.toWorld);
+    return hit;
+}
+
+// How much light gets from one place to another: walls stop it from either side, see-through surfaces let some by.
+float passage(float3 from, float3 along, float distance, uint layers)
+{
+    RayDesc ray;
+    ray.Origin = from;
+    ray.Direction = along;
+    ray.TMin = 0;
+    ray.TMax = distance;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+    float through = 1;
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+            continue;
+        Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
+            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
+        Material m = frame->materials[s.material];
+        if ((m.flags & MATERIAL_MEDIUM) != 0)
+            continue;
+        // (what is only there to shine does not stop light)
+        if ((m.flags & MATERIAL_ADD) != 0)
+            continue;
+        Shown shown = shownAt(m, s, 0.05 * s.texelSpread);
+        if ((m.flags & MATERIAL_CUTOUT) != 0)
+            through *= shown.alpha >= m.cutout ? 0 : 1;
+        else if ((m.flags & MATERIAL_MULTIPLY) != 0)
+            through *= min(m.cutout * dot(shown.color + shown.glow, float3(0.2126, 0.7152, 0.0722)), 1);
+        else if ((m.flags & MATERIAL_ALPHA) != 0)
+            through *= 1 - saturate(shown.alpha);
+        else
+            through = 0;
+        if (through < 0.003)
+            query.CommitNonOpaqueTriangleHit();
+    }
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0 : through;
+}
+
+// Whether the sky is there behind everything. Where the game says where its world ends, nowhere else; so no light gets in
+// where the map's maker left a wall out.
+bool opens(float3 from, float3 along)
+{
+    if ((frame->flags & FRAME_CLOSED) == 0)
+        return true;
+    RayDesc ray;
+    ray.Origin = from;
+    ray.Direction = along;
+    ray.TMin = 0;
+    ray.TMax = 1e7;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, LAYER_OPENING, ray);
+    query.Proceed();
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+// A place far enough out of a surface that a ray from there does not meet it again.
+float3 outOf(float3 place, float3 flat)
+{
+    float3 size = abs(place);
+    return place + flat * (0.03 + 4e-6 * max(size.x, max(size.y, size.z)));
+}
+
+// Where a ray met something: a hair before that, so that in a corner it is not behind the other wall.
+float3 reached(float3 from, float3 along, float distance)
+{
+    float3 at = from + along * distance;
+    float3 size = abs(at);
+    return at - along * min(0.004 + 2e-6 * max(size.x, max(size.y, size.z)), distance);
+}
+
+// A surface that light falls on.
+struct Lit
+{
+    float3 place;
+    float3 flat;
+    float3 normal;
+    bool far; // in the surroundings
+
+    float3 start()
+    {
+        return outOf(place, flat);
+    }
+
+    // What of the scene can stand in its light
+    uint layers()
+    {
+        return far ? LAYER_FAR : LAYER_WORLD | LAYER_OWN;
+    }
+};
+
+// The sun's light on a surface.
+Bands sunOn(Lit lit, inout Random random)
+{
+    float3 along = normalize(frame->sunTowards
+        + mul(float3(onDisc(random.both()) * frame->sunRadius, 0), around(frame->sunTowards)));
+    float upright = dot(along, lit.normal);
+    if (frame->sun.most() <= 0 || upright <= 0 || dot(along, lit.flat) <= 0)
+        return Bands(0);
+    float3 from = lit.start();
+    float through = passage(from, along, 1e7, lit.layers());
+    if (through <= 0 || (!lit.far && !opens(from, along)))
+        return Bands(0);
+    return frame->sun * (through * upright);
+}
+
+// What falls on a surface from a place in a lamp, if nothing is in between.
+struct Arriving
+{
+    float3 along;
+    float distance;
+    Bands light;
+};
+
+Arriving arriving(Lit lit, Lamp lamp, float3 place)
+{
+    Arriving a;
+    float3 way = place - lit.place;
+    float square = max(dot(way, way), 1e-6);
+    a.distance = sqrt(square);
+    a.along = way / a.distance;
+    float strength = max(dot(a.along, lit.normal), 0) * (dot(a.along, lit.flat) > 0 ? 1 : 0)
+        / max(square, lamp.radius * lamp.radius);
+    if (lamp.power > 0)
+    {
+        float within = dot(-a.along, lamp.along);
+        strength *= within > lamp.outer
+            ? within * pow(saturate((within - lamp.outer) / max(lamp.inner - lamp.outer, 1e-4)), lamp.power) : 0;
+    }
+    a.light = lamp.strength * strength;
+    if (lamp.throws != 0 && strength > 0)
+    {
+        float ahead = dot(-a.along, lamp.along);
+        float2 at = float2(dot(-a.along, lamp.right), -dot(-a.along, lamp.up)) / max(ahead, 1e-4);
+        bool within = ahead > 0 && all(abs(at) < 1);
+        a.light = within ? a.light * surfaceBands(textures[NonUniformResourceIndex(lamp.picture)]
+            .SampleLevel(smooth, at * 0.5 + 0.5, 0).rgb) : Bands(0);
+    }
+    return a;
+}
+
+// A lamp this near the eye is taken to be the player's own.
+static const float OWN_LIGHT = 48;
+
+// All lamps' light on a surface: one of them, picked by how much it would bring, for all.
+Bands lampsOn(Lit lit, inout Random random)
+{
+    float sum = 0;
+    Arriving picked = {};
+    float picks = 0;
+    uint which = 0;
+    float3 at = onBall(random.both());
+    for (uint i = 0; i < frame->lampCount; i++)
+    {
+        Lamp lamp = frame->lamps[i];
+        Arriving a = arriving(lit, lamp, lamp.place + at * lamp.radius);
+        float much = (lamp.far != 0) == lit.far ? a.light.brightness() : 0;
+        sum += much;
+        if (much > 0 && random.next() * sum < much)
+        {
+            picked = a;
+            picks = much;
+            which = i;
+        }
+    }
+    if (picks <= 0)
+        return Bands(0);
+    Lamp lamp = frame->lamps[which];
+    uint layers = lit.layers();
+    // (a light at the player's own head does not stand in that head's shadow)
+    float3 apart = lamp.place - frame->eye.position;
+    if (lamp.throws != 0 && dot(apart, apart) < OWN_LIGHT * OWN_LIGHT)
+        layers &= ~LAYER_OWN;
+    float through = passage(lit.start(), picked.along, max(picked.distance - lamp.holder, 0), layers);
+    return picked.light * (through * sum / picks);
+}
+
+Bands skyBands(float3 along)
+{
+    if (frame.sky < 0)
+        return frame->skyPlain;
+    float fit = frame->skyStrength > 0 ? frame->skyStrength / max(frame->state->skyMean, 1e-6) : 1;
+    return lightBands(skyAt(along) * fit);
+}
+
+// A ray on its way through the scene, against the light's.
+struct Way
+{
+    float3 from;
+    float3 along;
+    float spread;
+    uint layers;
+    uint own;      // LAYER_OWN, once the ray does not come straight from the eye
+    Bands carried; // how much of what comes from further on gets back to its start
+    Bands found;   // and what light already has been found
+
+    // Goes on to the next surface that light falls on, and gathers what shines on the way. False: there is none.
+    [mutating]
+    bool next(inout Random random, out Lit lit, out Bands color)
+    {
+        lit = {};
+        color = Bands(0);
+        float nearest = 0;
+        // The water it is in: its surface, where it gets stuck, and its colour
+        Lit water = {};
+        float3 waterColor = 0;
+        float stuck = -1;
+        while (true)
+        {
+            Hit hit = trace(from, along, nearest, layers | (layers == LAYER_FAR ? 0 : own), spread);
+            if (stuck >= 0 && (!hit.any || hit.distance > stuck))
+            {
+                lit = water;
+                color = surfaceBands(waterColor);
+                return true;
+            }
+            Material m = {};
+            if (hit.any)
+                m = frame->materials[hit.surface.material];
+            if (!hit.any || (m.flags & MATERIAL_OPENING) != 0)
+            {
+                bool through = hit.any || (frame->flags & FRAME_CLOSED) == 0;
+                if (layers == LAYER_HELD)
+                    layers = LAYER_WORLD | LAYER_OPENING;
+                else if (layers != LAYER_FAR && through)
+                    layers = LAYER_FAR;
+                else
+                {
+                    if (layers == LAYER_FAR)
+                        found = found + carried * skyBands(along);
+                    return false;
+                }
+                nearest = 0;
+                continue;
+            }
+            Surface s = hit.surface;
+            nearest = hit.distance * 1.000001 + 1e-4;
+            Lit here;
+            here.place = reached(from, along, hit.distance);
+            here.flat = s.flat;
+            here.normal = s.normal;
+            here.far = layers == LAYER_FAR;
+            if ((m.flags & MATERIAL_MEDIUM) != 0)
+            {
+                bool leaves = (m.flags & MATERIAL_LEAVING) != 0;
+                water = here;
+                if (leaves)
+                {
+                    water.flat = -s.flat;
+                    water.normal = -s.normal;
+                }
+                waterColor = m.glow;
+                float depth = -m.half * log2(max(1 - random.next(), 1e-7));
+                if (leaves && depth < hit.distance)
+                {
+                    lit = water;
+                    color = surfaceBands(waterColor);
+                    return true;
+                }
+                stuck = leaves ? -1 : hit.distance + depth;
+                continue;
+            }
+            Shown shown = shownAt(m, s, footprint(s, along, hit.distance, spread));
+            if ((m.flags & MATERIAL_MIRROR) != 0)
+            {
+                from = outOf(here.place, s.flat);
+                along = reflect(along, s.flat);
+                nearest = 0;
+                own = LAYER_OWN;
+                carried = carried * SILVER;
+                float left = carried.most();
+                if (random.next() * max(left, 1) >= left)
+                    return false;
+                carried = carried * (1 / min(left, 1));
+                continue;
+            }
+            if ((m.flags & MATERIAL_MULTIPLY) != 0)
+            {
+                carried = carried * surfaceBands(min(m.cutout * (shown.color + shown.glow), 1));
+                continue;
+            }
+            float alpha = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
+            float share = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : alpha;
+            if (any(shown.glow > 0))
+                found = found + carried * lightBands(shown.glow) * share;
+            if ((m.flags & MATERIAL_ADD) != 0)
+                continue;
+            if (alpha < 1 && random.next() >= alpha)
+                continue;
+            lit = here;
+            color = surfaceBands(shown.color * (share / max(alpha, 1e-3)));
+            return true;
+        }
+    }
+};
+
+// What a mirror gives back.
+static const float SILVER = 0.96;

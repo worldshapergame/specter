@@ -1,0 +1,7 @@
+cie.csv holds every fifth nanometre, rounded, of two CIE datasets:
+
+- CIE 1931 colour-matching functions, 2 degree observer, DOI 10.25039/CIE.DS.xvudnb9b
+- CIE standard illuminant D65, here as 1 at 560 nm
+
+Both are from https://cie.co.at, (c) CIE, licensed under the Creative Commons Attribution-ShareAlike 4.0 International
+licence (https://creativecommons.org/licenses/by-sa/4.0/). cie.csv is shared under the same licence. Only a test reads it.

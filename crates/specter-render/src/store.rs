@@ -2,15 +2,17 @@
 //! thread of its own while frames are drawn.
 
 use crate::geometry::{self, Geometry, PartMaterial, Placed};
-use crate::gpu::{Buffer, Gpu, Held, Image};
+use crate::gpu::{Buffer, Gpu, Held, Image, Work};
+use crate::light::{self, Lights};
 use crate::{Error, Result, textures};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::say;
-use specter_core::scene::{Blend, Material, Scene};
+use specter_core::scene::{Blend, Glow, Material, Scene, Texture};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -200,11 +202,16 @@ struct Lists {
 pub struct Store {
     pub gpu: Gpu,
     pub(crate) sampler: vk::Sampler,
+    /// One that stays inside, and the table of what surfaces of each colour give back.
+    pub(crate) within: vk::Sampler,
+    pub(crate) surfaces: [Image; 2],
     pub(crate) texture_layout: vk::DescriptorSetLayout,
     pub(crate) texture_set: vk::DescriptorSet,
     pub(crate) materials_address: u64,
     pool: vk::DescriptorPool,
     lists: Mutex<Lists>,
+    /// What lamps throw, each with its number in the list of textures; none: it cannot be used.
+    pictures: Mutex<HashMap<String, Option<(u32, Image)>>>,
 }
 
 /// A scene that stands still, on the card.
@@ -212,6 +219,7 @@ pub struct Still {
     pub(crate) units_per_meter: f32,
     pub(crate) far_scale: f32,
     pub(crate) placed: Vec<Placed>,
+    pub(crate) lights: Lights,
     /// No two scenes have the same.
     pub(crate) number: u64,
     textures: Vec<(u32, Image)>,
@@ -232,6 +240,17 @@ impl Store {
                     .max_lod(vk::LOD_CLAMP_NONE),
                 None,
             )?;
+            let edge = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+            let within = device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(edge)
+                    .address_mode_v(edge)
+                    .address_mode_w(edge),
+                None,
+            )?;
+            let surfaces = light::table(&gpu)?;
             let bindings = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
@@ -277,7 +296,18 @@ impl Store {
                 materials: Numbers::new(STILL_MATERIALS),
                 material_buffer,
             });
-            Ok(Store { gpu, sampler, texture_layout, texture_set, materials_address, pool, lists })
+            Ok(Store {
+                gpu,
+                sampler,
+                within,
+                surfaces,
+                texture_layout,
+                texture_set,
+                materials_address,
+                pool,
+                lists,
+                pictures: Mutex::default(),
+            })
         }
     }
 
@@ -301,6 +331,26 @@ impl Store {
         // SAFETY: no frame uses this number yet, and the lock keeps other writers of the set away.
         unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
         Ok(number)
+    }
+
+    /// The number of a picture that a lamp throws, which is put on the card the first time it is asked for, and stays.
+    pub fn picture(&self, work: &mut Work, picture: &Arc<Texture>) -> Option<u32> {
+        let mut pictures = self.pictures.lock().ok()?;
+        if let Some(known) = pictures.get(&picture.name) {
+            return known.as_ref().map(|(number, _)| *number);
+        }
+        let made =
+            textures::upload(work, picture).and_then(|image| match self.name_texture(&image) {
+                Ok(number) => Ok((number, image)),
+                Err(error) => {
+                    work.held.images.push(image);
+                    Err(error)
+                }
+            });
+        let made = made.map_err(|error| say!("a lamp stays dark: {error}")).ok();
+        let number = made.as_ref().map(|(number, _)| *number);
+        pictures.insert(picture.name.clone(), made);
+        number
     }
 
     fn name_material(&self, material: GpuMaterial) -> Result<u32> {
@@ -382,6 +432,7 @@ impl Store {
             units_per_meter: scene.units_per_meter,
             far_scale: scene.far.scale,
             placed: Vec::new(),
+            lights: Lights::of(scene),
             number: NUMBER.fetch_add(1, Relaxed),
             textures: Vec::new(),
             materials: Vec::new(),
@@ -429,10 +480,11 @@ impl Store {
         };
         for material in &scene.materials {
             let (tint, none) = (material.tint.map(linear), [0.0; 3]);
-            let (tint, glow) = match &material.medium {
-                Some(medium) => (none, medium.color.map(linear)),
-                None if material.unlit => (none, tint),
-                None => (tint, none),
+            let (tint, glow, glow_by_alpha) = match (&material.medium, material.glow) {
+                (Some(medium), _) => (none, medium.color.map(linear), none),
+                (_, Glow::Whole) => (none, tint, none),
+                (_, Glow::ByAlpha) => (tint, none, tint),
+                _ => (tint, none, none),
             };
             still.materials.push(self.name_material(GpuMaterial {
                 tint,
@@ -443,6 +495,8 @@ impl Store {
                 base2: place(material.base2),
                 flags: flags(material),
                 half: material.medium.map_or(0.0, |medium| medium.half),
+                tint_by_alpha: glow_by_alpha.map(|glow| -glow),
+                glow_by_alpha,
                 ..GpuMaterial::zeroed()
             })?);
         }
@@ -503,6 +557,12 @@ impl Drop for Store {
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_descriptor_set_layout(self.texture_layout, None);
             device.destroy_sampler(self.sampler, None);
+            device.destroy_sampler(self.within, None);
+        }
+        std::mem::take(&mut self.surfaces).into_iter().for_each(|image| self.gpu.free_image(image));
+        if let Ok(pictures) = self.pictures.get_mut() {
+            let images = pictures.drain().filter_map(|(_, made)| made);
+            images.for_each(|(_, image)| self.gpu.free_image(image));
         }
         if let Ok(lists) = self.lists.get_mut() {
             self.gpu.free(std::mem::take(&mut lists.material_buffer));

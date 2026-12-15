@@ -1,6 +1,6 @@
 //! A map turned into Specter's scene.
 
-use crate::bsp::{self, Map};
+use crate::bsp::{self, LampKind, Map};
 use crate::files::Files;
 use crate::vmt::{self, Vmt};
 use crate::vtf::{self, Format};
@@ -41,6 +41,27 @@ pub fn camera(position: [f32; 3], angles: [f32; 3], fov: f32, width: u32, height
     }
 }
 
+/// A texture by its name in materials.
+pub fn texture(files: &Files, name: &str, color: bool) -> Option<Texture> {
+    let name = name.strip_suffix(".vtf").unwrap_or(name);
+    let file = files.read(&format!("materials/{name}.vtf"))?;
+    let read = vtf::read(&file).ok().filter(|read| read.faces == 1)?;
+    Some(Texture {
+        name: name.to_owned(),
+        width: read.width as u32,
+        height: read.height as u32,
+        pixels: match read.format {
+            Format::Bc1 => Pixels::Bc1,
+            Format::Bc2 => Pixels::Bc2,
+            Format::Bc3 => Pixels::Bc3,
+            Format::Rgba8 => Pixels::Rgba8,
+            Format::Rgba16F => Pixels::Rgba16F,
+        },
+        color,
+        mips: Arc::new(read.mips),
+    })
+}
+
 struct Builder<'a> {
     files: &'a Files,
     scene: Scene,
@@ -53,24 +74,8 @@ impl Builder<'_> {
         if let Some(known) = self.textures.get(&(name.to_owned(), color)) {
             return *known;
         }
-        let name = name.strip_suffix(".vtf").unwrap_or(name);
-        let read = self.files.read(&format!("materials/{name}.vtf"));
-        let read = read.and_then(|file| vtf::read(&file).ok()).filter(|read| read.faces == 1);
-        let place = read.map(|read| {
-            self.scene.textures.push(Texture {
-                name: name.to_owned(),
-                width: read.width as u32,
-                height: read.height as u32,
-                pixels: match read.format {
-                    Format::Bc1 => Pixels::Bc1,
-                    Format::Bc2 => Pixels::Bc2,
-                    Format::Bc3 => Pixels::Bc3,
-                    Format::Rgba8 => Pixels::Rgba8,
-                    Format::Rgba16F => Pixels::Rgba16F,
-                },
-                color,
-                mips: Arc::new(read.mips),
-            });
+        let place = texture(self.files, name, color).map(|read| {
+            self.scene.textures.push(read);
             self.scene.textures.len() as u32 - 1
         });
         self.textures.insert((name.to_owned(), color), place);
@@ -100,7 +105,11 @@ impl Builder<'_> {
             tint: vmt.color,
             alpha: vmt.alpha,
             opening: false,
-            unlit: vmt.unlit,
+            glow: match (vmt.unlit, vmt.self_lit) {
+                (true, _) => Glow::Whole,
+                (_, true) => Glow::ByAlpha,
+                _ => Glow::None,
+            },
             medium: vmt.medium,
         };
         self.scene.materials.push(material);
@@ -155,6 +164,38 @@ impl Builder<'_> {
     }
 }
 
+/// Half as wide as a lamp is taken to be: about as much as a bulb.
+pub const BULB: f32 = 2.0;
+
+/// A lamp of the map's, as one whose light fades as real light does. What the engine calls 1 makes a white surface send out
+/// 1 in all directions, for which as much as pi has to fall on it.
+fn lamp(from: &bsp::Lamp) -> Option<Lamp> {
+    let strength = from.color.map(|c| c * std::f32::consts::PI * from.strength);
+    let along = from.direction;
+    let beam = match from.kind {
+        LampKind::Point => Beam::AllRound,
+        LampKind::Spot => {
+            let [inner, outer] = from.cone;
+            let power = if from.power > 0.0 { from.power } else { 1.0 };
+            Beam::Cone { along, inner, outer, power }
+        }
+        LampKind::Surface => Beam::Cone { along, inner: 1e-3, outer: 0.0, power: 1.0 },
+        LampKind::Sun | LampKind::Sky => return None,
+    };
+    let lit = strength.iter().all(|s| s.is_finite()) && strength.iter().any(|s| *s > 0.0);
+    let style = u32::try_from(from.style).unwrap_or(0);
+    let position = from.origin;
+    lit.then_some(Lamp {
+        position,
+        strength,
+        radius: BULB,
+        holder: HOLDER,
+        style,
+        beam,
+        far: false,
+    })
+}
+
 /// The map as it stands before anything moves. `files` gets the map's own files put in front.
 pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
     let Some(file) = files.read(&format!("maps/{name}.bsp")) else {
@@ -169,6 +210,15 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         materials: HashMap::new(),
     };
 
+    let the = |kind| map.lamps.iter().find(|lamp| lamp.kind == kind);
+    builder.scene.sun = the(LampKind::Sun).map(|sun| Sun {
+        towards: sun.direction.map(|d| -d),
+        strength: sun.color.map(|c| c * std::f32::consts::PI),
+        radius: SUN_RADIUS,
+        style: u32::try_from(sun.style).unwrap_or(0),
+    });
+    builder.scene.sky = the(LampKind::Sky).map(|sky| sky.color);
+
     let world = builder.surfaces(&map, "world", &map.world);
     builder.put(world, IN_PLACE, Layer::World);
 
@@ -182,11 +232,23 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
     let opening = builder.scene.materials.len() as u32 - 1;
     let pieces = map.openings.iter().map(|part| (opening, &part.vertices[..], &part.indices[..]));
     let openings = builder.mesh("openings".into(), pieces);
-    builder.put(openings, IN_PLACE, Layer::World);
+    builder.put(openings, IN_PLACE, Layer::Opening);
 
     // The sky room, enlarged around its camera so that the camera stands where the world's origin is
     let (grow, middle) = map.sky_room.map_or((1.0, [0.0; 3]), |room| (room.scale, room.origin));
     builder.scene.far = Far { scale: grow, middle };
+    // (so are its lamps, and their light has further to go)
+    builder.scene.lamps.extend(map.lamps.iter().filter_map(|from| {
+        let mut lamp = lamp(from)?;
+        if from.in_sky {
+            lamp.position = std::array::from_fn(|i| (lamp.position[i] - middle[i]) * grow);
+            lamp.strength = lamp.strength.map(|s| s * grow * grow);
+            lamp.radius *= grow;
+            lamp.holder *= grow;
+            lamp.far = true;
+        }
+        Some(lamp)
+    }));
     let sky_room = builder.surfaces(&map, "sky room", &map.sky_parts);
     let enlarged = transform([0.0; 3], grow, middle.map(|value| -value * grow));
     builder.put(sky_room, enlarged, Layer::Far);

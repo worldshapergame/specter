@@ -55,6 +55,17 @@ pub struct Medium {
     pub leaving: bool,
 }
 
+/// The light a surface sends out by itself, as the game draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Glow {
+    #[default]
+    None,
+    /// All of its colour, and no light that falls on it comes back.
+    Whole,
+    /// As much of its colour as the texture's alpha says; light that falls on it gets the rest.
+    ByAlpha,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Material {
     /// For logs only; nothing is decided by it.
@@ -70,8 +81,7 @@ pub struct Material {
     pub alpha: f32,
     /// The world ends here: rays go on in the far surroundings, then in the sky.
     pub opening: bool,
-    /// The game draws it at its own brightness, lit or not.
-    pub unlit: bool,
+    pub glow: Glow,
     /// The surface itself is clear, and this begins or ends there.
     pub medium: Option<Medium>,
 }
@@ -115,6 +125,8 @@ pub enum Layer {
     Held,
     /// The player's own body: the eye is in it and does not see it, but mirrors do, and it throws a shadow.
     Own,
+    /// Where the world ends in sky.
+    Opening,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,6 +135,67 @@ pub struct Instance {
     pub transform: Transform,
     pub layer: Layer,
 }
+
+/// A lamp small enough to be a ball. Strengths are light as sRGB's red, green and blue, with no curve; as strong as 1 is
+/// the light a white surface has to send out in all directions to be shown as plain white.
+#[derive(Debug, Clone)]
+pub struct Lamp {
+    pub position: [f32; 3],
+    /// What falls on a surface facing it from one unit away; from further, less by the square of that.
+    pub strength: [f32; 3],
+    /// Half as wide as it is.
+    pub radius: f32,
+    /// Nothing this near stops its light: a lamp stands in what holds it.
+    pub holder: f32,
+    /// Which of the game's [flickers](crate::game::Game::flickers) it follows.
+    pub style: u32,
+    pub beam: Beam,
+    /// It lights the far surroundings, and nothing else.
+    pub far: bool,
+}
+
+/// As far as the things go that lamps usually stand in.
+pub const HOLDER: f32 = 6.0;
+
+/// Where a lamp shines to.
+#[derive(Debug, Clone, Default)]
+pub enum Beam {
+    #[default]
+    AllRound,
+    /// Fully within the inner cone, not at all outside the outer one.
+    Cone {
+        along: [f32; 3],
+        /// Cosines of the two cones' angles. Within both, light still gets less away from the middle, as it does from
+        /// anything flat that shines.
+        inner: f32,
+        outer: f32,
+        /// The power that the way from the one to the other goes by.
+        power: f32,
+    },
+    /// What a projector throws: a picture, upright and as wide as it is at a distance of 1.
+    Picture {
+        along: [f32; 3],
+        /// Half of it, to the right and up.
+        right: [f32; 3],
+        up: [f32; 3],
+        /// None: it is not there yet, and the lamp stays dark.
+        picture: Option<Arc<Texture>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sun {
+    /// The way to it.
+    pub towards: [f32; 3],
+    /// What falls on a surface that faces it.
+    pub strength: [f32; 3],
+    /// Half as wide as it is in the sky, as a tangent.
+    pub radius: f32,
+    pub style: u32,
+}
+
+/// The sun as wide as it is from the earth.
+pub const SUN_RADIUS: f32 = 0.00465;
 
 /// How a scene's far surroundings are laid out: the game keeps them small, around a middle of their own.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -147,6 +220,10 @@ pub struct Scene {
     pub materials: Vec<Material>,
     pub meshes: Vec<Mesh>,
     pub instances: Vec<Instance>,
+    pub lamps: Vec<Lamp>,
+    pub sun: Option<Sun>,
+    /// What the sky sends down from everywhere, on average over what a surface facing up sees of it.
+    pub sky: Option<[f32; 3]>,
 }
 
 /// Where the picture is taken from.
