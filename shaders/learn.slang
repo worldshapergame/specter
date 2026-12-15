@@ -213,10 +213,11 @@ void main(uint3 id : SV_DispatchThreadID)
     // (what nobody could see any more)
     if (known.moving.most() < 1e-5 / frame->exposure)
         known.moving = Bands(0);
-    frame->cells.known[cell] = known;
-
     Gist gist;
+    // (one is taken off the other above, and light is never less than none)
+    known.rest = (known.rest + known.moving).there() + known.moving * -1;
     Bands over = known.rest + known.moving;
+    frame->cells.known[cell] = known;
     gist.all = direct + over;
     gist.rest = pack(over, random.next());
     gist.moving = pack(known.moving, random.next());

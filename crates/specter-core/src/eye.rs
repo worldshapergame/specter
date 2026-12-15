@@ -85,11 +85,34 @@ impl Slow {
     }
 }
 
+/// How much brighter than to an eye used to the light there the traced picture holds it, at least and at most. The
+/// cleaning loses detail in what is darker than that, and what is brighter does not fit in half a float.
+const LEAST: f32 = 1.0 / 128.0;
+const MOST: f32 = 256.0;
+
+/// What light is multiplied by in the traced picture: from midday sun down to a dim room.
+pub const EVERYDAY: f32 = 1.0 / 128.0;
+
+/// The same in the next picture, for light an eye used to it would multiply by `light`. The cleaning has to start anew
+/// where this changes, which shows, so it goes far enough to stay there.
+pub fn scale(mut now: f32, light: f32) -> f32 {
+    const STEP: f32 = 1024.0;
+    while now > light * MOST {
+        now /= STEP;
+    }
+    while now < light * LEAST {
+        now *= STEP;
+    }
+    now
+}
+
 /// An eye, from frame to frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Eye {
     nerves: Slow,
     pupil: Slow,
+    /// What it is going to multiply brightness by, as a power of two.
+    wants: f32,
     /// It has not seen anything yet of what it looks at now.
     opens: bool,
 }
@@ -98,7 +121,7 @@ impl Default for Eye {
     fn default() -> Self {
         let pupil = Slow { at: pupil(DAY), ..Slow::default() };
         let nerves = Slow { at: (KEY / DAY).log2() - pupil.at, ..Slow::default() };
-        Eye { nerves, pupil, opens: true }
+        Eye { nerves, pupil, wants: nerves.at + pupil.at, opens: true }
     }
 }
 
@@ -108,27 +131,26 @@ impl Eye {
         self.opens = true;
     }
 
-    /// It sees so much of each brightness, for so many seconds. True if that is all new to it.
-    pub fn see(&mut self, counts: &[u32], seconds: f32) -> bool {
+    /// It sees so much of each brightness, for so many seconds.
+    pub fn see(&mut self, counts: &[u32], seconds: f32) {
         let [nerves, pupil] = wanted(counts);
+        self.wants = nerves + pupil;
         if std::mem::take(&mut self.opens) {
-            let before = self.used_to();
             self.nerves = Slow { at: nerves, ..Slow::default() };
             self.pupil = Slow { at: pupil, ..Slow::default() };
-            return (self.used_to() - before).abs() > 0.5;
         }
         self.nerves.go(nerves, seconds, NERVES);
         self.pupil.go(pupil, seconds, PUPIL);
-        false
-    }
-
-    fn used_to(&self) -> f32 {
-        self.nerves.at + self.pupil.at
     }
 
     /// What brightness is multiplied by for the screen, where 1 is white.
     pub fn exposure(&self) -> f32 {
-        self.used_to().exp2()
+        (self.nerves.at + self.pupil.at).exp2()
+    }
+
+    /// The same once it is used to the light there is.
+    pub fn used(&self) -> f32 {
+        self.wants.exp2()
     }
 }
 
@@ -172,7 +194,7 @@ mod tests {
         let before = eye.exposure();
         // As long as one looks at it the pupil gets smaller, and not at once
         let mut after = |counts: &[u32], seconds: f32| {
-            (0..(seconds * 150.0) as u32).for_each(|_| _ = eye.see(counts, 1.0 / 150.0));
+            (0..(seconds * 150.0) as u32).for_each(|_| eye.see(counts, 1.0 / 150.0));
             (eye.exposure() / before).log2()
         };
         assert!(after(&flame, 0.1) > -0.05);
@@ -186,11 +208,12 @@ mod tests {
     fn it_gets_used_to_things_once() {
         let (day, room) = (picture(&[(5000.0, 100)]), picture(&[(10.0, 100)]));
         let mut eye = Eye::default();
-        assert!(!eye.see(&day, 0.0));
+        eye.see(&day, 0.0);
         let start = eye.exposure();
         let mut last = start;
         for _ in 0..3000 {
-            assert!(!eye.see(&room, 1.0 / 150.0));
+            eye.see(&room, 1.0 / 150.0);
+            assert_eq!(eye.used(), opened(&[(10.0, 100)]));
             assert!(eye.exposure() >= last);
             last = eye.exposure();
         }
@@ -199,6 +222,21 @@ mod tests {
         eye.see(&picture(&[(10.0, 97), (30.0, 3)]), 1.0);
         assert_eq!(eye.exposure(), last);
         eye.open();
-        assert!(eye.see(&day, 0.0) && (eye.exposure() / start - 1.0).abs() < 1e-3);
+        eye.see(&day, 0.0);
+        assert!((eye.exposure() / start - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_scale_stays_from_sun_to_dim_rooms() {
+        let used = |level| opened(&[(level, 100)]);
+        let [sun, room, dim, night] = [12000.0, 100.0, 0.2, 1e-4].map(used);
+        for light in [sun, room, dim] {
+            assert_eq!(scale(EVERYDAY, light), EVERYDAY);
+        }
+        // In the dark it changes once, and once when the light is back
+        let dark = scale(EVERYDAY, night);
+        assert!(dark != EVERYDAY && scale(dark, used(1.0)) == dark);
+        let lit = scale(dark, room);
+        assert_eq!(lit, EVERYDAY);
     }
 }

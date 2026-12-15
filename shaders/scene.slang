@@ -348,7 +348,7 @@ static const uint LAYER_OPENING = 16; // where the world ends in sky
 // Light as it goes into the traced picture: no more than a pixel can hold.
 float3 exposed(Bands bands)
 {
-    return clamp(bands.color() * frame->held, -16000, 16000);
+    return clamp(bands.color() * frame->held, -60000, 60000);
 }
 
 float3 unpackDirection(uint packed)

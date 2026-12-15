@@ -16,6 +16,9 @@ struct Bands
         return max(max(m.x, m.y), max(m.z, m.w));
     }
 
+    // What of it is more than none.
+    Bands there() { return Bands(max(low, 0), max(high, 0)); }
+
     // As red, green and blue without a curve. The most intense colours lie outside of what those can show: below 0.
     float3 color()
     {

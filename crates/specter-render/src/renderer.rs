@@ -123,13 +123,6 @@ const GLOWS: u64 = 44;
 /// How much of a lamp's brightness in a frame goes into what it was lately.
 const LATELY: f32 = 0.1;
 
-/// How much brighter than to the eye light is in the traced picture at first, and at least and at most. (The cleaning
-/// does not mind, and an eye that comes out of the light opens much further than one that comes out of the dark closes.
-/// But a half float ends at 65504, and flames are some thousand times as bright as white in a dark room.)
-const HELD: f32 = 8.0;
-const HELD_LEAST: f32 = 1.0 / 64.0;
-const HELD_MOST: f32 = 64.0;
-
 /// For `Frame::flags`.
 const CLOSED: u32 = 1;
 
@@ -481,7 +474,7 @@ impl Renderer {
                 cleaner,
                 eye: eye::Eye::default(),
                 seen: 0,
-                held: 1.0,
+                held: eye::EVERYDAY,
                 meter_counts,
                 options,
                 slots,
@@ -548,9 +541,8 @@ impl Renderer {
         }
     }
 
-    /// Shows the eye the pictures that are finished. True if what it sees is all new to it.
-    fn look(&mut self) -> bool {
-        let mut new = false;
+    /// Shows the eye the pictures that are finished.
+    fn look(&mut self) {
         while self.seen != self.frame {
             let next = self.seen.wrapping_add(1).max(1);
             if !self.done(next) {
@@ -568,9 +560,8 @@ impl Renderer {
             if cut {
                 self.eye.open();
             }
-            new |= self.eye.see(&read, seconds);
+            self.eye.see(&read, seconds);
         }
-        new
     }
 
     /// The card's mean time for each part of a frame, in milliseconds, since this was asked last, and for how many frames.
@@ -680,7 +671,7 @@ impl Renderer {
             self.wait(self.slots[at].frame)?;
         }
         self.read_times();
-        let new_to_eye = self.look();
+        self.look();
         self.cleaner.tidy(number);
         // Without a scene of its own, everything there is was drawn by the game
         let (units_per_meter, far_scale, still_number) = self
@@ -701,10 +692,9 @@ impl Renderer {
             _ => 1.0,
         };
         let (flame, burns) = self.store.levels.flame();
-        let mut other = cut || new_to_eye;
-        if new_to_eye || !(exposure * HELD_LEAST..=exposure * HELD_MOST).contains(&self.held) {
-            (self.held, other) = (exposure * HELD, true);
-        }
+        // (what the light there is asks for, not yet the eye: so if this changes, it does with the light itself)
+        let held = eye::scale(self.held, self.options.exposure.unwrap_or_else(|| self.eye.used()));
+        let other = cut || held != std::mem::replace(&mut self.held, held);
         let store = self.store.clone();
         let gpu = &store.gpu;
         let device = &gpu.device;

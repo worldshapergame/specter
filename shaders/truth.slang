@@ -72,5 +72,5 @@ void main(uint3 id : SV_DispatchThreadID)
     if (frame->summed > 1)
         all += *sum;
     *sum = all;
-    light[pixel] = float4(clamp(all.rgb / all.a * frame->held, -16000, 16000), 1);
+    light[pixel] = float4(clamp(all.rgb / all.a * frame->held, -60000, 60000), 1);
 }

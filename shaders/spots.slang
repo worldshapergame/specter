@@ -10,8 +10,8 @@ static const float SPOT_PARTS = 64;
 
 // So many powers of two over half of white is what is bright comes to be in the end, however bright it is; and this much
 // of what it is beyond.
-static const float MOST = 1.6;
-static const float LEFT = 0.05;
+static const float MOST = 0.3;
+static const float LEFT = 0.08;
 
 uint spotAt(uint3 spot)
 {
