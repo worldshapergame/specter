@@ -13,7 +13,10 @@ struct Part
 {
     uint firstIndex;
     uint material;
+    int shift; // how much further on its vertices were in verticesBefore, or NOT_SEEN
 };
+
+static const int NOT_SEEN = int(0x80000000);
 
 static const uint OWN_MATERIAL = 0xffffffff;
 
@@ -57,21 +60,48 @@ struct Material
     uint spareToo;
 };
 
-struct Frame
+struct Eye
 {
     float3 position;
-    float unitsPerMeter;
     float3 forward;
-    uint width;
     float3 right; // (as long as the tangent of half the picture's width)
-    uint height;
     float3 up;
-    uint view;
+
+    // Where in a picture of this size something is seen, in pixels from its upper left corner.
+    float2 find(float3 at, float2 size)
+    {
+        return findAlong(at - position, size);
+    }
+
+    float2 findAlong(float3 way, float2 size)
+    {
+        // (what is behind the eye is seen nowhere: somewhere far outside will do)
+        float away = max(dot(way, forward), 1e-3);
+        float2 at = float2(dot(way, right) / dot(right, right), -dot(way, up) / dot(up, up)) / away;
+        return (clamp(at, -16, 16) * 0.5 + 0.5) * size;
+    }
+};
+
+struct Frame
+{
+    Eye eye;
+    Eye before; // where it was a frame ago
+    uint2 size; // of the traced picture
+    uint2 shown;
+    float2 jitter; // how far from the middle of its pixel each ray goes through the picture
+    float unitsPerMeter;
+    float spread; // how much wider a ray as wide as a shown pixel gets with each unit of its way
     Instance* instances;
     Material* materials;
     int sky; // six pictures of what the game draws behind everything, or -1
-    uint spare;
+    uint view;
+    uint cleaned;
+    uint number;
 };
+
+static const uint VIEW_COLOR = 0;
+static const uint VIEW_NORMAL = 1;
+static const uint VIEW_MATERIAL = 2;
 
 static const uint LAYER_WORLD = 1;
 static const uint LAYER_FAR = 2;
@@ -79,8 +109,16 @@ static const uint LAYER_HELD = 4;
 static const uint LAYER_OWN = 8; // only for rays that do not come straight from the eye
 
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure scene;
-[[vk::binding(1, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> picture;
-[[vk::binding(2, 0)]] SamplerState smooth;
+[[vk::binding(1, 0)]] SamplerState smooth;
+[[vk::binding(2, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> picture;
+// The traced picture: its light, and what is known of the surface each pixel shows
+[[vk::binding(3, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> light;
+[[vk::binding(4, 0)]] [[vk::image_format("r11f_g11f_b10f")]] RWTexture2D<float3> diffuseGuide;
+[[vk::binding(5, 0)]] [[vk::image_format("r11f_g11f_b10f")]] RWTexture2D<float3> specularGuide;
+[[vk::binding(6, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> normalGuide; // and the roughness
+[[vk::binding(7, 0)]] [[vk::image_format("r32f")]] RWTexture2D<float> depthGuide;
+[[vk::binding(8, 0)]] [[vk::image_format("rg16f")]] RWTexture2D<float2> motionGuide;
+[[vk::binding(9, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> clean;
 [[vk::binding(0, 1)]] Texture2D textures[];
 
 [[vk::push_constant]] ConstantBuffer<Frame*> frame;
@@ -147,6 +185,35 @@ Surface surfaceAt(uint instance, uint part, uint triangle, float2 corner, float3
     float2 u = b.uv - a.uv, v = c.uv - a.uv;
     s.texelSpread = sqrt(abs(u.x * v.y - u.y * v.x) / max(area, 1e-20));
     return s;
+}
+
+// A place on a triangle now, and where the same place was a frame ago.
+struct Places
+{
+    float3 now;
+    float3 before;
+};
+
+Places placesAt(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld)
+{
+    Instance m = frame.instances[instance];
+    Part p = m.parts[part];
+    uint first = p.firstIndex + triangle * 3;
+    uint3 v = uint3(m.indices[first], m.indices[first + 1], m.indices[first + 2]);
+    float3 w = float3(1 - corner.x - corner.y, corner);
+    Places places;
+    float3 at = m.vertices[v.x].position * w.x + m.vertices[v.y].position * w.y + m.vertices[v.z].position * w.z;
+    places.now = mul(toWorld, float4(at, 1));
+    if (p.shift == NOT_SEEN)
+    {
+        places.before = places.now;
+        return places;
+    }
+    Vertex* old = m.verticesBefore;
+    v = uint3(int3(v) + p.shift);
+    at = old[v.x].position * w.x + old[v.y].position * w.y + old[v.z].position * w.z;
+    places.before = mul(m.before, float4(at, 1));
+    return places;
 }
 
 // What a surface is where a ray meets it.

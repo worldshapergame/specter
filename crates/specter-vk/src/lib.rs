@@ -14,6 +14,8 @@ pub use device::Abilities;
 /// The game's Vulkan device, once it exists.
 #[derive(Clone)]
 pub struct GameDevice {
+    /// The Vulkan loader's own `vkGetInstanceProcAddr`.
+    pub loader: vk::PFN_vkGetInstanceProcAddr,
     pub instance: ash::Instance,
     pub physical: vk::PhysicalDevice,
     pub device: ash::Device,
@@ -101,7 +103,8 @@ unsafe extern "system" fn create_device(
     allocator: *const vk::AllocationCallbacks,
     out: *mut vk::Device,
 ) -> vk::Result {
-    let Some(instance) = INSTANCE.lock().ok().and_then(|known| known.clone()) else {
+    let instance = INSTANCE.lock().ok().and_then(|known| known.clone());
+    let (Some(instance), Some(entry)) = (instance, entry()) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     // SAFETY: the caller keeps Vulkan's rules for `info` and `out`; `device::create` keeps them for what it adds.
@@ -111,7 +114,8 @@ unsafe extern "system" fn create_device(
             && let Ok(mut known) = DEVICE.lock()
         {
             let device = ash::Device::load(instance.fp_v1_0(), *out);
-            *known = Some(GameDevice { instance, physical, device, abilities });
+            let loader = entry.static_fn().get_instance_proc_addr;
+            *known = Some(GameDevice { loader, instance, physical, device, abilities });
         }
         result
     }

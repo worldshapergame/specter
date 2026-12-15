@@ -100,6 +100,9 @@ pub struct Caught {
     clockwise: Option<bool>,
     on_top: bool,
     drawing: Drawing,
+    /// As in [`Drawn`].
+    names: [u64; 2],
+    place: [f32; 3],
 }
 
 /// What DXVK captured, as the renderer takes it.
@@ -150,6 +153,8 @@ impl Haul {
                 }
                 let drawn = Drawn {
                     captured,
+                    names: caught.names,
+                    place: caught.place,
                     camera,
                     layer: match caught {
                         Caught { drawing: Drawing::Own, .. } => Layer::Own,
@@ -228,6 +233,12 @@ const PIXEL_CONSTANTS: usize = 224;
 /// The place on a texture is the first of its kind, and so is the colour: what `D3DDECLUSAGE` calls them.
 const PLACE: Meaning = (5, 0);
 const PAINT: Meaning = (10, 0);
+
+/// FNV-1a, over whole numbers.
+fn hash(numbers: impl IntoIterator<Item = u64>) -> u64 {
+    let start = 0xcbf2_9ce4_8422_2325;
+    numbers.into_iter().fold(start, |hash, v| (hash ^ v).wrapping_mul(0x100_0000_01b3))
+}
 
 fn number((usage, index): Meaning) -> u32 {
     u32::from(usage) << 8 | u32::from(index)
@@ -438,12 +449,9 @@ impl Catcher {
     /// What the bound shaders make of a surface, if that can be told.
     fn look(&mut self) -> Looks {
         let Some(pixel) = self.shaders.get(&self.pixel_shader) else { return (None, None) };
-        // FNV-1a, over whole numbers
-        let hash = pixel.code.reads().iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, at| {
-            let row = self.pixel_constants.get(*at).copied().unwrap_or_default();
-            row.iter()
-                .fold(hash, |hash, v| (hash ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01b3))
-        });
+        let rows = pixel.code.reads().iter().map(|at| self.pixel_constants.get(*at));
+        let numbers = rows.flat_map(|row| row.copied().unwrap_or_default());
+        let hash = hash(numbers.map(|number| number.to_bits().into()));
         let key = (self.vertex_shader, self.pixel_shader, hash);
         if let Some(look) = self.looks.get(&key) {
             return look.clone();
@@ -657,6 +665,8 @@ impl Catcher {
                 || self.states[state::SLOPE_BIAS] != 0
                 || (blend != Blend::None && !writes_depth),
             drawing,
+            names: self.names(call, corners, texture),
+            place: std::array::from_fn(|row| place[row][3]),
         };
         self.haul.caught.push(caught);
         if let Some(over) = over.filter(|over| bound(over.texture) != 0) {
@@ -665,10 +675,25 @@ impl Catcher {
             self.capture(&wanted)?;
             self.keep(bound(over.texture), drawing);
             let finish = Finish { clamped: clamped(over.texture), ..self.finish(Some(&over)) };
-            self.haul.caught.push(Caught { blend: Blend::Alpha, on_top: true, finish, ..caught });
+            let names = self.names(call, corners, bound(over.texture));
+            let second = Caught { blend: Blend::Alpha, on_top: true, finish, names, ..caught };
+            self.haul.caught.push(second);
         }
         self.seen.insert(key, first..self.haul.len());
         Ok(true)
+    }
+
+    /// What a draw is known by in the next frame. Vertices the game makes anew for each frame are somewhere else then, so
+    /// there is a second name without their place.
+    fn names(&self, call: &Call, corners: u32, texture: usize) -> [u64; 2] {
+        let (buffer, offset, stride) = self.vertices;
+        let what = [texture as u64, self.vertex_shader as u64, u64::from(corners)];
+        let lies =
+            [buffer as u64, self.indices as u64, u64::from(offset) << 32 | u64::from(stride)];
+        let begins =
+            [u64::from(call.base as u32) << 32 | u64::from(call.lowest), call.first_index.into()];
+        let loose = hash(what);
+        [hash(lies.into_iter().chain(begins).chain([loose])), loose]
     }
 
     /// Keeps a texture alive that is shown for longer than this frame.

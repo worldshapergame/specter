@@ -20,6 +20,7 @@
     {"kind": "npc", "class": "npc_kleiner", "pos": [640, 130, -100], "yaw": 0},
     {"kind": "npc", "class": "npc_citizen", "pos": [560, 10, -100], "yaw": -20},
     {"kind": "npc", "class": "npc_manhack", "pos": [600, -20, 0], "yaw": -20},
+    {"kind": "walker", "model": "models/kleiner.mdl", "walk": "walk_all", "pos": [760, -420, -148], "yaw": 90},
     {"kind": "fire", "pos": [520, -200, -60]},
     {"kind": "sprite", "pos": [560, 250, -40]},
     {"kind": "npc", "class": "npc_kleiner", "pos": [-1960, -1560, -390], "yaw": -95},
@@ -36,6 +37,8 @@
     {"name": "hall", "pos": [-2600, -1700, -300], "ang": [-5, 40]},
     {"name": "overview", "pos": [300, -300, 700], "ang": [25, 160]},
     {"name": "water", "pos": [300, 3200, 200], "ang": [15, 90]},
-    {"name": "roof", "pos": [-2300, -1200, 1300], "ang": [25, 45]}
+    {"name": "roof", "pos": [-2300, -1200, 1300], "ang": [25, 45]},
+    {"name": "walker", "pos": [880, -420, -79], "ang": [5, 180]},
+    {"name": "turning", "pos": [800, 20, -79], "ang": [5, 180], "turn": 0.25}
   ]
 }

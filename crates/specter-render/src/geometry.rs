@@ -24,7 +24,12 @@ pub struct GpuVertex {
 pub struct GpuPart {
     pub first_index: u32,
     pub material: u32,
+    /// How much further on its vertices were in the list of the frame before; [`NOT_SEEN`]: they were not there.
+    pub shift: i32,
 }
+
+/// For [`GpuPart::shift`]: a part that is taken to have stood where it stands now.
+pub const NOT_SEEN: i32 = i32::MIN;
 
 /// The material number that means: as each part of the mesh says.
 pub const OWN_MATERIAL: u32 = u32::MAX;
@@ -126,7 +131,7 @@ pub fn send(
     let mut ranges = Vec::with_capacity(mesh.parts.len());
     for (part, material) in mesh.parts.iter().zip(&materials) {
         let first = all_indices.len() as u32;
-        parts.push(GpuPart { first_index: first, material: material.number });
+        parts.push(GpuPart { first_index: first, material: material.number, shift: 0 });
         let own = &mesh.indices[part.first_index as usize..][..part.indices as usize];
         all_indices.extend_from_slice(own);
         if material.two_sided {
@@ -377,6 +382,12 @@ impl Placed {
                 before: matrix,
             },
         }
+    }
+
+    /// Its vertices were in another list a frame ago, or none.
+    pub fn moved_from(mut self, vertices: u64) -> Self {
+        self.record.vertices_before = vertices;
+        self
     }
 }
 

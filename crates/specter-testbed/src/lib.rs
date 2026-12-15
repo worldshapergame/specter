@@ -54,12 +54,19 @@ pub fn device() -> Any<Device> {
             .push_next(&mut core13)
             .push_next(&mut core12);
         let device = instance.create_device(physical, &info, None)?;
-        match specter_vk::game_device() {
-            Some(made) if made.abilities.ray_query => {}
-            _ => return Err("this card does not trace rays".into()),
-        }
+        let made = specter_vk::game_device().filter(|made| made.abilities.ray_query);
+        let made = made.ok_or("this card does not trace rays")?;
         let queue = device.get_device_queue(family, 0);
-        Ok(Device { instance, physical, device, queue, family, lock: QueueLock::default() })
+        Ok(Device {
+            instance,
+            physical,
+            device,
+            queue,
+            family,
+            lock: QueueLock::default(),
+            loader: made.loader,
+            ngx: made.abilities.ngx,
+        })
     }
 }
 

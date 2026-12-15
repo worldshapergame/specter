@@ -4,12 +4,14 @@
   tour.py NAME [--stock] [--map gm_construct] [--stops tools/testbed/gm_construct.json]
 
 The results go to runs/NAME: one PNG per stop, times.json, specter.log and DXVK's log. --stock takes Specter's files out
-first, so the same tour shows the plain game. Source keeps its video settings in the registry, shared by every copy of
+first, so the same tour shows the plain game. Ray Reconstruction is there where SPECTER_DLSS_SDK names NVIDIA's DLSS SDK. Source keeps its video settings in the registry, shared by every copy of
 the game, so they are saved before the run and put back after it.
 """
 import argparse
 import json
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +22,7 @@ GAME = ROOT / "testbed" / "GarrysMod"
 # Where the 64-bit game looks for d3d9.dll first: the folder of the engine's own DLLs
 PLACE = GAME / "bin/win64"
 OURS = {"d3d9.dll": ROOT / "target/release/d3d9.dll", "specter_dxvk.dll": ROOT / "build/dxvk/specter_dxvk.dll"}
+NVIDIA = "nvngx_dlssd.dll"
 LOGS = ["bin/win64/specter.log", "bin/win64/gmod_win64_d3d9.log", "garrysmod/console.log"]
 SETTINGS = r"HKCU\Software\Valve\Source\garrysmod\Settings"
 
@@ -27,6 +30,26 @@ SETTINGS = r"HKCU\Software\Valve\Source\garrysmod\Settings"
 def running():
     listing = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, errors="replace").stdout
     return [line for line in listing.splitlines() if line.lower().startswith(('"gmod', '"hl2.exe'))]
+
+
+def parts(out, frames):
+    """The card's mean time for each part of a frame at each stop, from what Specter's log says about every 64 frames."""
+    log = (out / "specter.log").read_text(encoding="utf-8", errors="replace")
+    begun = re.search(r"begun at ([\d.]+)", log)
+    said = re.findall(r"^ *([\d.]+)  on the card: [\d.]+ ms over \d+ frames: (.*)$", log, re.M)
+    found = {}
+    for row in json.loads((out / "times.json").read_text()):
+        # (its picture is saved when its frames are over)
+        end = (out / f"{row['name']}.png").stat().st_mtime - float(begun[1])
+        start = end - frames * row["mean_ms"] / 1000
+        sums = {}
+        for time_said, text in said:
+            if start < float(time_said) <= end + 0.02:
+                for part in text.split(", "):
+                    name, ms = part.rsplit(" ", 1)
+                    sums.setdefault(name, []).append(float(ms))
+        found[row["name"]] = {name: sum(all_) / len(all_) for name, all_ in sums.items()}
+    return found
 
 
 def main():
@@ -53,6 +76,11 @@ def main():
             target.unlink(missing_ok=True)
         else:
             shutil.copy2(built, target)
+    sdk = os.environ.get("SPECTER_DLSS_SDK")
+    if sdk and not args.stock:
+        shutil.copy2(pathlib.Path(sdk) / "lib/Windows_x86_64/rel" / NVIDIA, PLACE / NVIDIA)
+    else:
+        (PLACE / NVIDIA).unlink(missing_ok=True)
     for log in [GAME / log for log in LOGS] + list(PLACE.glob("trace-*")):
         log.unlink(missing_ok=True)
 
@@ -72,7 +100,7 @@ def main():
                "-windowed", "-noborder", "-w", width, "-h", height, "+volume", "0", "+fps_max", "0", "+mat_vsync", "0",
                "+engine_no_focus_sleep", "0", "+cl_showhints", "0", "+sv_cheats", "1", "+maxplayers", "1", *args.extra, "+map", args.map]
     start = time.time()
-    game = subprocess.Popen(command, cwd=GAME)
+    game = subprocess.Popen(command, cwd=GAME, env={**os.environ, "SPECTER_TIMES": "1"})
     done = data / "out" / "done.txt"
     verdict = "timeout"
     while time.time() - start < args.timeout:
@@ -99,9 +127,13 @@ def main():
     lua.unlink(missing_ok=True)
     print(f"{args.name}: {verdict} after {time.time() - start:.0f} s")
     if (out / "times.json").exists():
+        card = {} if args.stock else parts(out, plan["frames"])
         for row in json.loads((out / "times.json").read_text()):
             away = "  (its window was not in front: not a fair time)" if row.get("away") else ""
             print(f"  {row['name']:<12} {row['mean_ms']:7.2f} ms mean  {row['slowest_1pct_ms']:7.2f} ms slowest 1%{away}")
+            if of := card.get(row["name"]):
+                listed = ", ".join(f"{name} {ms:.2f}" for name, ms in of.items())
+                print(f"  {'':<12} {sum(of.values()):7.2f} ms on the card: {listed}")
     sys.exit(0 if verdict == "done" else 1)
 
 

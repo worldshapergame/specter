@@ -1,0 +1,17 @@
+[package]
+name = "specter-vendor"
+description = "What the makers of graphics cards offer, as far as Specter uses it: NVIDIA's Ray Reconstruction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ash = { workspace = true }
+specter-core = { workspace = true }
+
+[build-dependencies]
+cc = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ngx)"] }

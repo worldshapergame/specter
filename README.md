@@ -10,7 +10,7 @@ scene. Garry's Mod comes first. The engine knows nothing about any one game, so 
 |---|---|---|
 | 1 | Specter's `d3d9.dll` runs the game on Vulkan with ray tracing switched on | done |
 | 2 | The game's scene in the ray tracer: map, props, characters, effects, mirrors, water | done |
-| 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | next |
+| 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | being built: Ray Reconstruction runs |
 | 4 | Materials and surface depth from plain game textures | |
 | 5 | Refraction, colour splitting, caustics, thin films, water, fog | |
 | 6 | Traced sound | |
@@ -48,6 +48,10 @@ cargo build --release
 
 `target/release/d3d9.dll` and `build/dxvk/specter_dxvk.dll` belong side by side.
 
+For DLSS Ray Reconstruction, get [NVIDIA's DLSS SDK](https://github.com/NVIDIA/DLSS), name its folder in
+`SPECTER_DLSS_SDK` before `cargo build`, and put its `nvngx_dlssd.dll` beside the two DLLs. The SDK has NVIDIA's own
+licence and is not part of this repository. Without it everything still builds, and the picture stays uncleaned.
+
 `target/release/d3d9_probe <d3d9.dll> <out.bmp>` draws a few frames through any `d3d9.dll` without a game, which is the
 quickest check that a build works.
 
@@ -67,6 +71,7 @@ RTX 5060 Ti, without frame generation.
 | `crates/specter-vk` | The Vulkan seam: adds ray tracing to the game's device |
 | `crates/capture-d3d9` | The `d3d9.dll` a Direct3D 9 game loads |
 | `crates/specter-render`, `shaders` | The Vulkan renderer and its Slang kernels |
+| `crates/specter-vendor` | The seam to NVIDIA's DLSS SDK, empty when built without it |
 | `crates/game-gmod` | Garry's Mod's archives, maps, textures, materials and models |
 | `crates/specter-testbed` | Tests that need a graphics card but no game |
 | `third_party/dxvk`, `patches/dxvk` | DXVK, unmodified, and Specter's patches to it |

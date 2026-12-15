@@ -106,7 +106,7 @@ pub type Transform = [[f32; 4]; 3];
 
 pub const IN_PLACE: Transform = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layer {
     World,
     /// Surroundings only seen through the world's openings.

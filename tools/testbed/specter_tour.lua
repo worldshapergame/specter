@@ -11,7 +11,7 @@ if SERVER then
     local function place(thing)
         local pos, ang = Vector(unpack(thing.pos)), Angle(thing.pitch or 0, thing.yaw or 0, 0)
         if thing.kind == "decal" then return util.Decal(thing.name, pos, Vector(unpack(thing.to))) end
-        local class = ({ prop = "prop_physics", ragdoll = "prop_ragdoll", fire = "env_fire", sprite = "env_sprite" })[thing.kind]
+        local class = ({ prop = "prop_physics", ragdoll = "prop_ragdoll", fire = "env_fire", sprite = "env_sprite", walker = "prop_dynamic" })[thing.kind]
         local ent = ents.Create(class or thing.class)
         if not IsValid(ent) then return print("specter_tour: no " .. (class or thing.class)) end
         if thing.model then ent:SetModel(thing.model) end
@@ -42,6 +42,17 @@ if SERVER then
             ent:Fire("StartFire")
         elseif thing.kind == "npc" then
             ent:SetSchedule(SCHED_NPC_FREEZE)
+        elseif thing.kind == "walker" then
+            -- To and fro across its place, walking all the while
+            ent:Fire("SetDefaultAnimation", thing.walk)
+            ent:Fire("SetAnimation", thing.walk)
+            local side, reach, speed = ang:Forward(), thing.reach or 60, thing.speed or 70
+            hook.Add("Tick", ent, function()
+                local at = (CurTime() * speed / reach) % 4
+                local there = at < 2
+                ent:SetPos(pos + side * reach * (there and at - 1 or 3 - at))
+                ent:SetAngles(there and ang or ang + Angle(0, 180, 0))
+            end)
         end
     end
 
@@ -87,7 +98,10 @@ end
 
 hook.Add("CalcView", "specter_tour", function()
     if stop > 0 and plan.stops[stop] then
-        return { origin = origin, angles = angles, fov = plan.fov or 90, drawviewer = false }
+        -- A stop that turns ends where it would stand
+        local left = plan.settle + plan.frames + 1 - (frame + 1)
+        local turned = Angle(angles.p, angles.y - (plan.stops[stop].turn or 0) * left, 0)
+        return { origin = origin, angles = turned, fov = plan.fov or 90, drawviewer = false }
     end
 end)
 hook.Add("HUDShouldDraw", "specter_tour", function() return false end)

@@ -1,10 +1,6 @@
 // What the eye meets first, without light: the check that the scene stands where the game's does.
 import scene;
 
-static const uint VIEW_COLOR = 0;
-static const uint VIEW_NORMAL = 1;
-static const uint VIEW_MATERIAL = 2;
-
 // The most see-through surfaces looked through along one ray.
 static const uint MOST_LAYERS = 24;
 
@@ -13,6 +9,14 @@ struct Hit
     bool any;
     float distance;
     Surface surface;
+    uint instance, part, triangle;
+    float2 corner;
+    float3x4 toWorld;
+
+    Places places()
+    {
+        return placesAt(instance, part, triangle, corner, toWorld);
+    }
 };
 
 float footprint(Surface s, float3 along, float distance, float spread)
@@ -47,16 +51,25 @@ Hit trace(float3 from, float3 along, float nearest, uint layer, float spread)
         return hit;
     hit.any = true;
     hit.distance = query.CommittedRayT();
-    hit.surface = surfaceAt(query.CommittedInstanceID(), query.CommittedGeometryIndex(),
-        query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(), query.CommittedObjectToWorld3x4());
+    hit.instance = query.CommittedInstanceID();
+    hit.part = query.CommittedGeometryIndex();
+    hit.triangle = query.CommittedPrimitiveIndex();
+    hit.corner = query.CommittedTriangleBarycentrics();
+    hit.toWorld = query.CommittedObjectToWorld3x4();
+    hit.surface = surfaceAt(hit.instance, hit.part, hit.triangle, hit.corner, hit.toWorld);
     return hit;
 }
 
-float3 screenCurve(float3 c)
+// What a pixel shows most of. What is seen in a mirror is where it seems to be, behind the mirror.
+struct Guide
 {
-    c = saturate(c);
-    return select(c <= 0.0031308, c * 12.92, 1.055 * pow(c, 1 / 2.4) - 0.055);
-}
+    float weight; // how much of the pixel it is
+    bool any;     // false: it is the sky
+    Hit hit;
+    float3 color;
+    float3x3 turn; // from the world to where it seems to be
+    float3 shift;
+};
 
 // What a ray has gathered, and how much of what lies further on still reaches the eye.
 struct Sight
@@ -73,6 +86,24 @@ struct Sight
     float3 within;
     float half;
     float since;
+    // From the world to where what the ray meets now seems to be
+    float3x3 turn;
+    float3 shift;
+    Guide guide;
+
+    [mutating]
+    void see(Hit hit, float3 shown, float share)
+    {
+        float weight = dot(clear, float3(0.2126, 0.7152, 0.0722)) * share;
+        if (weight <= guide.weight)
+            return;
+        guide.weight = weight;
+        guide.any = true;
+        guide.hit = hit;
+        guide.color = shown;
+        guide.turn = turn;
+        guide.shift = shift;
+    }
 
     [mutating]
     void fade(float3 to, float by, float length)
@@ -124,6 +155,10 @@ struct Sight
             {
                 from += along * hit.distance;
                 along = reflect(along, s.flat);
+                // x - 2 n (n . (x - from)), and then as before
+                float3 n = mul(turn, s.flat);
+                shift += 2 * dot(from, s.flat) * n;
+                turn -= 2 * float3x3(n.x * s.flat, n.y * s.flat, n.z * s.flat);
                 from += along * 1e-2;
                 nearest = 0;
                 own = LAYER_OWN;
@@ -139,6 +174,7 @@ struct Sight
             color += clear * c * ((m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : a);
             if ((m.flags & MATERIAL_ADD) != 0)
                 continue;
+            see(hit, shown.color, a);
             clear *= 1 - a;
             if (all(clear < 0.002))
                 return false;
@@ -149,20 +185,49 @@ struct Sight
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void main(uint3 pixel : SV_DispatchThreadID)
+void main(uint3 id : SV_DispatchThreadID)
 {
-    if (any(pixel.xy >= uint2(frame->width, frame->height)))
+    uint2 pixel = id.xy;
+    if (any(pixel >= frame->size))
         return;
-    float2 at = (pixel.xy + 0.5) / float2(frame->width, frame->height) * 2 - 1;
-    float3 along = normalize(frame->forward + at.x * frame->right - at.y * frame->up);
-    float spread = 2 * length(frame->up) / frame->height;
+    Eye eye = frame->eye;
+    float2 size = float2(frame->size);
+    float2 at = (pixel + 0.5 + frame->jitter) / size * 2 - 1;
+    float3 along = normalize(eye.forward + at.x * eye.right - at.y * eye.up);
 
     Sight sight = {};
-    sight.from = frame->position;
+    sight.from = eye.position;
     sight.along = along;
-    sight.spread = spread;
+    sight.spread = frame->spread;
     sight.clear = 1;
+    sight.turn = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
     if (sight.look(LAYER_HELD) && sight.look(LAYER_WORLD) && sight.look(LAYER_FAR))
+    {
         sight.color += sight.clear * skyAt(sight.along);
-    picture[pixel.xy] = float4(frame->view == VIEW_COLOR ? screenCurve(sight.color) : sight.color, 1);
+        float weight = dot(sight.clear, float3(0.2126, 0.7152, 0.0722));
+        if (weight > sight.guide.weight)
+            sight.guide.any = false;
+    }
+    light[pixel] = float4(sight.color, 1);
+
+    Guide guide = sight.guide;
+    if (!guide.any)
+    {
+        // As far as there is: only the eye's turning moves it
+        diffuseGuide[pixel] = 0.5;
+        specularGuide[pixel] = 0;
+        normalGuide[pixel] = float4(-along, 1);
+        depthGuide[pixel] = 0;
+        motionGuide[pixel] = frame->before.findAlong(along, size) - eye.findAlong(along, size);
+        return;
+    }
+    Places places = guide.hit.places();
+    float3 now = mul(guide.turn, places.now) + guide.shift;
+    float3 before = mul(guide.turn, places.before) + guide.shift;
+    diffuseGuide[pixel] = guide.color;
+    specularGuide[pixel] = 0.04;
+    normalGuide[pixel] = float4(mul(guide.turn, guide.hit.surface.normal), 1);
+    // 1 a unit away from the eye, 0 at no end
+    depthGuide[pixel] = 1 / max(dot(now - eye.position, eye.forward), 1);
+    motionGuide[pixel] = frame->before.find(before, size) - eye.find(now, size);
 }

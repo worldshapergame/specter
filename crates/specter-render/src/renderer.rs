@@ -1,15 +1,18 @@
 //! The passes that draw a frame, and the frames on their way to the screen.
 
+use crate::clean::{Cleaner, resource};
+use crate::clock::{Clock, Times};
 use crate::geometry::{Placed, Top};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
 use crate::kernel::Kernel;
-use crate::moving::{Around, Drawn, Makers, Moving};
+use crate::moving::{Around, Drawn, Makers, Moving, Trail};
 use crate::store::{Shown, Still, Store};
-use crate::{Error, Result};
+use crate::{Error, Options, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::scene::Camera;
+use specter_vendor::reconstruction::Inputs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,21 +26,67 @@ pub enum View {
     Material,
 }
 
+/// A camera as the kernels read it: to the right and upwards as long as the tangents of half the picture.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Eye {
+    position: [f32; 3],
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+}
+
+impl Eye {
+    fn of(camera: &Camera) -> Self {
+        Eye {
+            position: camera.position,
+            forward: camera.forward,
+            right: camera.right.map(|value| value * camera.tangent[0]),
+            up: camera.up.map(|value| value * camera.tangent[1]),
+        }
+    }
+}
+
+/// What the kernels know of a frame: `Frame` in shaders/scene.slang.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Frame {
-    position: [f32; 3],
+    eye: Eye,
+    /// Where it was a frame ago.
+    before: Eye,
+    /// Of the traced picture, and of the one shown.
+    size: [u32; 2],
+    shown: [u32; 2],
+    /// How far from the middle of its pixel each ray goes through the picture, in pixels.
+    jitter: [f32; 2],
     units_per_meter: f32,
-    forward: [f32; 3],
-    width: u32,
-    right: [f32; 3],
-    height: u32,
-    up: [f32; 3],
-    view: u32,
+    /// Half the angle one shown pixel is wide, doubled: how much wider a ray gets with each unit of its way.
+    spread: f32,
     instances: u64,
     materials: u64,
     sky: i32,
-    spare: u32,
+    view: u32,
+    /// Not 0: the picture is taken from what was cleaned.
+    cleaned: u32,
+    number: u32,
+}
+
+/// A number below 1 that no earlier one is close to, for each number from 1: Halton's.
+fn spread_out(mut number: u32, base: u32) -> f32 {
+    let (mut value, mut part) = (0.0, 1.0);
+    while number > 0 {
+        part /= base as f32;
+        value += part * (number % base) as f32;
+        number /= base;
+    }
+    value
+}
+
+/// Where in their pixels the rays of a frame go: from -0.5 to 0.5.
+fn jitter(number: u32, scale: f32) -> [f32; 2] {
+    // (NVIDIA asks for at least 32 places, and for more the fewer pixels are traced)
+    let places = ((8.0 / (scale * scale)).ceil() as u32).max(32);
+    [2, 3].map(|base| spread_out(number % places + 1, base) - 0.5)
 }
 
 /// Where a finished picture goes: an image in the general layout.
@@ -78,7 +127,7 @@ struct Slot {
     commands: vk::CommandBuffer,
     set: vk::DescriptorSet,
     numbers: Buffer,
-    clock: vk::QueryPool,
+    clock: Clock,
     top: Top,
     moving: Moving,
     held: Held,
@@ -86,13 +135,39 @@ struct Slot {
     frame: u32,
 }
 
+/// The images a picture is made in, all as large as the traced one: its light, and what is known of the surface seen.
+struct Traced {
+    /// The light, what comes back evenly, what as from a mirror, the normal and roughness, the depth, the motion.
+    images: [Image; 6],
+    fresh: bool,
+}
+
+const TRACED: [(&str, vk::Format); 6] = [
+    ("light", vk::Format::R16G16B16A16_SFLOAT),
+    ("diffuse", vk::Format::B10G11R11_UFLOAT_PACK32),
+    ("specular", vk::Format::B10G11R11_UFLOAT_PACK32),
+    ("normals", vk::Format::R16G16B16A16_SFLOAT),
+    ("depth", vk::Format::R32_SFLOAT),
+    ("motion", vk::Format::R16G16_SFLOAT),
+];
+const CLEAN: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+
+/// The last frame's, for the next one.
+struct Before {
+    camera: Camera,
+    when: Instant,
+}
+
 pub struct Renderer {
     store: Arc<Store>,
+    options: Options,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
     primary: Kernel,
+    finish: Kernel,
     makers: Makers,
+    cleaner: Cleaner,
     slots: Vec<Slot>,
     /// The number of the last frame the card finished, which the card writes itself.
     finished: Buffer,
@@ -103,27 +178,35 @@ pub struct Renderer {
     lasting_placed: Vec<Placed>,
     /// Which part of the store's lists is the next one for that.
     turn: u32,
+    trail: Trail,
+    before: Option<Before>,
+    traced: Option<Traced>,
+    /// The cleaned one, as large as what is shown, and whether it was never used.
+    clean: Option<(Image, bool)>,
+    times: Times,
+    /// The last frame whose times are in there.
+    timed: u32,
     picture: Option<Image>,
     /// What left the scene since the last frame, held by the next one until it is done.
     leaving: Held,
 }
 
 impl Renderer {
-    pub fn new(gpu: Gpu) -> Result<Self> {
+    pub fn new(gpu: Gpu, options: Options) -> Result<Self> {
         let store = Arc::new(Store::new(gpu)?);
         let gpu = &store.gpu;
         let device = &gpu.device;
-        let kinds = [
-            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
-            vk::DescriptorType::STORAGE_IMAGE,
-            vk::DescriptorType::SAMPLER,
-        ];
+        let cleaner = Cleaner::new(gpu, options.model);
+        // Two kinds, then the picture, the traced images and the cleaned one
+        let mut kinds =
+            vec![vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, vk::DescriptorType::SAMPLER];
+        kinds.resize(2 + 1 + TRACED.len() + 1, vk::DescriptorType::STORAGE_IMAGE);
         let bindings: Vec<_> = (0..)
-            .zip(kinds)
+            .zip(&kinds)
             .map(|(number, kind)| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(number)
-                    .descriptor_type(kind)
+                    .descriptor_type(*kind)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
@@ -143,8 +226,8 @@ impl Renderer {
                     .push_constant_ranges(&[constants]),
                 None,
             )?;
-            let sizes =
-                kinds.map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: SLOTS as u32 });
+            let size = |ty: &_| vk::DescriptorPoolSize { ty: *ty, descriptor_count: SLOTS as u32 };
+            let sizes: Vec<_> = kinds.iter().map(size).collect();
             let pool = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default().max_sets(SLOTS as u32).pool_sizes(&sizes),
                 None,
@@ -156,6 +239,8 @@ impl Renderer {
             )?;
             let primary = include_bytes!(concat!(env!("OUT_DIR"), "/primary.spv"));
             let primary = Kernel::new(device, layout, primary)?;
+            let finish = include_bytes!(concat!(env!("OUT_DIR"), "/finish.spv"));
+            let finish = Kernel::new(device, layout, finish)?;
             let vertices = include_bytes!(concat!(env!("OUT_DIR"), "/moving_vertices.spv"));
             let triangles = include_bytes!(concat!(env!("OUT_DIR"), "/moving_triangles.spv"));
             let makers = Makers {
@@ -168,7 +253,7 @@ impl Renderer {
                 let samplers = [vk::DescriptorImageInfo::default().sampler(store.sampler)];
                 let write = vk::WriteDescriptorSet::default()
                     .dst_set(set)
-                    .dst_binding(2)
+                    .dst_binding(1)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&samplers);
                 device.update_descriptor_sets(&[write], &[]);
@@ -182,7 +267,10 @@ impl Renderer {
                 layout,
                 pool,
                 primary,
+                finish,
                 makers,
+                cleaner,
+                options,
                 slots,
                 finished,
                 frame: 0,
@@ -190,6 +278,12 @@ impl Renderer {
                 lasting: Moving::default(),
                 lasting_placed: Vec::new(),
                 turn: 0,
+                trail: Trail::default(),
+                before: None,
+                traced: None,
+                clean: None,
+                times: Times::default(),
+                timed: 0,
                 picture: None,
                 leaving: Held::default(),
                 store,
@@ -207,6 +301,7 @@ impl Renderer {
         if let Some(old) = std::mem::replace(&mut self.still, still) {
             old.retire(&mut self.leaving);
         }
+        self.before = None;
         // What stays does so in its own place only
         self.lasting.retire(&mut self.leaving);
         self.lasting_placed.clear();
@@ -216,24 +311,32 @@ impl Renderer {
         self.still.is_some()
     }
 
-    /// The card's time for a frame, in milliseconds, once it is finished.
-    fn time_of(&self, slot: usize) -> Option<f32> {
-        let slot = &self.slots[slot];
-        let mut ticks = [0u64; 2];
-        let flags = vk::QueryResultFlags::TYPE_64;
-        let gpu = &self.store.gpu;
-        if slot.frame == 0 {
-            return None;
-        }
-        // SAFETY: the pool is live and holds two times; before they are written this fails, which is no harm.
-        unsafe { gpu.device.get_query_pool_results(slot.clock, 0, &mut ticks, flags).ok()? };
-        Some(ticks[1].saturating_sub(ticks[0]) as f32 * gpu.tick * 1e-6)
+    /// Waits until Ray Reconstruction is ready, or found not to be there: for tests.
+    pub fn settle(&mut self) -> bool {
+        self.cleaner.settle()
     }
 
-    /// The card's time for the newest finished frame, in milliseconds.
-    pub fn card_time(&self) -> f32 {
-        let newest = (0..SLOTS).map(|back| (self.frame as usize + SLOTS - back) % SLOTS);
-        newest.into_iter().find_map(|slot| self.time_of(slot)).unwrap_or(0.0)
+    /// Adds up the times of the frames that are finished.
+    fn read_times(&mut self) {
+        while self.timed != self.frame {
+            let next = self.timed.wrapping_add(1).max(1);
+            if !self.done(next) {
+                return;
+            }
+            self.timed = next;
+            let slot = &self.slots[next as usize % SLOTS];
+            if slot.frame == next
+                && let Some(times) = slot.clock.read(&self.store.gpu)
+            {
+                self.times.add(&times);
+            }
+        }
+    }
+
+    /// The card's mean time for each part of a frame, in milliseconds, since this was asked last, and for how many frames.
+    pub fn card_times(&mut self) -> (u32, Vec<(&'static str, f32)>) {
+        self.read_times();
+        self.times.take()
     }
 
     fn done(&mut self, frame: u32) -> bool {
@@ -262,20 +365,53 @@ impl Renderer {
         Ok(())
     }
 
-    fn picture(&mut self, width: u32, height: u32) -> Result<(vk::Image, vk::ImageView, bool)> {
-        let extent = vk::Extent2D { width, height };
-        if let Some(picture) = &self.picture
-            && picture.extent == extent
-        {
-            return Ok((picture.raw, picture.view, false));
+    /// Makes the images for a picture of these sizes, where those there are for others.
+    fn make_images(&mut self, traced: [u32; 2], shown: [u32; 2], cleaned: bool) -> Result<()> {
+        let gpu = &self.store.gpu;
+        let of = |[width, height]: [u32; 2]| vk::Extent2D { width, height };
+        let both = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+        if self.picture.as_ref().is_none_or(|picture| picture.extent != of(shown)) {
+            self.leaving.images.extend(self.picture.take());
+            let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
+            let format = vk::Format::R8G8B8A8_UNORM;
+            self.picture = Some(gpu.image("picture", of(shown), format, 1, usage)?);
         }
-        self.leaving.images.extend(self.picture.take());
-        let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
-        let format = vk::Format::R8G8B8A8_UNORM;
-        let picture = self.store.gpu.image("picture", extent, format, 1, usage)?;
-        let found = (picture.raw, picture.view, true);
-        self.picture = Some(picture);
-        Ok(found)
+        if self.traced.as_ref().is_none_or(|old| old.images[0].extent != of(traced)) {
+            self.leaving.images.extend(self.traced.take().into_iter().flat_map(|old| old.images));
+            let mut images = Vec::new();
+            for (name, format) in TRACED {
+                match gpu.image(name, of(traced), format, 1, both) {
+                    Ok(image) => images.push(image),
+                    Err(error) => {
+                        images.drain(..).for_each(|image| gpu.free_image(image));
+                        return Err(error);
+                    }
+                }
+            }
+            if let Ok(images) = images.try_into() {
+                self.traced = Some(Traced { images, fresh: true });
+            }
+        }
+        // (without a cleaner there is still something to name in its place, as small as can be)
+        let size = of(if cleaned { shown } else { [1, 1] });
+        if self.clean.as_ref().is_none_or(|(clean, _)| clean.extent != size) {
+            self.leaving.images.extend(self.clean.take().map(|(clean, _)| clean));
+            let usage =
+                both | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            self.clean = Some((gpu.image("clean", size, CLEAN, 1, usage)?, true));
+        }
+        Ok(())
+    }
+
+    /// Whether nothing of the frame before is to be seen in one from this camera.
+    fn cut(&self, camera: &Camera) -> bool {
+        const FURTHEST: f32 = 300.0;
+        self.before.as_ref().is_none_or(|Before { camera: before, .. }| {
+            let sum =
+                |a: [f32; 3], b: [f32; 3]| -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+            let apart = std::array::from_fn(|i| camera.position[i] - before.position[i]);
+            sum(apart, apart) > FURTHEST * FURTHEST || sum(camera.forward, before.forward) < 0.3
+        })
     }
 
     /// Records one picture of the scene and everything the game drew, and its copy to `target` if there is one. What comes
@@ -291,13 +427,18 @@ impl Renderer {
         if self.slots[at].frame != 0 {
             self.wait(self.slots[at].frame)?;
         }
+        self.read_times();
+        self.cleaner.tidy(number);
         // Without a scene of its own, everything there is was drawn by the game
         let (units_per_meter, far_scale, still_number) = self
             .still
             .as_ref()
             .map_or((1.0, 1.0, 0), |still| (still.units_per_meter, still.far_scale, still.number));
-        let (width, height) = (shot.width.max(1), shot.height.max(1));
-        let (picture, view, fresh) = self.picture(width, height)?;
+        let shown = [shot.width.max(1), shot.height.max(1)];
+        let cleaned = shot.view == View::Color && self.cleaner.ready();
+        let traced = if cleaned { self.options.traced(shown) } else { shown };
+        self.make_images(traced, shown, cleaned)?;
+        let cut = self.cut(&shot.camera);
         let store = self.store.clone();
         let gpu = &store.gpu;
         let device = &gpu.device;
@@ -306,90 +447,144 @@ impl Renderer {
         std::mem::swap(&mut slot.held, &mut self.leaving);
         let commands = slot.commands;
         let placed = self.still.as_ref().map_or(&[][..], |still| &still.placed);
-        // SAFETY: the slot's last frame is finished, so nothing of it is in use; everything else recorded here lives
-        // until this frame is finished too.
+        let (Some(picture), Some(images), Some((clean, clean_fresh))) =
+            (&self.picture, &mut self.traced, &mut self.clean)
+        else {
+            return Err(Error("no picture".into()));
+        };
+        let now = Instant::now();
+        // SAFETY: the slot's last frame is finished, so nothing of it is in use but its vertices, by the frame after it,
+        // which only goes before this one on the card; everything else recorded here lives until this frame is
+        // finished too.
         unsafe {
             device.reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             device.begin_command_buffer(commands, &begin)?;
-            device.cmd_reset_query_pool(commands, slot.clock, 0, 2);
-            let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
-            device.cmd_write_timestamp2(commands, stage, slot.clock, 0);
+            slot.clock.start(gpu, commands);
             let mut work = Work { gpu, commands, held: &mut slot.held };
             let around = Around { camera: shot.camera, far_scale };
             let part = (&*store, at as u32);
+            let trail = &mut self.trail;
             let mut moving =
-                slot.moving.make(&mut work, &self.makers, part, game.drawn, &around)?;
+                slot.moving.make(&mut work, &self.makers, part, game.drawn, &around, trail)?;
             if let Some(drawn) = game.lasting {
                 self.lasting.retire(work.held);
                 self.lasting_placed.clear();
                 let part = (&*store, SLOTS as u32 + self.turn);
                 self.turn = (self.turn + 1) % TURNS;
+                let trail = &mut Trail::default();
                 self.lasting_placed =
-                    self.lasting.make(&mut work, &self.makers, part, drawn, &around)?;
+                    self.lasting.make(&mut work, &self.makers, part, drawn, &around, trail)?;
             }
             moving.extend_from_slice(&self.lasting_placed);
             let sky = game.sky.map(|sky| store.name_sky(at as u32, sky)).transpose()?;
             let (top, instances) = slot.top.build(&mut work, (placed, still_number), &moving)?;
+            slot.clock.part(gpu, commands, "scene");
 
-            let scaled = |axis: [f32; 3], by: f32| axis.map(|value| value * by);
             let camera = &shot.camera;
-            let frame = Frame {
-                position: camera.position,
+            let before = self.before.as_ref().filter(|_| !cut).map_or(camera, |last| &last.camera);
+            let jitter = if cleaned { jitter(number, self.options.scale) } else { [0.0; 2] };
+            let mut frame = Frame {
+                eye: Eye::of(camera),
+                before: Eye::of(before),
+                size: traced,
+                shown,
+                jitter,
                 units_per_meter,
-                forward: camera.forward,
-                width,
-                right: scaled(camera.right, camera.tangent[0]),
-                height,
-                up: scaled(camera.up, camera.tangent[1]),
-                view: shot.view as u32,
+                spread: 2.0 * camera.tangent[1] / shown[1] as f32,
                 instances,
                 materials: store.materials_address,
                 sky: sky.map_or(-1, |number| number as i32),
-                spare: 0,
+                view: shot.view as u32,
+                cleaned: 0,
+                number,
             };
-            let bytes = slot.numbers.bytes();
-            let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
-            bytes[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
+            let general = vk::ImageLayout::GENERAL;
+            let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
+            let infos: Vec<_> = views
+                .map(|image| {
+                    vk::DescriptorImageInfo::default().image_view(image.view).image_layout(general)
+                })
+                .collect();
             let tops = [top];
             let mut tops = vk::WriteDescriptorSetAccelerationStructureKHR::default()
                 .acceleration_structures(&tops);
-            let general = vk::ImageLayout::GENERAL;
-            let infos = [vk::DescriptorImageInfo::default().image_view(view).image_layout(general)];
-            let writes = [
+            let mut writes = vec![
                 vk::WriteDescriptorSet::default()
                     .dst_set(slot.set)
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
                     .descriptor_count(1)
                     .push_next(&mut tops),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(slot.set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&infos),
             ];
+            for (binding, info) in (2..).zip(infos.chunks(1)) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(info),
+                );
+            }
             device.update_descriptor_sets(&writes, &[]);
 
-            if fresh {
-                let new = vk::ImageLayout::UNDEFINED;
-                gpu::transition(device, commands, picture, 1, new, general);
+            let new = vk::ImageLayout::UNDEFINED;
+            // (what was in it is drawn over, all of it)
+            gpu::transition(device, commands, picture.raw, 1, new, general);
+            let list = images.images.each_ref().map(|image| (image.raw, 1));
+            if std::mem::take(&mut images.fresh) {
+                gpu::transitions(device, commands, &list, new, general);
             }
-            let compute = vk::PipelineBindPoint::COMPUTE;
+            if std::mem::take(clean_fresh) {
+                gpu::transition(device, commands, clean.raw, 1, new, general);
+            }
             let sets = [slot.set, store.texture_set];
-            device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &sets, &[]);
             let address = slot.numbers.address.to_le_bytes();
-            let stages = vk::ShaderStageFlags::COMPUTE;
-            device.cmd_push_constants(commands, self.layout, stages, 0, &address);
-            device.cmd_bind_pipeline(commands, compute, self.primary.pipeline);
-            device.cmd_dispatch(commands, width.div_ceil(8), height.div_ceil(8), 1);
-            gpu::full_barrier(device, commands);
+            let run = |kernel: &Kernel, [width, height]: [u32; 2]| {
+                let compute = vk::PipelineBindPoint::COMPUTE;
+                device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &sets, &[]);
+                let stages = vk::ShaderStageFlags::COMPUTE;
+                device.cmd_push_constants(commands, self.layout, stages, 0, &address);
+                device.cmd_bind_pipeline(commands, compute, kernel.pipeline);
+                device.cmd_dispatch(commands, width.div_ceil(8), height.div_ceil(8), 1);
+                gpu::full_barrier(device, commands);
+            };
+            run(&self.primary, traced);
+            slot.clock.part(gpu, commands, "first");
+            if cleaned {
+                let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                gpu::transitions(device, commands, &list, general, read);
+                let [color, diffuse, specular, normals, depth, motion] =
+                    images.images.each_ref().map(resource);
+                let before = self.before.as_ref().map_or(now, |before| before.when);
+                let inputs = Inputs {
+                    color,
+                    diffuse,
+                    specular,
+                    normals,
+                    depth,
+                    motion,
+                    out: resource(clean),
+                    // (it asks how far the picture was moved, which is the other way round)
+                    jitter: jitter.map(|part| -part),
+                    reset: cut.into(),
+                    milliseconds: (now - before).as_secs_f32() * 1e3,
+                };
+                frame.cleaned = self.cleaner.run(commands, number, inputs).into();
+                gpu::transitions(device, commands, &list, read, general);
+                gpu::full_barrier(device, commands);
+                slot.clock.part(gpu, commands, "cleaning");
+            }
+            let bytes = slot.numbers.bytes();
+            let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
+            bytes[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
+            run(&self.finish, shown);
             if let Some(target) = target {
-                copy_over(device, commands, (picture, width, height), target);
+                copy_over(device, commands, (picture.raw, shown[0], shown[1]), target);
                 gpu::full_barrier(device, commands);
             }
-            device.cmd_write_timestamp2(commands, stage, slot.clock, 1);
+            slot.clock.part(gpu, commands, "finish");
             device.cmd_fill_buffer(commands, self.finished.raw, 0, 4, number);
             let seen = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -403,6 +598,7 @@ impl Renderer {
         // Only now: a frame that failed on the way is never waited for
         slot.frame = number;
         self.frame = number;
+        self.before = Some(Before { camera: shot.camera, when: now });
         Ok(commands)
     }
 
@@ -488,10 +684,7 @@ impl Slot {
             let commands =
                 vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1);
             let commands = device.allocate_command_buffers(&commands)?[0];
-            let clock = vk::QueryPoolCreateInfo::default()
-                .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(2);
-            let clock = device.create_query_pool(&clock, None)?;
+            let clock = Clock::new(gpu)?;
             let size = size_of::<Frame>() as u64;
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let numbers = gpu.buffer("frame", size, usage, MemoryLocation::CpuToGpu)?;
@@ -519,6 +712,8 @@ impl Drop for Renderer {
         }
         self.show(None);
         self.leaving.images.extend(self.picture.take());
+        self.leaving.images.extend(self.traced.take().into_iter().flat_map(|traced| traced.images));
+        self.leaving.images.extend(self.clean.take().map(|(clean, _)| clean));
         let store = self.store.clone();
         let gpu = &store.gpu;
         store.free(&mut self.leaving);
@@ -530,14 +725,16 @@ impl Drop for Renderer {
             // SAFETY: the card is done with every frame.
             unsafe {
                 gpu.device.destroy_command_pool(slot.pool, None);
-                gpu.device.destroy_query_pool(slot.clock, None);
             }
+            slot.clock.free(gpu);
         }
         gpu.free(std::mem::take(&mut self.finished));
         // SAFETY: as above; nothing made here is used after this.
         unsafe {
             let device = &gpu.device;
-            for pipeline in [self.primary.pipeline, self.makers.vertices, self.makers.triangles] {
+            let kernels = [&self.primary, &self.finish].map(|kernel| kernel.pipeline);
+            for pipeline in kernels.into_iter().chain([self.makers.vertices, self.makers.triangles])
+            {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_pipeline_layout(self.layout, None);

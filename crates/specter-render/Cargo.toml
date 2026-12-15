@@ -11,3 +11,4 @@ ash = { workspace = true }
 bytemuck = { version = "1", features = ["derive"] }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 specter-core = { workspace = true }
+specter-vendor = { workspace = true }

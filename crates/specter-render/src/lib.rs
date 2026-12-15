@@ -1,16 +1,21 @@
 //! Specter's renderer. It works on a Vulkan device someone else made: the game's, or a test's own.
 
+mod clean;
+mod clock;
 mod geometry;
 mod gpu;
 mod kernel;
 mod moving;
+mod options;
 mod renderer;
 mod store;
 mod textures;
 
 pub use gpu::{Device, Gpu, QueueLock};
 pub use moving::{Captured, Drawn, FOLDED, Shape};
+pub use options::Options;
 pub use renderer::{Game, Renderer, Shot, Target, View};
+pub use specter_vendor::reconstruction::Model;
 pub use store::{Finish, Shown, Still, Store};
 
 /// Why something on the graphics card could not be done.

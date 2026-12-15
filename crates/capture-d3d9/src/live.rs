@@ -9,7 +9,7 @@ use specter_core::game::{Drawing, Game};
 use specter_core::known::Known;
 use specter_core::say;
 use specter_core::view;
-use specter_render::{Captured, Gpu, QueueLock, Renderer, Shot, Target, View};
+use specter_render::{Captured, Gpu, Options, QueueLock, Renderer, Shot, Target, View};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -89,6 +89,8 @@ pub struct Live {
     down: bool,
     surface: Option<Com>,
     frame: u64,
+    /// After how many frames the log says what they took.
+    tell_every: u64,
     place: Option<String>,
     shared: Arc<Shared>,
     wishes: Option<Sender<Option<String>>>,
@@ -180,6 +182,8 @@ impl Live {
             queue,
             family,
             lock,
+            loader: made.loader,
+            ngx: made.abilities.ngx,
         };
         let game = adapter();
         let shared = Arc::new(Shared {
@@ -219,6 +223,7 @@ impl Live {
             down: false,
             surface: None,
             frame: 0,
+            tell_every: if std::env::var_os("SPECTER_TIMES").is_some() { 64 } else { 2048 },
             place: None,
             shared,
             wishes: Some(wishes),
@@ -521,7 +526,6 @@ impl Live {
     /// The game shows its frame.
     pub fn present(&mut self) {
         const LOOK_EVERY: u64 = 16;
-        const TELL_EVERY: u64 = 2048;
         if self.target == self.back {
             self.put_down();
         }
@@ -555,11 +559,15 @@ impl Live {
         {
             self.known.clone_from(&known);
         }
-        if self.frame % TELL_EVERY == TELL_EVERY - 1
+        if self.frame % self.tell_every == self.tell_every - 1
             && self.shared.ready.load(Relaxed)
-            && let Some(time) = self.shared.with(|renderer| renderer.card_time())
+            && let Some((frames, parts)) = self.shared.with(|renderer| renderer.card_times())
+            && frames > 0
         {
-            say!("frame {}: {time:.2} ms on the card", self.frame);
+            let all: f32 = parts.iter().map(|(_, time)| time).sum();
+            let parts: Vec<_> =
+                parts.iter().map(|(name, time)| format!("{name} {time:.3}")).collect();
+            say!("on the card: {all:.3} ms over {frames} frames: {}", parts.join(", "));
         }
         self.frame += 1;
     }
@@ -689,7 +697,7 @@ fn load(
     wished: &Receiver<Option<String>>,
 ) -> Result<(), Failed> {
     let start = std::time::Instant::now();
-    let renderer = Renderer::new(Gpu::new(card)?)?;
+    let renderer = Renderer::new(Gpu::new(card)?, Options::from_env())?;
     let store = renderer.store();
     *shared.renderer.lock().map_err(|_| "the renderer broke")? = Some(renderer);
     say!("renderer ready in {:.2} s", start.elapsed().as_secs_f32());

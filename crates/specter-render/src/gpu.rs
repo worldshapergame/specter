@@ -6,6 +6,7 @@ use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{
     Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
 };
+use specter_vendor::reconstruction::Card;
 use std::sync::Mutex;
 
 /// What the renderer needs to know of the device it works on.
@@ -16,6 +17,10 @@ pub struct Device {
     pub queue: vk::Queue,
     pub family: u32,
     pub lock: QueueLock,
+    /// The loader's `vkGetInstanceProcAddr`, for NVIDIA's library.
+    pub loader: vk::PFN_vkGetInstanceProcAddr,
+    /// The device has the extensions that library wants.
+    pub ngx: bool,
 }
 
 /// Keeps everyone else off the queue while work is handed in. A test's own device needs nothing here.
@@ -38,6 +43,8 @@ pub struct Gpu {
     pub scratch_alignment: u64,
     /// Nanoseconds to a tick of the card's clock.
     pub tick: f32,
+    /// What NVIDIA's library is started with, where it can be.
+    pub vendor: Option<Card>,
     queue: vk::Queue,
     lock: QueueLock,
     allocator: Mutex<Allocator>,
@@ -64,12 +71,13 @@ pub struct Image {
     pub raw: vk::Image,
     pub view: vk::ImageView,
     pub extent: vk::Extent2D,
+    pub format: vk::Format,
     allocation: Option<Allocation>,
 }
 
 impl Gpu {
     pub fn new(with: Device) -> Result<Self> {
-        let Device { instance, physical, device, queue, family, lock } = with;
+        let Device { instance, physical, device, queue, family, lock, loader, ngx } = with;
         // SAFETY: the handles are live by the maker's word, and made with the features Specter asks for.
         unsafe {
             let mut structure = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
@@ -92,12 +100,20 @@ impl Gpu {
                     .flags(vk::CommandPoolCreateFlags::TRANSIENT),
                 None,
             )?;
+            let vendor = ngx.then(|| Card {
+                instance: instance.handle(),
+                physical,
+                device: device.handle(),
+                get_instance: loader,
+                get_device: instance.fp_v1_0().get_device_proc_addr,
+            });
             Ok(Gpu {
                 acceleration: khr::acceleration_structure::Device::new(&instance, &device),
                 device,
                 family,
                 scratch_alignment: scratch_alignment.max(1),
                 tick,
+                vendor,
                 queue,
                 lock,
                 allocator: Mutex::new(allocator),
@@ -214,7 +230,7 @@ impl Gpu {
                     .subresource_range(whole(mips)),
                 None,
             )?;
-            Ok(Image { raw, view, extent, allocation: Some(allocation) })
+            Ok(Image { raw, view, extent, format, allocation: Some(allocation) })
         }
     }
 
@@ -363,20 +379,36 @@ pub fn transition(
     from: vk::ImageLayout,
     to: vk::ImageLayout,
 ) {
-    let barrier = vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-        .old_layout(from)
-        .new_layout(to)
-        .image(image)
-        .subresource_range(whole(mips));
-    // SAFETY: the caller records `commands` now and owns the image.
+    transitions(device, commands, &[(image, mips)], from, to);
+}
+
+/// Moves images, each with its number of levels, from one use to another.
+pub fn transitions(
+    device: &ash::Device,
+    commands: vk::CommandBuffer,
+    images: &[(vk::Image, u32)],
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+) {
+    let barriers: Vec<_> = images
+        .iter()
+        .map(|(image, mips)| {
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .old_layout(from)
+                .new_layout(to)
+                .image(*image)
+                .subresource_range(whole(*mips))
+        })
+        .collect();
+    // SAFETY: the caller records `commands` now and owns the images.
     unsafe {
         device.cmd_pipeline_barrier2(
             commands,
-            &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier)),
+            &vk::DependencyInfo::default().image_memory_barriers(&barriers),
         );
     }
 }

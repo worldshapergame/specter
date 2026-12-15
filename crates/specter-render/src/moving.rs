@@ -1,15 +1,15 @@
 //! What is not in the still scene: the game's draws of one frame, taken as its own vertex shaders placed them. They are
 //! turned back from the picture into the world, and made into one structure for each layer, anew for each frame.
 
-use crate::geometry::{GpuPart, GpuVertex, Placed, Structure, mask};
-use crate::gpu::{Buffer, Gpu, Held, Work, full_barrier};
+use crate::geometry::{GpuPart, GpuVertex, NOT_SEEN, Placed, Structure, mask};
+use crate::gpu::{Buffer, Held, Work, full_barrier};
 use crate::store::{Finish, GpuMaterial, MOVING_MATERIALS, MOVING_TEXTURES, Store};
 use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::scene::{Blend, Camera, IN_PLACE, Layer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What DXVK says of a captured draw: `SpecterDraw` in patches/dxvk.
 #[repr(C)]
@@ -59,6 +59,10 @@ impl Shape {
 #[derive(Debug, Clone, Copy)]
 pub struct Drawn {
     pub captured: Captured,
+    /// What tells it from others in the next frame, the surest first: numbers that stay the same for the same thing.
+    pub names: [u64; 2],
+    /// Where about it stands, to tell those of one name apart.
+    pub place: [f32; 3],
     /// The camera the game drew it with.
     pub camera: Camera,
     pub layer: Layer,
@@ -114,6 +118,53 @@ pub const FOLDED: u32 = 100;
 /// `D3DDECLTYPE` of three and of four plain numbers.
 const FLOATS: [u32; 2] = [2, 3];
 
+/// What a frame's draws leave for the next one to know them again by.
+#[derive(Default)]
+pub struct Trail {
+    /// All their vertices, by address.
+    vertices: u64,
+    draws: HashMap<Name, Vec<Left>>,
+    found: HashSet<u32>,
+}
+
+/// A name, how many vertices it has, and its layer.
+type Name = (u64, u32, Layer);
+
+struct Left {
+    place: [f32; 3],
+    first_vertex: u32,
+}
+
+impl Trail {
+    fn names(draw: &Drawn) -> [Name; 2] {
+        draw.names.map(|name| (name, draw.captured.vertices, draw.layer))
+    }
+
+    fn leave(&mut self, draw: &Drawn, first_vertex: u32) {
+        for name in Self::names(draw) {
+            let left = self.draws.entry(name).or_default();
+            left.push(Left { place: draw.place, first_vertex });
+        }
+    }
+
+    /// Where the vertices of a draw began in the frame before. Each is given out once, to the nearest.
+    fn find(&mut self, draw: &Drawn) -> Option<u32> {
+        // What went further in one frame is something else
+        const FURTHEST: f32 = 200.0;
+        let apart = |left: &Left| {
+            let parts = left.place.iter().zip(draw.place).map(|(a, b)| (a - b) * (a - b));
+            parts.sum::<f32>()
+        };
+        Self::names(draw).iter().find_map(|name| {
+            let left = self.draws.get(name)?.iter();
+            let left = left.filter(|left| !self.found.contains(&left.first_vertex));
+            let nearest = left.map(|left| (apart(left), left.first_vertex));
+            let (apart, first) = nearest.min_by(|a, b| a.0.total_cmp(&b.0))?;
+            (apart < FURTHEST * FURTHEST && self.found.insert(first)).then_some(first)
+        })
+    }
+}
+
 /// The pipelines that turn captured draws into geometry.
 pub struct Makers {
     pub layout: vk::PipelineLayout,
@@ -153,9 +204,9 @@ fn left_handed(camera: &Camera) -> bool {
     across.iter().zip(camera.forward).map(|(a, b)| a * b).sum::<f32>() > 0.0
 }
 
-/// Makes room for at least `size` bytes. Nothing on the card may be using the buffer any more.
+/// Makes room for at least `size` bytes. The card may still be reading the old ones for the frame after theirs.
 fn room(
-    gpu: &Gpu,
+    work: &mut Work,
     buffer: &mut Buffer,
     name: &str,
     size: u64,
@@ -163,8 +214,8 @@ fn room(
     location: MemoryLocation,
 ) -> Result<()> {
     if buffer.size < size {
-        let larger = gpu.buffer(name, size + size / 2, usage, location)?;
-        gpu.free(std::mem::replace(buffer, larger));
+        let larger = work.gpu.buffer(name, size + size / 2, usage, location)?;
+        work.held.buffers.push(std::mem::replace(buffer, larger));
     }
     Ok(())
 }
@@ -181,7 +232,8 @@ impl Moving {
     }
 
     /// Records the making of everything drawn, and gives what to put into the frame's scene. `slot` is the number of the
-    /// frame's part of the store's lists; nothing on the card may be using that or this any more.
+    /// frame's part of the store's lists; nothing on the card may be writing to that or this any more. `trail` is what the
+    /// frame before left, and what this one leaves afterwards.
     pub fn make(
         &mut self,
         work: &mut Work,
@@ -189,8 +241,10 @@ impl Moving {
         (store, slot): (&Store, u32),
         drawn: &[Drawn],
         around: &Around,
+        trail: &mut Trail,
     ) -> Result<Vec<Placed>> {
         let gpu = work.gpu;
+        let mut before = std::mem::take(trail);
         let triangles = |draw: &Drawn| {
             let captured = &draw.captured;
             draw.shape.triangles(match captured.indices {
@@ -219,13 +273,14 @@ impl Moving {
             | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
         let vertex_size = size_of::<GpuVertex>() as u64;
         let size = u64::from(all_vertices) * vertex_size;
-        room(gpu, &mut self.vertices, "moving vertices", size, read, MemoryLocation::GpuOnly)?;
+        room(work, &mut self.vertices, "moving vertices", size, read, MemoryLocation::GpuOnly)?;
         let size = u64::from(all_triangles) * 12;
-        room(gpu, &mut self.indices, "moving indices", size, read, MemoryLocation::GpuOnly)?;
+        room(work, &mut self.indices, "moving indices", size, read, MemoryLocation::GpuOnly)?;
         let parts_at = draws.len() * size_of::<Moved>();
         let size = (parts_at + draws.len() * size_of::<GpuPart>()) as u64;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
-        room(gpu, &mut self.lists, "moving draws", size, usage, MemoryLocation::CpuToGpu)?;
+        room(work, &mut self.lists, "moving draws", size, usage, MemoryLocation::CpuToGpu)?;
+        trail.vertices = self.vertices.address;
 
         let (mut records, mut parts) = (Vec::new(), Vec::new());
         let (mut textures, mut numbers) = (Vec::new(), HashMap::new());
@@ -300,7 +355,11 @@ impl Moving {
             parts.push(GpuPart {
                 first_index: first_triangle * 3,
                 material: Store::moving_material(slot, number as u32),
+                shift: before
+                    .find(draw)
+                    .map_or(NOT_SEEN, |first| first as i32 - first_vertex as i32),
             });
+            trail.leave(draw, first_vertex);
             first_vertex += captured.vertices;
             first_triangle += count * sides(draw);
         }
@@ -334,7 +393,7 @@ impl Moving {
             }
             full_barrier(&gpu.device, work.commands);
         }
-        self.build(work, &draws, &records, all_vertices, parts_at as u64)
+        self.build(work, &draws, &records, (all_vertices, before.vertices), parts_at as u64)
     }
 
     /// One structure for each layer that has anything.
@@ -343,7 +402,7 @@ impl Moving {
         work: &mut Work,
         draws: &[&Drawn],
         records: &[Moved],
-        all_vertices: u32,
+        (all_vertices, vertices_before): (u32, u64),
         parts_at: u64,
     ) -> Result<Vec<Placed>> {
         let gpu = work.gpu;
@@ -400,16 +459,14 @@ impl Moving {
             let Some(structure) = kept else { continue };
             infos.push((info.dst_acceleration_structure(structure.raw), scratch_size, own));
             scratch_size += scratch.next_multiple_of(gpu.scratch_alignment);
-            placed.push(Placed::at(
-                structure.address,
-                (self.vertices.address, self.indices.address, parts + 8 * start as u64),
-                &IN_PLACE,
-                mask(*layer),
-            ));
+            let parts = parts + (size_of::<GpuPart>() * start) as u64;
+            let lists = (self.vertices.address, self.indices.address, parts);
+            let placed_here = Placed::at(structure.address, lists, &IN_PLACE, mask(*layer));
+            placed.push(placed_here.moved_from(vertices_before));
         }
         let size = scratch_size + gpu.scratch_alignment;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
-        room(gpu, &mut self.scratch, "moving scratch", size, usage, MemoryLocation::GpuOnly)?;
+        room(work, &mut self.scratch, "moving scratch", size, usage, MemoryLocation::GpuOnly)?;
         let scratch = self.scratch.address.next_multiple_of(gpu.scratch_alignment);
         let own_ranges: Vec<_> = infos.iter().map(|(_, _, own)| &ranges[own.clone()]).collect();
         let infos: Vec<_> = infos

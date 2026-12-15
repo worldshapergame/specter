@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct Log {
     file: Mutex<Option<File>>,
@@ -13,9 +13,14 @@ struct Log {
 
 fn log() -> &'static Log {
     static LOG: OnceLock<Log> = OnceLock::new();
-    LOG.get_or_init(|| Log {
-        file: Mutex::new(File::create(crate::home::dir().join("specter.log")).ok()),
-        start: Instant::now(),
+    LOG.get_or_init(|| {
+        let mut file = File::create(crate::home::dir().join("specter.log")).ok();
+        // The times on the lines count from here
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        if let Some(file) = &mut file {
+            let _ = writeln!(file, "    0.000  begun at {:.3}", now.as_secs_f64());
+        }
+        Log { file: Mutex::new(file), start: Instant::now() }
     })
 }
 
