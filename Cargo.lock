@@ -54,7 +54,9 @@ name = "capture-d3d9"
 version = "0.0.1"
 dependencies = [
  "ash",
+ "game-gmod",
  "specter-core",
+ "specter-render",
  "specter-vk",
  "windows-sys",
 ]

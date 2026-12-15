@@ -5,6 +5,8 @@
 
 mod device;
 mod dxvk;
+mod live;
+mod trace;
 mod vtable;
 
 use std::ffi::c_void;

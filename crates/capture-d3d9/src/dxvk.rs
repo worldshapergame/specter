@@ -29,6 +29,7 @@ fn library() -> Option<*mut c_void> {
 
 fn load() -> Option<Library> {
     say!("Specter {} in {}", specter_core::VERSION, home::dir().display());
+    std::panic::set_hook(Box::new(|what| say!("Specter broke: {what}")));
     if std::env::var_os("DXVK_LOG_PATH").is_none() {
         // SAFETY: Rust sets it through SetEnvironmentVariableW, which Windows guards itself.
         unsafe { std::env::set_var("DXVK_LOG_PATH", home::dir()) };

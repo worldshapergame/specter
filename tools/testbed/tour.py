@@ -53,8 +53,8 @@ def main():
             target.unlink(missing_ok=True)
         else:
             shutil.copy2(built, target)
-    for log in LOGS:
-        (GAME / log).unlink(missing_ok=True)
+    for log in [GAME / log for log in LOGS] + list(PLACE.glob("trace-*.txt")):
+        log.unlink(missing_ok=True)
 
     lua = GAME / "garrysmod/lua/autorun/specter_tour.lua"
     shutil.copy2(ROOT / "tools/testbed/specter_tour.lua", lua)
@@ -70,7 +70,7 @@ def main():
     subprocess.run(["reg", "export", SETTINGS, str(saved), "/y"], check=True, capture_output=True)
     command = [str(GAME / "gmod_win64.exe"), "-game", "garrysmod", "-insecure", "-noworkshop", "-novid", "-condebug",
                "-windowed", "-noborder", "-w", width, "-h", height, "+volume", "0", "+fps_max", "0", "+mat_vsync", "0",
-               "+engine_no_focus_sleep", "0", "+sv_cheats", "1", "+maxplayers", "1", *args.extra, "+map", args.map]
+               "+engine_no_focus_sleep", "0", "+cl_showhints", "0", "+sv_cheats", "1", "+maxplayers", "1", *args.extra, "+map", args.map]
     start = time.time()
     game = subprocess.Popen(command, cwd=GAME)
     done = data / "out" / "done.txt"
@@ -93,9 +93,9 @@ def main():
     subprocess.run(["reg", "import", str(saved)], capture_output=True)
     if (data / "out").exists():
         shutil.copytree(data / "out", out, dirs_exist_ok=True)
-    for log in LOGS:
-        if (GAME / log).exists():
-            shutil.copy2(GAME / log, out)
+    for log in [GAME / log for log in LOGS] + list(PLACE.glob("trace-*.txt")):
+        if log.exists():
+            shutil.copy2(log, out)
     lua.unlink(missing_ok=True)
     print(f"{args.name}: {verdict} after {time.time() - start:.0f} s")
     if (out / "times.json").exists():

@@ -1,15 +1,18 @@
 //! What Specter sees of the game's Direct3D 9 device.
 
-use crate::{E_FAIL, vtable};
+use crate::live::Live;
+use crate::{E_FAIL, trace, vtable};
 use specter_core::say;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 // Places in the function tables of IDirect3D9(Ex) and IDirect3DDevice9(Ex), as Microsoft's d3d9.h orders them
 const D3D_CREATE_DEVICE: usize = 16;
 const D3D_CREATE_DEVICE_EX: usize = 20;
+const DEVICE_RELEASE: usize = 2;
 const DEVICE_RESET: usize = 16;
 const DEVICE_PRESENT: usize = 17;
 const DEVICE_PRESENT_EX: usize = 121;
@@ -33,6 +36,7 @@ type CreateDeviceEx = unsafe extern "system" fn(
     *mut c_void,
     *mut *mut c_void,
 ) -> i32;
+type Release = unsafe extern "system" fn(*mut c_void) -> u32;
 type Reset = unsafe extern "system" fn(*mut c_void, *mut PresentParameters) -> i32;
 type Present = unsafe extern "system" fn(
     *mut c_void,
@@ -63,14 +67,18 @@ struct PresentParameters {
 /// DXVK's own functions, which the replaced ones end in.
 static CREATE_DEVICE: OnceLock<CreateDevice> = OnceLock::new();
 static CREATE_DEVICE_EX: OnceLock<CreateDeviceEx> = OnceLock::new();
+static RELEASE: OnceLock<Release> = OnceLock::new();
 static RESET: OnceLock<Reset> = OnceLock::new();
 static PRESENT: OnceLock<Present> = OnceLock::new();
 static PRESENT_EX: OnceLock<PresentEx> = OnceLock::new();
 
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// The device the game draws with now, as Specter follows it.
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
 thread_local! {
-    /// DXVK's functions call one another through the same table; only the game's own call counts.
+    /// Specter and DXVK call the same functions the game does; only the game's own calls count.
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -84,6 +92,83 @@ macro_rules! stand_in {
             vtable::replace($object, $index, $new as $type as *const c_void);
         }
     }};
+}
+
+/// Lets `look` see a call of the game's. What goes wrong there is Specter's alone: the game goes on without it.
+fn look<T>(device: *mut c_void, look: impl FnOnce(&mut Live) -> T) -> Option<T> {
+    if INSIDE.replace(true) {
+        return None;
+    }
+    let seen = catch_unwind(AssertUnwindSafe(|| {
+        LIVE.lock().ok()?.as_mut().filter(|live| live.is_of(device)).map(look)
+    }));
+    INSIDE.set(false);
+    seen.ok().flatten()
+}
+
+/// Stand-ins that let Specter look at a call before DXVK gets it.
+macro_rules! seen {
+    ($($slot:literal $name:ident($($arg:ident: $type:ty),*) |$live:ident| $look:expr;)+) => {
+        $(mod $name {
+            use super::*;
+            pub type Function = unsafe extern "system" fn(*mut c_void, $($type),*) -> i32;
+            pub static REAL: OnceLock<Function> = OnceLock::new();
+            pub unsafe extern "system" fn call(device: *mut c_void, $($arg: $type),*) -> i32 {
+                look(device, |$live| $look);
+                match REAL.get() {
+                    // SAFETY: the game's own arguments, handed on.
+                    Some(real) => unsafe { real(device, $($arg),*) },
+                    None => E_FAIL,
+                }
+            }
+        })+
+
+        /// # Safety
+        /// `device` is a live IDirect3DDevice9 of DXVK's.
+        unsafe fn watch_calls(device: *mut c_void) {
+            $({
+                use $name::{Function, REAL, call};
+                // SAFETY: the slot is this function's in Direct3D 9's order, with this signature.
+                unsafe { stand_in!(device, $slot, REAL, Function, call) };
+            })+
+        }
+    };
+}
+
+/// `D3DVIEWPORT9`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Viewport {
+    area: [u32; 4],
+    depth: [f32; 2],
+}
+
+seen! {
+    34 stretch_rect(from: *mut c_void, a: *const c_void, to: *mut c_void, b: *const c_void, filter: u32)
+        |live| live.copy(from, to);
+    37 set_render_target(index: u32, surface: *mut c_void)
+        |live| live.render_target(index, surface);
+    47 set_viewport(to: *const Viewport)
+        // SAFETY: null, or the game's viewport.
+        |live| if let Some(to) = unsafe { to.as_ref() } { live.viewport(to.area, to.depth) };
+    57 set_render_state(state: u32, value: u32)
+        |live| live.render_state(state, value);
+    65 set_texture(stage: u32, texture: *mut c_void)
+        |live| live.texture(stage, texture);
+    81 draw_primitive(kind: u32, first: u32, count: u32)
+        |live| live.draw();
+    82 draw_indexed_primitive(kind: u32, base: i32, lowest: u32, vertices: u32, first: u32, count: u32)
+        |live| live.draw();
+    83 draw_primitive_up(kind: u32, count: u32, vertices: *const c_void, stride: u32)
+        |live| live.draw();
+    84 draw_indexed_primitive_up(
+        kind: u32, lowest: u32, vertices: u32, count: u32, indices: *const c_void, format: u32, from: *const c_void,
+        stride: u32
+    )
+        |live| live.draw();
+    94 set_vertex_shader_constant_f(first: u32, values: *const [f32; 4], count: u32)
+        // SAFETY: that many rows, by the game's word.
+        |live| if !values.is_null() { unsafe { live.constants(first, values, count) } };
 }
 
 /// Watches an IDirect3D9 for the devices made with it.
@@ -160,10 +245,13 @@ unsafe fn made(result: i32, parameters: *const PresentParameters, out: *mut *mut
             return;
         }
         let device = *out;
+        stand_in!(device, DEVICE_RELEASE, RELEASE, Release, release);
         stand_in!(device, DEVICE_RESET, RESET, Reset, reset);
         stand_in!(device, DEVICE_PRESENT, PRESENT, Present, present);
         // DXVK's one device class has the Ex functions whichever way it was made
         stand_in!(device, DEVICE_PRESENT_EX, PRESENT_EX, PresentEx, present_ex);
+        watch_calls(device);
+        trace::watch(device);
         if let Some(p) = parameters.as_ref() {
             say!(
                 "Direct3D 9{} device, {}x{}, {} samples",
@@ -173,16 +261,42 @@ unsafe fn made(result: i32, parameters: *const PresentParameters, out: *mut *mut
                 p.samples.max(1)
             );
         }
+        // One made before this is left to itself: its game has moved on
+        let inside = INSIDE.replace(true);
+        if let Ok(mut live) = LIVE.lock() {
+            *live = Live::new(device);
+        }
+        INSIDE.set(inside);
     }
+}
+
+unsafe extern "system" fn release(device: *mut c_void) -> u32 {
+    let Some(real) = RELEASE.get() else { return 0 };
+    // SAFETY: the game gives back a reference of its own.
+    let left = unsafe { real(device) };
+    if INSIDE.replace(true) {
+        return left;
+    }
+    // Only Specter's own references are left: the game is done with the device
+    if let Ok(mut live) = LIVE.lock()
+        && live.as_ref().is_some_and(|live| live.is_of(device) && live.references() == left)
+    {
+        say!("the game is done with its device");
+        *live = None;
+    }
+    INSIDE.set(false);
+    left
 }
 
 unsafe extern "system" fn reset(device: *mut c_void, parameters: *mut PresentParameters) -> i32 {
     let Some(real) = RESET.get() else {
         return E_FAIL;
     };
+    look(device, Live::before_reset);
     // SAFETY: the game's own arguments, handed on.
     unsafe {
         let result = real(device, parameters);
+        look(device, Live::after_reset);
         if let Some(p) = parameters.as_ref() {
             say!("device reset to {}x{} ({result:#010x})", p.width, p.height);
         }
@@ -201,7 +315,7 @@ unsafe extern "system" fn present(
         return E_FAIL;
     };
     // SAFETY: the game's own arguments, handed on.
-    frame(|| unsafe { real(device, from, to, window, dirty) })
+    frame(device, || unsafe { real(device, from, to, window, dirty) })
 }
 
 unsafe extern "system" fn present_ex(
@@ -216,11 +330,12 @@ unsafe extern "system" fn present_ex(
         return E_FAIL;
     };
     // SAFETY: the game's own arguments, handed on.
-    frame(|| unsafe { real(device, from, to, window, dirty, flags) })
+    frame(device, || unsafe { real(device, from, to, window, dirty, flags) })
 }
 
 /// The game shows a frame.
-fn frame(show: impl FnOnce() -> i32) -> i32 {
+fn frame(device: *mut c_void, show: impl FnOnce() -> i32) -> i32 {
+    look(device, Live::present);
     if INSIDE.replace(true) {
         return show();
     }
@@ -230,6 +345,7 @@ fn frame(show: impl FnOnce() -> i32) -> i32 {
             _ => say!("first frame, ray tracing off"),
         }
     }
+    trace::frame();
     let result = show();
     INSIDE.set(false);
     result
