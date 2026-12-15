@@ -602,6 +602,15 @@ impl Catcher {
         if self.haul.len() >= MOST || vertices > MOST_VERTICES {
             return Ok(false);
         }
+        let writes_depth = self.states[state::Z_WRITE] != 0;
+        let blend = self.blend();
+        let on_top = self.states[state::BIAS] != 0
+            || self.states[state::SLOPE_BIAS] != 0
+            || (blend != Blend::None && !writes_depth);
+        // What was left on the map comes along with all of the map, which is many times as much
+        if drawing == Drawing::Lasting && !on_top {
+            return Ok(false);
+        }
         let mut wanted = Wanted {
             first_vertex: call.lowest,
             vertices,
@@ -621,7 +630,6 @@ impl Catcher {
         if known.is_some_and(|known| self.known(known, &place, &wanted)) {
             return Ok(false);
         }
-        let blend = self.blend();
         let (look, over) = self.look();
         let stage = look.as_ref().map_or(Some(0), |look| look.texture);
         let bound = |stage: Option<usize>| {
@@ -690,7 +698,6 @@ impl Catcher {
             let mut shown = shader.code.textures().iter().filter_map(|at| textures.bound.get(*at));
             finish.mirror = shown.any(|texture| textures.mirror(*texture, camera));
         }
-        let writes_depth = self.states[state::Z_WRITE] != 0;
         const ALWAYS: u32 = 8;
         let tested = self.states[state::Z_TEST] != 0 && self.states[state::Z_FUNCTION] != ALWAYS;
         let caught = Caught {
@@ -705,9 +712,7 @@ impl Catcher {
                 2 => Some(false),
                 _ => Some(true),
             },
-            on_top: self.states[state::BIAS] != 0
-                || self.states[state::SLOPE_BIAS] != 0
-                || (blend != Blend::None && !writes_depth),
+            on_top,
             glare: !tested && matches!(blend, Blend::Add | Blend::AddByAlpha),
             drawing,
             names: self.names(call, corners, texture),

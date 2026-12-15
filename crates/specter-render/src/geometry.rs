@@ -5,7 +5,7 @@ use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
-use specter_core::scene::{Layer, Mesh, Transform};
+use specter_core::scene::{Layer, Mesh, Transform, Vertex};
 
 /// A vertex as the kernels read it.
 #[repr(C)]
@@ -26,6 +26,9 @@ pub struct GpuPart {
     pub material: u32,
     /// How much further on its vertices were in the list of the frame before; [`NOT_SEEN`]: they were not there.
     pub shift: i32,
+    /// Of surfaces in one plane the smallest is seen. Above 0: how much of its sizes counts for that; below: that is its
+    /// size, whatever those are, so it is seen over all others.
+    pub lies: f32,
 }
 
 /// For [`GpuPart::shift`]: a part that is taken to have stood where it stands now.
@@ -44,7 +47,9 @@ pub struct GpuInstance {
     /// The vertices as they were a frame ago.
     vertices_before: u64,
     material: u32,
-    spare: u32,
+    /// What [`Sizes`] there are: 1 for each triangle, 0 for each part.
+    sized_triangles: u32,
+    sizes: u64,
     /// Where it stood a frame ago.
     before: [f32; 12],
 }
@@ -60,6 +65,71 @@ fn pack_direction(n: [f32; 3]) -> u32 {
     short(x) | short(y) << 16
 }
 
+/// How large the flat face is that each triangle belongs to: all in its plane that hang together with it.
+fn face_sizes(vertices: &[Vertex], indices: &[u32]) -> Vec<f32> {
+    /// What leans less than this against its neighbour is in one plane with it.
+    const EVEN: f32 = 0.99999;
+    let place = |index: u32| vertices[index as usize].position;
+    let (mut flats, mut areas) = (Vec::new(), Vec::new());
+    // Every corner, by where it is
+    let mut corners = Vec::with_capacity(indices.len());
+    for (number, corner) in indices.chunks_exact(3).enumerate() {
+        let [a, b, c] = [place(corner[0]), place(corner[1]), place(corner[2])];
+        let (u, v): ([f32; 3], [f32; 3]) =
+            (std::array::from_fn(|i| b[i] - a[i]), std::array::from_fn(|i| c[i] - a[i]));
+        let across =
+            [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let twice = across.iter().map(|x| x * x).sum::<f32>().sqrt();
+        flats.push(across.map(|x| x / twice.max(1e-20)));
+        areas.push(twice / 2.0);
+        if twice > 0.0 {
+            // (0 and -0 are the same place)
+            corners.extend([a, b, c].map(|at| (at.map(|x| (x + 0.0).to_bits()), number as u32)));
+        }
+    }
+    corners.sort_unstable();
+    let mut faces: Vec<u32> = (0..areas.len() as u32).collect();
+    fn first(faces: &mut [u32], mut of: u32) -> u32 {
+        while faces[of as usize] != of {
+            faces[of as usize] = faces[faces[of as usize] as usize];
+            of = faces[of as usize];
+        }
+        of
+    }
+    // One of each plane that meets in a corner
+    let mut planes: Vec<u32> = Vec::new();
+    for here in corners.chunk_by(|a, b| a.0 == b.0) {
+        planes.clear();
+        for &(_, triangle) in here {
+            let flat = flats[triangle as usize];
+            let same = planes.iter().find(|other| {
+                let other: [f32; 3] = flats[**other as usize];
+                other.iter().zip(flat).map(|(a, b)| a * b).sum::<f32>() > EVEN
+            });
+            match same {
+                Some(&other) => {
+                    let (a, b) = (first(&mut faces, triangle), first(&mut faces, other));
+                    faces[a.max(b) as usize] = a.min(b);
+                }
+                None => planes.push(triangle),
+            }
+        }
+    }
+    let mut sizes = vec![0.0; areas.len()];
+    for (number, area) in areas.iter().enumerate() {
+        sizes[first(&mut faces, number as u32) as usize] += area;
+    }
+    (0..areas.len() as u32).map(|number| sizes[first(&mut faces, number) as usize]).collect()
+}
+
+/// For each triangle of a structure, or each of its parts, how large it is, by the address of the list.
+#[derive(Clone, Copy)]
+pub enum Sizes {
+    Triangles(u64),
+    /// In sixteenths of a half of what its triangles have together.
+    Parts(u64),
+}
+
 /// A mesh on the card.
 pub struct Geometry {
     data: Buffer,
@@ -69,6 +139,7 @@ pub struct Geometry {
     reference: u64,
     indices: u64,
     parts: u64,
+    sizes: u64,
 }
 
 impl Geometry {
@@ -84,6 +155,7 @@ pub struct Pending {
     data: Buffer,
     indices: u64,
     parts: u64,
+    sizes: u64,
     geometries: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
     ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
 }
@@ -129,12 +201,16 @@ pub fn send(
     let mut all_indices = Vec::with_capacity(mesh.indices.len());
     let mut parts = Vec::with_capacity(mesh.parts.len());
     let mut ranges = Vec::with_capacity(mesh.parts.len());
+    let mut sizes = Vec::with_capacity(mesh.indices.len() / 3);
     for (part, material) in mesh.parts.iter().zip(&materials) {
         let first = all_indices.len() as u32;
-        parts.push(GpuPart { first_index: first, material: material.number, shift: 0 });
+        parts.push(GpuPart { first_index: first, material: material.number, shift: 0, lies: 1.0 });
         let own = &mesh.indices[part.first_index as usize..][..part.indices as usize];
         all_indices.extend_from_slice(own);
+        let faces = face_sizes(&mesh.vertices, own);
+        sizes.extend_from_slice(&faces);
         if material.two_sided {
+            sizes.extend_from_slice(&faces);
             all_indices
                 .extend(own.chunks_exact(3).flat_map(|corner| [corner[0], corner[2], corner[1]]));
         }
@@ -146,7 +222,8 @@ pub fn send(
     }
     let vertex_bytes: &[u8] = bytemuck::cast_slice(&vertices);
     let index_bytes: &[u8] = bytemuck::cast_slice(&all_indices);
-    let data = [vertex_bytes, index_bytes, bytemuck::cast_slice(&parts)].concat();
+    let part_bytes: &[u8] = bytemuck::cast_slice(&parts);
+    let data = [vertex_bytes, index_bytes, part_bytes, bytemuck::cast_slice(&sizes)].concat();
     let data = work.filled(
         &mesh.name,
         &data,
@@ -179,6 +256,7 @@ pub fn send(
         name: mesh.name.clone(),
         indices,
         parts: indices + index_bytes.len() as u64,
+        sizes: indices + (index_bytes.len() + part_bytes.len()) as u64,
         data,
         geometries,
         ranges,
@@ -231,6 +309,7 @@ pub fn build(work: &mut Work, pending: Vec<Pending>) -> Result<Vec<Geometry>> {
             reference: structure.address,
             indices: mesh.indices,
             parts: mesh.parts,
+            sizes: mesh.sizes,
         })
         .collect())
 }
@@ -341,6 +420,9 @@ pub fn mask(layer: Layer) -> u8 {
     }
 }
 
+/// And which see what is only in the eye.
+pub const GLARE: u8 = 32;
+
 /// A mesh standing somewhere, as the structure and the kernels want it.
 #[derive(Clone, Copy)]
 pub struct Placed {
@@ -351,13 +433,14 @@ pub struct Placed {
 impl Placed {
     pub fn new(mesh: &Geometry, now: &Transform, layer: Layer) -> Self {
         let lists = (mesh.data.address, mesh.indices, mesh.parts);
-        Self::at(mesh.reference, lists, now, mask(layer))
+        Self::at(mesh.reference, lists, Sizes::Triangles(mesh.sizes), now, mask(layer))
     }
 
     /// A structure with the lists of its vertices, indices and parts, by their addresses.
     pub fn at(
         structure: u64,
         (vertices, indices, parts): (u64, u64, u64),
+        sizes: Sizes,
         now: &Transform,
         mask: u8,
     ) -> Self {
@@ -383,7 +466,10 @@ impl Placed {
                 parts,
                 vertices_before: vertices,
                 material: OWN_MATERIAL,
-                spare: 0,
+                sized_triangles: matches!(sizes, Sizes::Triangles(_)).into(),
+                sizes: match sizes {
+                    Sizes::Triangles(list) | Sizes::Parts(list) => list,
+                },
                 before: matrix,
             },
         }
@@ -524,7 +610,7 @@ impl Top {
 
 #[cfg(test)]
 mod tests {
-    use super::pack_direction;
+    use super::{Vertex, face_sizes, pack_direction};
 
     fn unpack(packed: u32) -> [f32; 3] {
         let part = |v: u32| v as u16 as i16 as f32 / 32767.0;
@@ -543,5 +629,28 @@ mod tests {
             let back = unpack(pack_direction(n));
             assert!(n.iter().zip(back).all(|(a, b)| (a - b).abs() < 1e-3), "{n:?} {back:?}");
         }
+    }
+
+    #[test]
+    fn faces() {
+        // Two squares side by side of two triangles each, the second with corners of its own; one upright at their end;
+        // and a small one in the plane of the first two that touches neither
+        let square = |x: f32, size: f32, rise: f32| {
+            let across = size * (1.0 - rise);
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[u, v]| Vertex {
+                position: [x + u * across, v * size, u * rise * size],
+                ..Vertex::default()
+            })
+        };
+        let squares = [
+            square(0.0, 2.0, 0.0),
+            square(2.0, 2.0, 0.0),
+            square(4.0, 2.0, 1.0),
+            square(9.0, 1.0, 0.0),
+        ];
+        let indices: Vec<u32> =
+            (0..4).flat_map(|i| [0, 1, 2, 0, 2, 3].map(|n| i * 4 + n)).collect();
+        let sizes = face_sizes(squares.as_flattened(), &indices);
+        assert_eq!(sizes, [8.0, 8.0, 8.0, 8.0, 4.0, 4.0, 1.0, 1.0]);
     }
 }

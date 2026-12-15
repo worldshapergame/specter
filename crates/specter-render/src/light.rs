@@ -6,7 +6,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::gloss;
-use specter_core::levels::Levels;
+use specter_core::levels::{Levels, Usual};
 use specter_core::scene::{Beam, Lamp, Scene, Sun};
 use specter_core::spectral::{self, Bands};
 
@@ -115,10 +115,10 @@ impl GpuLamp {
 #[derive(Default)]
 pub struct Lights {
     pub lamps: Vec<(GpuLamp, u32)>,
-    pub sun: Option<(Sun, Bands)>,
-    pub sky: Option<([f32; 3], Bands)>,
-    /// How bright white in the sky's picture is, if there is nothing that says how bright the sky is.
-    pub sky_own: f32,
+    pub sun: Option<Sun>,
+    /// What the sky is said to send down.
+    pub sky: Option<[f32; 3]>,
+    pub usual: Usual,
     /// How much stronger lamps are made than the game has them.
     pub lamps_by: f32,
     /// The scene says where the world ends in sky.
@@ -131,12 +131,11 @@ impl Lights {
         let usual = &scene.usual;
         let lamps_by = levels.lamps(usual);
         let lamp = |lamp: &Lamp| (GpuLamp::new(lamp, None).stronger(lamps_by), lamp.style);
-        let sky = scene.sky.map(|sky| levels.sky(sky, scene.sun.as_ref(), usual));
         Lights {
             lamps: scene.lamps.iter().map(lamp).collect(),
-            sun: scene.sun.map(|sun| (sun, spectral::light(levels.sun(&sun, usual)))),
-            sky: sky.map(|sky| (sky, spectral::light(sky))),
-            sky_own: levels.sky_picture(usual),
+            sun: scene.sun,
+            sky: scene.sky,
+            usual: *usual,
             lamps_by,
             closed: scene.materials.iter().any(|material| material.opening),
         }

@@ -17,6 +17,22 @@ struct Hit
     {
         return placesAt(instance, part, triangle, corner, toWorld);
     }
+
+    // The side of the triangle that the ray met.
+    float3 flat()
+    {
+        Instance* m = frame->instances + instance;
+        uint* index = m.indices + m.parts[part].firstIndex + triangle * 3;
+        float3 a = m.vertices[index[0]].position;
+        return normalize(cross(mul((float3x3)toWorld, m.vertices[index[1]].position - a),
+            mul((float3x3)toWorld, m.vertices[index[2]].position - a)));
+    }
+
+    [mutating]
+    void look()
+    {
+        surface = surfaceAt(instance, part, triangle, corner, toWorld);
+    }
 };
 
 float footprint(Surface s, float3 along, float distance, float spread)
@@ -24,8 +40,64 @@ float footprint(Surface s, float3 along, float distance, float spread)
     return distance * spread / max(abs(dot(along, s.flat)), 0.1) * s.texelSpread;
 }
 
+// Says of see-through surfaces a ray comes by whether it stops there.
+interface Passing
+{
+    // `stops`: it does so with any of them
+    [mutating]
+    bool stops(Material* m, Veil veil, float footprint);
+
+    static bool always();
+}
+
+struct StopsAtAll : Passing
+{
+    [mutating]
+    bool stops(Material* m, Veil veil, float footprint) { return true; }
+
+    static bool always() { return true; }
+}
+
+// What does nothing but hide what is behind it, as smoke does, may be met or not: the more it hides, the more likely.
+struct StopsByChance : Passing
+{
+    Random random;
+
+    [mutating]
+    bool stops(Material* m, Veil veil, float footprint)
+    {
+        return !only(m, veil.flat) || random.next() < veil.alpha(m, footprint);
+    }
+
+    static bool only(Material* m, float3 flat)
+    {
+        const uint BESIDES = MATERIAL_ADD | MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_MIRROR | MATERIAL_OPENING;
+        uint flags = m.flags;
+        if ((flags & (MATERIAL_ALPHA | BESIDES)) != MATERIAL_ALPHA || (m.gloss >> 8 & 0xff) != 0)
+            return false;
+        return drifts(flags, flat) || (all(m.glow == 0) && all(m.glowByAlpha == 0));
+    }
+
+    static bool always() { return false; }
+}
+
 // The first surface along a ray that is there where the ray meets it. Holes are passed, see-through surfaces are not.
 Hit trace(float3 from, float3 along, float nearest, uint layers, float spread)
+{
+    StopsAtAll passing = {};
+    return trace(from, along, nearest, layers, spread, passing);
+}
+
+Hit trace<P : Passing>(float3 from, float3 along, float nearest, uint layers, float spread, inout P passing)
+{
+    Hit hit = find(from, along, nearest, layers, spread, passing);
+    if (hit.any)
+        hit.look();
+    return hit;
+}
+
+// The same, without a look at what it is.
+Hit find<P : Passing>(float3 from, float3 along, float nearest, uint layers, float spread, inout P passing)
 {
     RayDesc ray;
     ray.Origin = from;
@@ -39,11 +111,18 @@ Hit trace(float3 from, float3 along, float nearest, uint layers, float spread)
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
-        Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
-            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
-        Material m = frame->materials[s.material];
-        if ((m.flags & MATERIAL_CUTOUT) == 0
-            || shownAt(m, s, footprint(s, along, query.CandidateTriangleRayT(), spread)).alpha >= m.cutout)
+        uint instance = query.CandidateInstanceID(), part = query.CandidateGeometryIndex();
+        Material* m = frame->materials + materialOf(instance, part);
+        bool cutout = (m.flags & MATERIAL_CUTOUT) != 0;
+        if (!cutout && P.always())
+        {
+            query.CommitNonOpaqueTriangleHit();
+            continue;
+        }
+        Veil veil = Veil.at(instance, part, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(),
+            query.CandidateObjectToWorld3x4());
+        float wide = query.CandidateTriangleRayT() * spread / max(abs(dot(along, veil.flat)), 0.1) * veil.texelSpread;
+        if (cutout ? veil.alpha(m, wide) >= m.cutout : passing.stops(m, veil, wide))
             query.CommitNonOpaqueTriangleHit();
     }
     Hit hit = {};
@@ -56,11 +135,173 @@ Hit trace(float3 from, float3 along, float nearest, uint layers, float spread)
     hit.triangle = query.CommittedPrimitiveIndex();
     hit.corner = query.CommittedTriangleBarycentrics();
     hit.toWorld = query.CommittedObjectToWorld3x4();
-    hit.surface = surfaceAt(hit.instance, hit.part, hit.triangle, hit.corner, hit.toWorld);
     return hit;
 }
 
+// Of what lies in one plane, as far as numbers tell, the smallest is seen over the rest, whatever the rays meet first.
+// This is how one of those stands among them, the first being seen over all.
+struct Standing
+{
+    float size;
+    uint3 which; // (of two of the same size the later, as the game draws it over the other)
+
+    static Standing of(uint3 which, float3x4 toWorld)
+    {
+        Instance* m = frame->instances + which.x;
+        Part* p = m.parts + which.y;
+        Standing standing;
+        standing.which = which;
+        float lies = p.lies;
+        if (lies < 0)
+            standing.size = lies;
+        else if (m.sizedTriangles != 0)
+            standing.size = lies * asfloat(m.sizes[p.firstIndex / 3 + which.z]) * dot(toWorld[0].xyz, toWorld[0].xyz);
+        else
+            standing.size = lies * m.sizes[which.y] / 16;
+        // (sky is only where nothing else is)
+        if ((frame->materials[materialOf(which.x, which.y)].flags & MATERIAL_OPENING) != 0)
+            standing.size = 1e30;
+        return standing;
+    }
+
+    bool before(Standing other)
+    {
+        if (size != other.size)
+            return size < other.size;
+        if (which.x != other.which.x)
+            return which.x > other.which.x;
+        return which.y != other.which.y ? which.y > other.which.y : which.z > other.which.z;
+    }
+};
+
+// Where a ray has met something.
+struct Plane
+{
+    float distance;
+    float3 flat;
+    float slack; // what is no further from it lies in it; 0: nothing has been met
+
+    static Plane of(Hit hit, float3 from, float3 along)
+    {
+        Plane plane;
+        plane.distance = hit.distance;
+        plane.flat = hit.flat();
+        float3 size = abs(from + along * hit.distance);
+        plane.slack = 0.01 + 4e-6 * max(size.x, max(size.y, size.z));
+        return plane;
+    }
+
+    bool holds(float3 along, float distance, float3 flat)
+    {
+        return dot(this.flat, flat) > 0.999 && abs((distance - this.distance) * dot(along, this.flat)) < slack;
+    }
+
+    // Finds what is seen in it over the `hit`; or, if that was shown and can be seen through, what is seen next `after` it.
+    bool other<P : Passing>(float3 from, float3 along, uint layers, float spread, bool after, inout P passing, inout Hit hit)
+    {
+        float most = slack / max(abs(dot(along, flat)), 0.02);
+        RayDesc ray;
+        ray.Origin = from;
+        ray.Direction = along;
+        ray.TMin = max(distance - most, 0);
+        ray.TMax = distance + most;
+        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE> query;
+        query.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+        uint3 met = uint3(hit.instance, hit.part, hit.triangle);
+        bool found = false;
+        Standing shown, best;
+        while (query.Proceed())
+        {
+            uint3 which = uint3(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
+                query.CandidatePrimitiveIndex());
+            // (mostly there is nothing else)
+            if (all(which == met))
+                continue;
+            float3x4 toWorld = query.CandidateObjectToWorld3x4();
+            float2 corner = query.CandidateTriangleBarycentrics();
+            float at = query.CandidateTriangleRayT();
+            Veil veil = Veil.at(which.x, which.y, which.z, corner, toWorld);
+            if (!holds(along, at, veil.flat))
+                continue;
+            if (!found)
+            {
+                shown = Standing.of(met, hit.toWorld);
+                best = shown;
+            }
+            Standing standing = Standing.of(which, toWorld);
+            if (after ? !shown.before(standing) || (found && !standing.before(best)) : !standing.before(best))
+                continue;
+            Material* m = frame->materials + materialOf(which.x, which.y);
+            float wide = at * spread / max(abs(dot(along, veil.flat)), 0.1) * veil.texelSpread;
+            if ((m.flags & MATERIAL_CUTOUT) != 0 ? veil.alpha(m, wide) < m.cutout
+                : !P.always() && !passing.stops(m, veil, wide))
+                continue;
+            best = standing;
+            found = true;
+            hit.distance = at;
+            hit.instance = which.x;
+            hit.part = which.y;
+            hit.triangle = which.z;
+            hit.corner = corner;
+            hit.toWorld = toWorld;
+        }
+        return found;
+    }
+};
+
+// The first surface along a ray, and of those that lie in one plane the smallest. With the `plane` the last `hit` was in,
+// what is seen behind that one if it can be seen through: the next larger there, or the first surface further on.
+void foremost<P : Passing>(float3 from, float3 along, float nearest, uint layers, float spread, inout P passing,
+    inout Plane plane, inout Hit hit)
+{
+    bool after = plane.slack > 0;
+    bool looks = after;
+    while (true)
+    {
+        if (!looks)
+        {
+            hit = find(from, along, nearest, layers, spread, passing);
+            if (!hit.any)
+                return;
+            Plane met = Plane.of(hit, from, along);
+            // (that has been shown)
+            if (after && plane.holds(along, hit.distance, met.flat))
+            {
+                nearest = hit.distance * 1.000001 + 1e-4;
+                continue;
+            }
+            plane = met;
+            after = false;
+        }
+        if (plane.other(from, along, layers, spread, after, passing, hit) || !after)
+            break;
+        looks = false;
+    }
+    hit.look();
+}
+
 // How much gets through what a shadow ray may have met, and what has no holes for light stops it.
+float lets(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld, float3 along)
+{
+    Material* m = frame->materials + materialOf(instance, part);
+    uint flags = m.flags;
+    // (what is only there to shine does not stop light)
+    if ((flags & (MATERIAL_ADD | MATERIAL_MEDIUM)) == MATERIAL_ADD)
+        return 1;
+    bool cutout = (flags & (MATERIAL_CUTOUT | MATERIAL_MEDIUM)) == MATERIAL_CUTOUT;
+    const uint BESIDES = MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_PREMULTIPLIED;
+    if (cutout || ((flags & (MATERIAL_ALPHA | BESIDES)) == MATERIAL_ALPHA && (m.gloss >> 8 & 0xff) == 0))
+    {
+        Veil veil = Veil.at(instance, part, triangle, corner, toWorld);
+        float alpha = veil.alpha(m, 0.05 * veil.texelSpread);
+        return cutout ? (alpha >= m.cutout ? 0 : 1) : 1 - saturate(alpha);
+    }
+    if ((flags & (MATERIAL_ALPHA | MATERIAL_MULTIPLY | MATERIAL_MEDIUM)) == 0)
+        return 0;
+    return lets(surfaceAt(instance, part, triangle, corner, toWorld), *m, along);
+}
+
+// The same, where more has to be known of it.
 float lets(Surface s, Material m, float3 along)
 {
     // What glass and water mirror away does not get through
@@ -73,12 +314,7 @@ float lets(Surface s, Material m, float3 along)
     }
     if ((m.flags & MATERIAL_MEDIUM) != 0)
         return by;
-    // (what is only there to shine does not stop light)
-    if ((m.flags & MATERIAL_ADD) != 0)
-        return 1;
     Shown shown = shownAt(m, s, 0.05 * s.texelSpread);
-    if ((m.flags & MATERIAL_CUTOUT) != 0)
-        return shown.alpha >= m.cutout ? 0 : 1;
     if ((m.flags & MATERIAL_MULTIPLY) != 0)
         return min(m.cutout * dot(shown.color + shown.glow, float3(0.2126, 0.7152, 0.0722)), 1);
     if ((m.flags & MATERIAL_ALPHA) != 0)
@@ -89,6 +325,17 @@ float lets(Surface s, Material m, float3 along)
         return by * (1 - saturate(saturate(shown.alpha) - shines));
     }
     return 0;
+}
+
+// Light that is nearly gone goes on by chance only, and counts for more when it does.
+void thins(inout float through, float3 from, float3 along)
+{
+    const float FEW = 0.25;
+    if (through >= FEW || through <= 0)
+        return;
+    uint2 of = asuint(along.xy) ^ asuint(from.yz) ^ uint2(asuint(through), asuint(along.z));
+    Random random = Random(of, frame->number, 10);
+    through = random.next() * FEW < through ? FEW : 0;
 }
 
 // How much light gets from one place to another: walls stop it from either side, see-through surfaces let some by.
@@ -106,10 +353,10 @@ float passage(float3 from, float3 along, float distance, uint layers)
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
-        Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
-            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
-        through *= lets(s, frame->materials[s.material], along);
-        if (through < 0.003)
+        through *= lets(query.CandidateInstanceID(), query.CandidateGeometryIndex(), query.CandidatePrimitiveIndex(),
+            query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), along);
+        thins(through, from, along);
+        if (through <= 0)
             query.CommitNonOpaqueTriangleHit();
     }
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0 : through;
@@ -134,15 +381,15 @@ float passageOfSky(float3 from, float3 along, uint layers)
     {
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
-        Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
-            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
-        through *= lets(s, frame->materials[s.material], along);
-        if (through < 0.003)
+        through *= lets(query.CandidateInstanceID(), query.CandidateGeometryIndex(), query.CandidatePrimitiveIndex(),
+            query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), along);
+        thins(through, from, along);
+        if (through <= 0)
             query.Abort();
     }
     bool opens = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT
         && query.CommittedInstanceContributionToHitGroupIndex() == OPENS && query.CommittedTriangleFrontFace();
-    return opens && through >= 0.003 ? through : 0;
+    return opens ? through : 0;
 }
 
 // What the renderer says of an instance that is an end of the world.
@@ -348,8 +595,7 @@ Bands skyBands(float3 along)
 {
     if (frame.sky < 0)
         return frame->skyPlain;
-    float fit = frame->skyStrength > 0 ? frame->skyStrength / max(frame->state->skyMean, 1e-6)
-        : frame->skyOwn;
+    float fit = frame->skyStrength / max(frame->state->skyMean, 1e-6);
     return lightBands(skyAt(along) * fit);
 }
 
@@ -358,11 +604,16 @@ interface Glints
 {
     // How bright, for each that is carried from there
     Bands shown(Lit lit, Skin skin, inout Random random);
+
+    // Whether what the ray meets can be told apart in the picture
+    static bool sharp();
 };
 
 struct NoGlints : Glints
 {
     Bands shown(Lit lit, Skin skin, inout Random random) { return Bands(0); }
+
+    static bool sharp() { return false; }
 };
 
 struct AllGlints : Glints
@@ -374,6 +625,8 @@ struct AllGlints : Glints
         Bands b = lampsOn(lit, skin, false, random, lamps);
         return a * sun + b * lamps;
     }
+
+    static bool sharp() { return true; }
 };
 
 // A ray on its way through the scene, against the light's.
@@ -468,9 +721,19 @@ struct Way
         Lit water = {};
         float3 waterColor = 0;
         float stuck = -1;
+        Plane plane = {};
+        Hit hit = {};
         while (true)
         {
-            Hit hit = trace(from, along, nearest, layers | (layers == LAYER_FAR ? 0 : own), spread);
+            StopsByChance passing = { random };
+            uint met = layers | (layers == LAYER_FAR ? 0 : own);
+            if (nearest == 0)
+                plane = {};
+            if (G.sharp())
+                foremost(from, along, nearest, met, spread, passing, plane, hit);
+            else
+                hit = trace(from, along, nearest, met, spread, passing);
+            random = passing.random;
             if (stuck >= 0 && (!hit.any || hit.distance > stuck))
             {
                 lit = water;
@@ -581,7 +844,8 @@ struct Way
             }
             if ((m.flags & MATERIAL_ADD) != 0)
                 continue;
-            if (alpha < 1 && random.next() >= alpha)
+            // (some it would not have met if it did not stop there)
+            if (alpha < 1 && !StopsByChance.only(frame->materials + s.material, s.flat) && random.next() >= alpha)
                 continue;
             meet(hit);
             lit = here;

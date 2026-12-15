@@ -1,7 +1,9 @@
 //! Finds a game file the way the engine does: the map's own files first, then loose ones, then the archives.
 
 use crate::bytes::Result;
+use crate::keyvalues::{Value, parse};
 use crate::vpk::Vpk;
+use specter_core::say;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -11,26 +13,61 @@ pub struct Files {
     archives: Vec<Vpk>,
 }
 
-/// The archives that come with the game, in the order they are searched.
-const ARCHIVES: [&str; 5] = [
-    "garrysmod/garrysmod_dir.vpk",
-    "sourceengine/hl2_textures_dir.vpk",
-    "sourceengine/hl2_misc_dir.vpk",
-    "platform/platform_misc_dir.vpk",
-    "garrysmod/fallbacks_dir.vpk",
-];
+/// The folders the game comes with, in the order they are searched.
+const FOLDERS: [&str; 3] = ["garrysmod", "sourceengine", "platform"];
+
+/// All archives in a folder: what the game calls its content for maps made with another game's comes after its own, and
+/// what is only there if nothing else is comes last.
+fn archives(folder: &Path) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|file| file.path());
+    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+    let mut found: Vec<_> = files
+        .filter_map(|path| {
+            let name = name(&path).filter(|name| name.ends_with("_dir.vpk"))?;
+            let turn =
+                u8::from(name.starts_with("content")) + 2 * u8::from(name.starts_with("fallback"));
+            Some((turn, name, path))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// The other games' folders that the game is told to look into as well.
+fn mounted(root: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read(root.join("garrysmod/cfg/mount.cfg")).unwrap_or_default();
+    let listed = parse(&text).into_iter().filter_map(|(key, value)| match value {
+        Value::Block(paths) if key == "mountcfg" => Some(paths),
+        _ => None,
+    });
+    let paths = listed.flatten().filter_map(|(_, value)| match value {
+        Value::Text(path) => Some(PathBuf::from(path)),
+        Value::Block(_) => None,
+    });
+    paths.filter(|path| path.is_dir()).collect()
+}
 
 impl Files {
     /// `root` is the folder with the game's program in it.
     pub fn open(root: &Path) -> Result<Self> {
+        let own = root.join("garrysmod");
+        let added = std::fs::read_dir(own.join("addons")).into_iter().flatten().flatten();
+        let mut folders: Vec<_> =
+            added.map(|folder| folder.path()).filter(|f| f.is_dir()).collect();
+        folders.sort();
+        folders.extend(FOLDERS.map(|name| root.join(name)));
+        folders.push(own.join("download"));
+        folders.extend(mounted(root));
+        // (what is only there if nothing else is comes last of all)
+        let mut paths: Vec<_> = folders.iter().flat_map(|folder| archives(folder)).collect();
+        paths.sort_by_key(|path| path.file_name().is_some_and(|name| name == "fallbacks_dir.vpk"));
         let mut archives = Vec::new();
-        for name in ARCHIVES {
-            let path = root.join(name);
-            if path.exists() {
-                archives.push(Vpk::open(&path)?);
+        for path in paths {
+            match Vpk::open(&path) {
+                Ok(archive) => archives.push(archive),
+                Err(error) => say!("{} is left out: {error}", path.display()),
             }
         }
-        let folders = vec![root.join("garrysmod"), root.join("sourceengine")];
         Ok(Files { map: HashMap::new(), folders, archives })
     }
 

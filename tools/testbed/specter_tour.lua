@@ -1,6 +1,8 @@
 -- The test tour. tools/testbed/tour.py puts this in the GMod test copy's lua/autorun and writes data/specter/tour.json;
 -- without that file it does nothing. At each stop it waits for the picture to settle, saves it, and times frames.
 -- A stop with `film` saves so many pictures more, one frame after the other; with `to` the camera goes there meanwhile.
+-- A stop with `turn` turns so many degrees a frame, and one with `from` comes from there, to end as the others stand.
+-- A stop with `outside` is wherever the map shows most of its sky over open ground, the same in every run.
 -- A stop with `play` is seen through the player's own eyes, hands and panels included, and `press` holds keys down there.
 local PLAN = "specter/tour.json"
 if not file.Exists(PLAN, "DATA") then return end
@@ -15,7 +17,6 @@ if SERVER then
         if thing.kind == "decal" then return util.Decal(thing.name, pos, Vector(unpack(thing.to))) end
         local class = ({ prop = "prop_physics", ragdoll = "prop_ragdoll", fire = "env_fire", sprite = "env_sprite", walker = "prop_dynamic" })[thing.kind]
         local ent = ents.Create(class or thing.class)
-        if not IsValid(ent) then return print("specter_tour: no " .. (class or thing.class)) end
         if thing.model then ent:SetModel(thing.model) end
         ent:SetPos(pos)
         ent:SetAngles(ang)
@@ -59,12 +60,55 @@ if SERVER then
         end
     end
 
+    -- Where most of the sky is seen, and something of the ground: of many places the best, looking the best way
+    local function outside()
+        local least, most = game.GetWorld():GetModelBounds()
+        local room = ents.FindByClass("sky_camera")[1]
+        local starts = ents.FindByClass("info_player_*")
+        local best, where, way = -1, vector_origin, angle_zero
+        math.randomseed(1)
+        for i = 1, 20000 do
+            local start = starts[i]
+            local pos = IsValid(start) and start:GetPos() + Vector(0, 0, 64)
+                or Vector(math.Rand(least.x, most.x), math.Rand(least.y, most.y), math.Rand(least.z, most.z))
+            local function look(along, far)
+                return util.TraceLine({ start = pos, endpos = pos + along * far, mask = MASK_SOLID_BRUSHONLY })
+            end
+            if util.IsInWorld(pos) and look(vector_up, 3e4).HitSky then
+                local ground = look(-vector_up, 4000)
+                pos = ground.HitPos + Vector(0, 0, 64)
+                -- (the room of the surroundings has a sky as well)
+                if ground.Hit and not ground.HitSky and util.IsInWorld(pos) and not (room and room:TestPVS(pos)) then
+                    local yaw = math.random(0, 11) * 30
+                    local found = IsValid(start) and 1 or 0
+                    for pitch = -40, 10, 10 do
+                        for aside = -40, 40, 20 do
+                            local hit = look(Angle(pitch, yaw + aside, 0):Forward(), 4000)
+                            if hit.HitSky or not hit.Hit then found = found + 1 end
+                        end
+                    end
+                    if found > best then best, where, way = found, pos, Angle(-12, yaw, 0) end
+                end
+            end
+        end
+        return where, way
+    end
+
     local placed = false
     net.Receive("specter_stop", function(_, ply)
         if not game.SinglePlayer() then return end
         local s = plan.stops[net.ReadUInt(16)]
         if not s then return end
-        local pos, ang = Vector(unpack(s.pos)), Angle(s.ang[1], s.ang[2], 0)
+        local pos, ang
+        if s.outside then
+            pos, ang = outside()
+            net.Start("specter_stop")
+            net.WriteVector(pos)
+            net.WriteAngle(ang)
+            net.Send(ply)
+        else
+            pos, ang = Vector(unpack(s.pos)), Angle(s.ang[1], s.ang[2], 0)
+        end
         if not placed then
             placed = true
             for _, thing in ipairs(plan.things or {}) do place(thing) end
@@ -97,7 +141,7 @@ if SERVER then
 end
 
 local out = "specter/out/"
-local stop, frame, times, last, results, away = 0, 0, {}, 0, {}, false
+local stop, frame, times, ticks, last, results, away = 0, 0, {}, {}, 0, {}, false
 local origin, angles
 local thrown = {}
 
@@ -148,11 +192,17 @@ local function go(n)
         hook.Remove("PostRender", "specter_tour")
         return
     end
-    origin, angles = Vector(s.pos[1], s.pos[2], s.pos[3]), Angle(s.ang[1], s.ang[2], 0)
+    if s.outside then
+        origin, angles = origin or vector_origin, angles or angle_zero
+    else
+        origin, angles = Vector(s.pos[1], s.pos[2], s.pos[3]), Angle(s.ang[1], s.ang[2], 0)
+    end
     net.Start("specter_stop")
     net.WriteUInt(n, 16)
     net.SendToServer()
 end
+
+net.Receive("specter_stop", function() origin, angles = net.ReadVector(), net.ReadAngle() end)
 
 hook.Add("CalcView", "specter_tour", function()
     if stop > 0 and plan.stops[stop] and not plan.stops[stop].play then
@@ -164,6 +214,8 @@ hook.Add("CalcView", "specter_tour", function()
         if s.to then
             local way = math.Clamp((frame - plan.settle - plan.frames - 1) / (s.film or 1), 0, 1)
             at = LerpVector(way, origin, Vector(unpack(s.to)))
+        elseif s.from then
+            at = LerpVector(math.Clamp(left / (plan.settle + plan.frames), 0, 1), origin, Vector(unpack(s.from)))
         end
         return { origin = at, angles = turned, fov = plan.fov or 90, drawviewer = false }
     end
@@ -186,19 +238,27 @@ hook.Add("InitPostEntity", "specter_tour_hints", function()
     notification.AddProgress = function() end
 end)
 
+-- So that whoever sits before the screen knows that this game is not for them; the pictures are without it
+hook.Add("DrawOverlay", "specter_tour_sign", function()
+    if stop > 0 and frame >= plan.settle + plan.frames - 1 then return end
+    draw.SimpleTextOutlined("TEST", "DermaLarge", 16, 12, Color(255, 90, 60), TEXT_ALIGN_LEFT, TEXT_ALIGN_TOP, 2, color_black)
+end)
+
 hook.Add("PostRender", "specter_tour", function()
     if stop == 0 then return end
     local now = SysTime()
     frame = frame + 1
     if frame == plan.settle then
-        times, away = {}, false
+        times, ticks, away = {}, {}, false
     elseif frame > plan.settle and frame <= plan.settle + plan.frames then
         times[#times + 1] = (now - last) * 1000
+        ticks[#ticks + 1] = engine.TickCount()
         -- The game slows down while another window has the keyboard
         away = away or not system.HasFocus()
     elseif frame == plan.settle + plan.frames + 1 then
         local s = plan.stops[stop]
         local sum = 0
+        file.Write(out .. s.name .. ".frames.txt", table.concat(times, " ") .. "\n" .. table.concat(ticks, " "))
         for _, t in ipairs(times) do sum = sum + t end
         table.sort(times)
         local slow, count = 0, math.max(1, math.floor(#times / 100))

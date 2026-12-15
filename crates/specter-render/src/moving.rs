@@ -1,7 +1,7 @@
 //! What is not in the still scene: the game's draws of one frame, taken as its own vertex shaders placed them. They are
 //! turned back from the picture into the world, and made into one structure for each layer, anew for each frame.
 
-use crate::geometry::{GpuPart, GpuVertex, NOT_SEEN, Placed, Structure, mask};
+use crate::geometry::{GLARE, GpuPart, GpuVertex, NOT_SEEN, Placed, Sizes, Structure, mask};
 use crate::glow::Shiner;
 use crate::gpu::{Buffer, Held, Work, full_barrier};
 use crate::store::{Finish, GpuMaterial, MOVING_MATERIALS, MOVING_TEXTURES, Store};
@@ -113,6 +113,47 @@ struct Moved {
     nearer: f32,
     flags: u32,
     spare: u32,
+    /// Where how large it is gets added up.
+    size: u64,
+}
+
+/// A draw that shows how something dazzles the eye: `Glare` in shaders/scene.slang.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Glare {
+    indices: u64,
+    vertices: u64,
+    vertices_before: u64,
+    shift: i32,
+    triangles: u32,
+    /// How many the ones before it have together.
+    first: u32,
+    how: u32,
+}
+
+/// Writes down what dazzles the eye in a frame, into a list that nothing on the card may be reading any more, and tells
+/// where that is and how many triangles are in it.
+pub fn write_glares<'a>(
+    work: &mut Work,
+    list: &mut Buffer,
+    glares: impl Iterator<Item = &'a Glare>,
+) -> Result<(u64, u32)> {
+    let mut all = 0;
+    let glares: Vec<_> = glares
+        .map(|glare| {
+            let first = all;
+            all += glare.triangles;
+            Glare { first, ..*glare }
+        })
+        .collect();
+    if all > 0 {
+        let bytes: &[u8] = bytemuck::cast_slice(&glares);
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        room(work, list, "glares", bytes.len() as u64, usage, MemoryLocation::CpuToGpu)?;
+        let to = list.bytes().ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
+        to[..bytes.len()].copy_from_slice(bytes);
+    }
+    Ok((list.address, all))
 }
 
 /// Its triangles run the other way round than the scene's.
@@ -139,6 +180,8 @@ pub struct Trail {
     vertices: u64,
     draws: HashMap<Name, Vec<Left>>,
     found: HashSet<u32>,
+    /// How many things there have been in all frames so far.
+    things: u32,
 }
 
 /// A name, how many vertices it has, and its layer.
@@ -147,6 +190,8 @@ type Name = (u64, u32, Layer);
 struct Left {
     place: [f32; 3],
     first_vertex: u32,
+    /// A number it keeps for as long as it is drawn.
+    thing: u32,
 }
 
 impl Trail {
@@ -154,15 +199,15 @@ impl Trail {
         draw.names.map(|name| (name, draw.captured.vertices, draw.layer))
     }
 
-    fn leave(&mut self, draw: &Drawn, first_vertex: u32) {
+    fn leave(&mut self, draw: &Drawn, first_vertex: u32, thing: u32) {
         for name in Self::names(draw) {
             let left = self.draws.entry(name).or_default();
-            left.push(Left { place: draw.place, first_vertex });
+            left.push(Left { place: draw.place, first_vertex, thing });
         }
     }
 
-    /// Where the vertices of a draw began in the frame before. Each is given out once, to the nearest.
-    fn find(&mut self, draw: &Drawn) -> Option<u32> {
+    /// Where the vertices of a draw began in the frame before, and its number. Each is given out once, to the nearest.
+    fn find(&mut self, draw: &Drawn) -> Option<(u32, u32)> {
         // What went further in one frame is something else
         const FURTHEST: f32 = 200.0;
         let apart = |left: &Left| {
@@ -172,9 +217,9 @@ impl Trail {
         Self::names(draw).iter().find_map(|name| {
             let left = self.draws.get(name)?.iter();
             let left = left.filter(|left| !self.found.contains(&left.first_vertex));
-            let nearest = left.map(|left| (apart(left), left.first_vertex));
-            let (apart, first) = nearest.min_by(|a, b| a.0.total_cmp(&b.0))?;
-            (apart < FURTHEST * FURTHEST && self.found.insert(first)).then_some(first)
+            let nearest = left.map(|left| (apart(left), left.first_vertex, left.thing));
+            let (apart, first, thing) = nearest.min_by(|a, b| a.0.total_cmp(&b.0))?;
+            (apart < FURTHEST * FURTHEST && self.found.insert(first)).then_some((first, thing))
         })
     }
 }
@@ -193,13 +238,23 @@ pub struct Moving {
     indices: Buffer,
     /// What the kernels read of each draw, then the parts of the structures.
     lists: Buffer,
+    /// How large each draw is.
+    sizes: Buffer,
     scratch: Buffer,
-    structures: [Option<Structure>; LAYERS.len()],
+    structures: [Option<Structure>; LAYERS.len() + 1],
     /// Those of them whose light is looked for by itself.
     shiners: Vec<Shiner>,
+    glares: Vec<Glare>,
 }
 
+/// Those with a structure of their own. One more is for what dazzles the eye, wherever its source is.
 const LAYERS: [Layer; 4] = [Layer::World, Layer::Held, Layer::Far, Layer::Own];
+
+/// The number of the structure a draw goes into.
+fn structure_of(draw: &Drawn) -> usize {
+    let layer = LAYERS.iter().position(|one| *one == draw.layer).filter(|_| !draw.glare);
+    layer.unwrap_or(LAYERS.len())
+}
 
 /// Where a layer stands in a frame: its eye, and by how much it is enlarged around it.
 pub struct Around {
@@ -241,9 +296,15 @@ impl Moving {
         &self.shiners
     }
 
+    pub fn glares(&self) -> &[Glare] {
+        &self.glares
+    }
+
     pub fn retire(&mut self, held: &mut Held) {
         self.shiners.clear();
-        for buffer in [&mut self.vertices, &mut self.indices, &mut self.lists, &mut self.scratch] {
+        self.glares.clear();
+        let Moving { vertices, indices, lists, sizes, scratch, .. } = self;
+        for buffer in [vertices, indices, lists, sizes, scratch] {
             held.buffers.push(std::mem::take(buffer));
         }
         for structure in self.structures.iter_mut().filter_map(Option::take) {
@@ -266,6 +327,7 @@ impl Moving {
     ) -> Result<Vec<Placed>> {
         let gpu = work.gpu;
         self.shiners.clear();
+        self.glares.clear();
         let mut before = std::mem::take(trail);
         let triangles = |draw: &Drawn| {
             let captured = &draw.captured;
@@ -283,8 +345,7 @@ impl Moving {
             })
             .take(MOVING_MATERIALS as usize)
             .collect();
-        let place = |layer| LAYERS.iter().position(|one| *one == layer);
-        draws.sort_by_key(|draw| place(draw.layer));
+        draws.sort_by_key(|draw| structure_of(draw));
         if draws.is_empty() {
             return Ok(Vec::new());
         }
@@ -302,7 +363,11 @@ impl Moving {
         let size = (parts_at + draws.len() * size_of::<GpuPart>()) as u64;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
         room(work, &mut self.lists, "moving draws", size, usage, MemoryLocation::CpuToGpu)?;
+        let size = draws.len() as u64 * 4;
+        let usage = usage | vk::BufferUsageFlags::TRANSFER_DST;
+        room(work, &mut self.sizes, "moving sizes", size, usage, MemoryLocation::GpuOnly)?;
         trail.vertices = self.vertices.address;
+        trail.things = before.things;
 
         let (mut records, mut parts) = (Vec::new(), Vec::new());
         let (mut textures, mut numbers) = (Vec::new(), HashMap::new());
@@ -356,6 +421,7 @@ impl Moving {
                 nearer: if draw.on_top { 0.02 + 1e-4 * number as f32 } else { 0.0 },
                 flags,
                 spare: 0,
+                size: self.sizes.address + number as u64 * 4,
             });
             let view = captured.textures[0];
             let texture = match view {
@@ -382,14 +448,36 @@ impl Moving {
                     (self.indices.address + u64::from(first_triangle) * 12, self.vertices.address);
                 self.shiners.push(Shiner::new(lists, material, count, draw.layer == Layer::Held));
             }
-            parts.push(GpuPart {
-                first_index: first_triangle * 3,
-                material,
-                shift: before
-                    .find(draw)
-                    .map_or(NOT_SEEN, |first| first as i32 - first_vertex as i32),
-            });
-            trail.leave(draw, first_vertex);
+            let (shift, thing) = match before.find(draw) {
+                Some((first, thing)) => (first as i32 - first_vertex as i32, thing),
+                None => {
+                    trail.things = trail.things.wrapping_add(1);
+                    (NOT_SEEN, trail.things)
+                }
+            };
+            // Of two that are the same size, one and the same is seen in all frames. Of those that are meant to be seen over
+            // what they lie on, the last
+            let lies = match draw.on_top {
+                true => -1.0 - number as f32,
+                false => 1.0 + 0.01 * (f64::from(thing) * 0.618_033_988_75).fract() as f32,
+            };
+            parts.push(GpuPart { first_index: first_triangle * 3, material, shift, lies });
+            if draw.glare {
+                self.glares.push(Glare {
+                    indices: self.indices.address + u64::from(first_triangle) * 12,
+                    vertices: self.vertices.address,
+                    vertices_before: before.vertices,
+                    shift,
+                    triangles: count,
+                    first: 0,
+                    how: match draw.layer {
+                        Layer::Held => 1,
+                        Layer::Far => 2,
+                        _ => 0,
+                    },
+                });
+            }
+            trail.leave(draw, first_vertex, thing);
             first_vertex += captured.vertices;
             first_triangle += count * sides(draw);
         }
@@ -404,6 +492,11 @@ impl Moving {
             (makers.vertices, records.iter().map(|r| r.vertices).collect::<Vec<_>>()),
             (makers.triangles, records.iter().map(|r| r.triangles).collect()),
         ];
+        // SAFETY: the list was made as long as that above, and nothing on the card is using it.
+        unsafe {
+            let size = draws.len() as u64 * 4;
+            gpu.device.cmd_fill_buffer(work.commands, self.sizes.raw, 0, size, 0);
+        }
         for (pipeline, counts) in groups {
             // SAFETY: the kernels read what DXVK captured for this frame and write within the room made above.
             unsafe {
@@ -472,10 +565,10 @@ impl Moving {
             .collect();
         let mut placed = Vec::new();
         let (mut infos, mut scratch_size) = (Vec::new(), 0);
-        for (layer, kept) in LAYERS.iter().zip(&mut self.structures) {
-            let start = draws.iter().take_while(|draw| mask_order(draw.layer) < mask_order(*layer));
-            let start = start.count();
-            let count = draws[start..].iter().take_while(|draw| draw.layer == *layer).count();
+        for (number, kept) in self.structures.iter_mut().enumerate() {
+            let start = draws.iter().take_while(|draw| structure_of(draw) < number).count();
+            let own = draws[start..].iter().take_while(|draw| structure_of(draw) == number);
+            let count = own.count();
             if count == 0 {
                 continue;
             }
@@ -491,7 +584,9 @@ impl Moving {
             scratch_size += scratch.next_multiple_of(gpu.scratch_alignment);
             let parts = parts + (size_of::<GpuPart>() * start) as u64;
             let lists = (self.vertices.address, self.indices.address, parts);
-            let placed_here = Placed::at(structure.address, lists, &IN_PLACE, mask(*layer));
+            let seen_by = LAYERS.get(number).map_or(GLARE, |layer| mask(*layer));
+            let sizes = Sizes::Parts(self.sizes.address + start as u64 * 4);
+            let placed_here = Placed::at(structure.address, lists, sizes, &IN_PLACE, seen_by);
             placed.push(placed_here.moved_from(vertices_before));
         }
         let size = scratch_size + gpu.scratch_alignment;
@@ -513,11 +608,6 @@ impl Moving {
     }
 }
 
-/// A layer's turn among the structures.
-fn mask_order(layer: Layer) -> usize {
-    LAYERS.iter().position(|one| *one == layer).unwrap_or(LAYERS.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,7 +615,8 @@ mod tests {
     #[test]
     fn layouts() {
         assert_eq!(size_of::<Captured>(), 96);
-        assert_eq!(size_of::<Moved>(), 144);
+        assert_eq!(size_of::<Moved>(), 152);
+        assert_eq!(size_of::<Glare>(), 40);
     }
 
     #[test]

@@ -123,9 +123,12 @@ struct Sight
     bool look(uint layer)
     {
         float nearest = 0;
+        Plane plane = {};
+        Hit hit = {};
         while (true)
         {
-            Hit hit = trace(from, along, nearest, layer | own, spread);
+            StopsAtAll passing = {};
+            foremost(from, along, nearest, layer | own, spread, passing, plane, hit);
             Material m = {};
             if (hit.any)
                 m = frame->materials[hit.surface.material];
@@ -200,6 +203,7 @@ struct Sight
                 shift += 2 * dot(from, s.flat) * n;
                 turn -= 2 * float3x3(n.x * s.flat, n.y * s.flat, n.z * s.flat);
                 nearest = 0;
+                plane = {};
                 own = LAYER_OWN;
                 since = 0;
                 continue;
@@ -314,7 +318,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Places places = guide.hit.places();
     float3 now = mul(guide.turn, places.now) + guide.shift;
     float3 before = mul(guide.turn, places.before) + guide.shift;
-    diffuseGuide[pixel] = guide.color;
+    diffuseGuide[pixel] = wide(guide.color);
     // (what one that is not the one shown most of mirrors, too)
     bool rather = sight.shineMost > guide.weight * guide.mirrors;
     specularGuide[pixel] = max(sight.shineMost, guide.mirrors);

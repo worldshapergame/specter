@@ -11,6 +11,22 @@ index 96ae240f..4cb9a074 100644
 +  specter_record @41
 +  specter_capture @42
 +  specter_sample @43
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index ce621835..3a49657a 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -1072,6 +1072,11 @@ namespace dxvk {
+ 
+     void ConsiderFlush(GpuFlushType FlushType);
+ 
++    // Specter: grows as the game gives work to the card.
++    uint64_t GetWorkNumber() {
++      return GetCurrentSequenceNumber();
++    }
++
+     bool ChangeReportedMemory(int64_t delta) {
+       if (m_d3dCompatibility.test(D3DCompatibility::D3D9Ex))
+         return true;
 diff --git a/src/d3d9/d3d9_interop.cpp b/src/d3d9/d3d9_interop.cpp
 index 7594eb15..566aced6 100644
 --- a/src/d3d9/d3d9_interop.cpp
@@ -431,6 +447,72 @@ index 9909893f..eb9b2abd 100644
    };
  
    class D3D9VkExtInterface final : public ID3D9VkExtInterface {
+diff --git a/src/d3d9/d3d9_query.cpp b/src/d3d9/d3d9_query.cpp
+index 6d760344..b0545a19 100644
+--- a/src/d3d9/d3d9_query.cpp
++++ b/src/d3d9/d3d9_query.cpp
+@@ -156,12 +156,42 @@ namespace dxvk {
+     if (flush && hr == S_FALSE && m_state != D3D9_VK_QUERY_BEGUN) {
+       this->NotifyStall();
+       m_parent->ConsiderFlush(GpuFlushType::ImplicitSynchronization);
++
++      // Specter: a game that asks again without having drawn anything since
++      // is waiting for the card. Such games sleep between their questions
++      // and so learn of the end up to two milliseconds late, unevenly from
++      // frame to frame. Answer the moment the card gets there instead.
++      if (m_queryType == D3DQUERYTYPE_EVENT) {
++        const uint64_t work = m_parent->GetWorkNumber();
++
++        if (std::exchange(m_asked, work) == work) {
++          lock = D3D9DeviceLock();
++
++          if (this->AwaitEvent())
++            hr = this->GetQueryData(pData, dwSize);
++        }
++      }
+     }
+ 
+     return hr;
+   }
+ 
+ 
++  bool D3D9Query::AwaitEvent() {
++    constexpr auto Longest = std::chrono::milliseconds(10);
++
++    const auto end = dxvk::high_resolution_clock::now() + Longest;
++    bool done = false;
++
++    sync::spin(64, [&] {
++      done = m_resetCtr == 0u && m_event[0]->test() != DxvkGpuEventStatus::Pending;
++      return done || dxvk::high_resolution_clock::now() >= end;
++    });
++
++    return done;
++  }
++
++
+   HRESULT D3D9Query::GetQueryData(void* pData, DWORD dwSize) {
+     // Let the game know that calling end might be a good idea...
+     if (m_state == D3D9_VK_QUERY_BEGUN)
+diff --git a/src/d3d9/d3d9_query.h b/src/d3d9/d3d9_query.h
+index 154e1eed..0dbf515c 100644
+--- a/src/d3d9/d3d9_query.h
++++ b/src/d3d9/d3d9_query.h
+@@ -84,8 +84,13 @@ namespace dxvk {
+ 
+     D3D9_QUERY_DATA m_dataCache;
+ 
++    // Specter: how far the game's work had come when it last asked in vain.
++    uint64_t m_asked = ~0ull;
++
+     UINT64 GetTimestampQueryFrequency() const;
+ 
++    bool AwaitEvent();
++
+   };
+ 
+ }
+\ No newline at end of file
 diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
 index 585d1c15..27c7ace4 100644
 --- a/src/dxvk/dxvk_cmdlist.h

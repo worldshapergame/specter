@@ -12,7 +12,7 @@ scene. Garry's Mod comes first. The engine knows nothing about any one game, so 
 | 2 | The game's scene in the ray tracer: map, props, characters, effects, mirrors, water | done |
 | 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | being built: light, mirrors and the eye work |
 | 4 | Materials and surface depth from plain game textures | |
-| 5 | Refraction, colour splitting, caustics, thin films, water, fog | |
+| 5 | Refraction, colour splitting, caustics, thin films, fog, and simulations of its own for water and other fluids, smoke and fire | |
 | 6 | Traced sound | |
 | 7 | Frame generation, AMD cards, Linux | |
 | 8 | Launcher and first release | |

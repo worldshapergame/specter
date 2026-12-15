@@ -6,8 +6,6 @@ import surface;
 import rays;
 import cells;
 
-// No more than so many looks count: what they found before that is forgotten bit by bit
-static const float MEMORY = 64;
 // And for what comes from lamps that move, so many
 static const float SHORT = 8;
 
@@ -81,11 +79,14 @@ void main(uint3 id : SV_DispatchThreadID)
             tally[i] *= MEMORY / tally[i].y;
         much[i] = word == 0 ? 0 : reachAround(lit, which[i] - 1);
     }
-    uint looks = min(isNew ? 512 : 4, frame->lampsFixed);
-    uint first = isNew && looks == frame->lampsFixed ? 0 : uint(random.next() * frame->lampsFixed);
-    for (uint look = 0; look < looks; look++)
+    uint gone = uint(known.count) * LOOKS; // through so many it went already
+    bool goes = known.count < MEMORY && gone < frame->lampsFixed;
+    uint looks = goes ? min(LOOKS, frame->lampsFixed - gone) : min(4, frame->lampsFixed);
+    uint told = isNew ? 0 : frame->cells.gists[cell].told;
+    for (uint look = 0; look < looks + (told != 0 ? 1 : 0); look++)
     {
-        uint other = (isNew ? first + look : uint(random.next() * frame->lampsFixed)) % frame->lampsFixed;
+        uint other = look == looks ? told - 1
+            : goes ? gone + look : min(uint(random.next() * frame->lampsFixed), frame->lampsFixed - 1);
         float here = reachAround(lit, other);
         uint least = 0;
         for (i = 0; i < LAMPS; i++)
@@ -227,6 +228,6 @@ void main(uint3 id : SV_DispatchThreadID)
         | (mixed > 0.05 * gist.all.brightness() ? GIST_MIXED : 0)
         | uint(round(saturate(length(aims) / max(straight, 1e-20)) * 65535)) << 16;
     gist.towards = packDirection(straight > 0 ? aims : lit.normal);
-    gist.unused = 0;
+    gist.told = 0;
     frame->cells.gists[cell] = gist;
 }

@@ -48,6 +48,7 @@ struct Moved
     float nearer; // moved this far out of what it lies on
     uint flags;
     uint spare;
+    uint* size; // how large it is: as in Instance
 };
 
 [[vk::push_constant]] ConstantBuffer<Moved*> moved;

@@ -8,16 +8,16 @@ use crate::glow::{self, Glows};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
 use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
-use crate::moving::{Around, Drawn, Makers, Moving, Trail};
+use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
 use crate::store::{Shown, Still, Store};
 use crate::{Error, Light, Options, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::eye;
-use specter_core::levels::Usual;
+use specter_core::levels::{Outside, Usual};
 use specter_core::scene::{Beam, Camera, Lamp};
-use specter_core::spectral::{Bands, brightness};
+use specter_core::spectral::{self, Bands, brightness};
 use specter_vendor::reconstruction::Inputs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,8 +101,8 @@ struct Frame {
     exposure: f32,
     /// And what it is multiplied by in the traced picture.
     held: f32,
-    /// How bright white in the sky's picture is, if nothing says how bright the sky is.
-    sky_own: f32,
+    /// How many triangles all glares have together.
+    glare_count: u32,
     spare: u32,
     /// How much of the picture is how bright.
     meter: u64,
@@ -115,6 +115,7 @@ struct Frame {
     /// How bright a flame is where the game shows it white, and whether it is as bright as one anywhere else.
     flame: f32,
     burns: u32,
+    glares: u64,
 }
 
 /// Where in `State` the number of things that glow is.
@@ -133,6 +134,8 @@ const LATER: u64 = 2 * SEEN;
 /// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
 const METER: u64 = 4 * eye::STEPS as u64;
 const METERED: u32 = 4;
+/// The brightness of the sky's picture, the first thing in `State`, is read back after that.
+const METERED_SIZE: u64 = METER + 4;
 /// `SPOT_COUNT` in shaders/spots.slang: they come after that, twice two numbers for each.
 const SPOTS: u32 = 32 * 18 * 16;
 const SPOTTED: u64 = 8 * SPOTS as u64;
@@ -212,6 +215,8 @@ struct Slot {
     metered: Buffer,
     /// Which of the game's draws shine.
     shiners: Buffer,
+    /// And which dazzle the eye.
+    glares: Buffer,
     /// When that is of any use: how long after the frame before, in seconds, and whether that one was of something else.
     look: Option<(f32, bool)>,
 }
@@ -277,6 +282,8 @@ pub struct Renderer {
     truth: Kernel,
     glow: Kernel,
     gather: Kernel,
+    dazzle: Kernel,
+    glare: Kernel,
     meter: Kernel,
     spread: Kernel,
     finish: Kernel,
@@ -289,6 +296,10 @@ pub struct Renderer {
     /// How many pictures the slow way has added up, and how the last one was taken.
     summed: (u32, Option<Camera>),
     summed_lamps: Vec<u8>,
+    /// What came from outside in the last frame.
+    outside: Outside,
+    /// How bright the sky's picture was on average, in the last frame the card is done with.
+    sky_seen: f32,
     makers: Makers,
     cleaner: Cleaner,
     eye: eye::Eye,
@@ -395,6 +406,10 @@ impl Renderer {
             let glow = Kernel::new(device, layout, glow)?;
             let gather = include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv"));
             let gather = Kernel::new(device, layout, gather)?;
+            let dazzle = include_bytes!(concat!(env!("OUT_DIR"), "/dazzle.spv"));
+            let dazzle = Kernel::new(device, layout, dazzle)?;
+            let glare = include_bytes!(concat!(env!("OUT_DIR"), "/glare.spv"));
+            let glare = Kernel::new(device, layout, glare)?;
             let meter = include_bytes!(concat!(env!("OUT_DIR"), "/eye.spv"));
             let meter = Kernel::new(device, layout, meter)?;
             let spread = include_bytes!(concat!(env!("OUT_DIR"), "/spread.spv"));
@@ -461,6 +476,8 @@ impl Renderer {
                 truth,
                 glow,
                 gather,
+                dazzle,
+                glare,
                 meter,
                 spread,
                 finish,
@@ -470,6 +487,8 @@ impl Renderer {
                 state,
                 summed: (0, None),
                 summed_lamps: Vec::new(),
+                outside: Outside::default(),
+                sky_seen: 0.0,
                 makers,
                 cleaner,
                 eye: eye::Eye::default(),
@@ -556,7 +575,9 @@ impl Renderer {
             let Some((seconds, cut)) = slot.look.take() else { continue };
             let Some(counts) = slot.metered.bytes() else { continue };
             let mut read = [0u32; eye::STEPS];
-            bytemuck::cast_slice_mut(&mut read).copy_from_slice(&counts[..METER as usize]);
+            let (meter, sky) = counts.split_at(METER as usize);
+            bytemuck::cast_slice_mut(&mut read).copy_from_slice(meter);
+            self.sky_seen = bytemuck::pod_read_unaligned(&sky[..4]);
             if cut {
                 self.eye.open();
             }
@@ -733,9 +754,11 @@ impl Renderer {
                 self.lasting_placed =
                     self.lasting.make(&mut work, &self.makers, part, drawn, &around, trail)?;
             }
+            slot.clock.part(gpu, commands, "moving");
             moving.extend_from_slice(&self.lasting_placed);
             let sky = game.sky.map(|sky| store.name_sky(at as u32, sky)).transpose()?;
             let (top, instances) = slot.top.build(&mut work, (placed, still_number), &moving)?;
+            slot.clock.part(gpu, commands, "top");
             let lights = self.still.as_ref().map(|still| &still.lights);
             let flicker = |style: u32| game.flickers.get(style as usize).copied().unwrap_or(1.0);
             self.flickers.resize(game.flickers.len().max(self.flickers.len()), 1.0);
@@ -763,6 +786,8 @@ impl Renderer {
             moving.retain(GpuLamp::shines);
             let shiners = slot.moving.shiners().iter().chain(self.lasting.shiners()).copied();
             let shiners = self.glows.write(&mut work, &mut slot.shiners, shiners)?;
+            let glares = slot.moving.glares().iter().chain(self.lasting.glares());
+            let (glares, glare_count) = write_glares(&mut work, &mut slot.glares, glares)?;
             let (lamps, lamp_count) = slot.lamps.write(&mut work, lamps.chain(moving))?;
             if images.sum.is_some() {
                 let now: &[u8] = bytemuck::cast_slice(slot.lamps.list());
@@ -772,8 +797,13 @@ impl Renderer {
                 }
             }
             let sun = lights.and_then(|lights| lights.sun.as_ref());
-            let sky_light = lights.and_then(|lights| lights.sky.as_ref());
-            slot.clock.part(gpu, commands, "scene");
+            let bright = if sky.is_some() { self.sky_seen } else { 0.0 };
+            let stated = lights.and_then(|lights| lights.sky);
+            let usual = lights.map_or(Usual::default(), |lights| lights.usual);
+            let outside = store.levels.outside(sun, stated, bright, &usual);
+            if std::mem::replace(&mut self.outside, outside) != outside {
+                self.summed.0 = 1;
+            }
 
             let camera = &shot.camera;
             let before = self.before.as_ref().filter(|_| !cut).map_or(camera, |last| &last.camera);
@@ -800,29 +830,25 @@ impl Renderer {
                 flags: if lights.is_some_and(|lights| lights.closed) { CLOSED } else { 0 },
                 lamps,
                 lamp_count,
-                // (without a word on it, the sky is as bright as its picture)
-                sky_strength: sky_light.map_or(0.0, |(color, _)| brightness(*color)),
-                sun: sun.map_or([0.0; 8], |(sun, bands)| {
+                sky_strength: brightness(outside.sky),
+                sun: sun.map_or([0.0; 8], |sun| {
                     let now = flicker(sun.style);
-                    bands.map(|band| band * now)
+                    spectral::light(outside.sun).map(|band| band * now)
                 }),
-                sun_towards: sun.map_or([0.0, 0.0, 1.0], |(sun, _)| sun.towards),
-                sun_radius: sun.map_or(0.0, |(sun, _)| sun.radius),
-                sky_plain: sky_light.map_or([0.0; 8], |(_, bands)| *bands),
+                sun_towards: sun.map_or([0.0, 0.0, 1.0], |sun| sun.towards),
+                sun_radius: sun.map_or(0.0, |sun| sun.radius),
+                sky_plain: spectral::light(outside.sky),
                 cells: self.cells.lists(),
                 counts: self.cells.counts.address,
                 later: images.later.address,
                 shines: images.shines.address,
                 lamps_fixed: of_map.len() as u32,
-                sun_fading: sun.map_or(0.0, |(sun, _)| {
+                sun_fading: sun.map_or(0.0, |sun| {
                     (lately(sun.style) - flicker(sun.style)).abs() / flicker(sun.style).max(0.01)
                 }),
                 exposure,
                 held: self.held,
-                sky_own: lights.map_or_else(
-                    || store.levels.sky_picture(&Usual::default()),
-                    |lights| lights.sky_own,
-                ),
+                glare_count,
                 spare: 0,
                 meter: self.meter_counts.address,
                 shiners: shiners.shiners,
@@ -833,6 +859,7 @@ impl Renderer {
                 ember_count: shiners.ember_count,
                 flame,
                 burns: burns.into(),
+                glares,
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -915,6 +942,12 @@ impl Renderer {
                 }
                 slot.clock.part(gpu, commands, "glow");
             }
+            if glare_count > 0 {
+                ready(&self.dazzle);
+                device.cmd_dispatch(commands, glare_count.div_ceil(8), 1, 1);
+                gpu::full_barrier(device, commands);
+                slot.clock.part(gpu, commands, "dazzle");
+            }
             if images.sum.is_some() && shot.view == View::Color {
                 run(&self.truth, traced);
                 slot.clock.part(gpu, commands, "truth");
@@ -973,9 +1006,15 @@ impl Renderer {
                 run(&self.meter, size.map(|size| size / METERED));
                 let all = [vk::BufferCopy::default().size(METER)];
                 device.cmd_copy_buffer(commands, self.meter_counts.raw, slot.metered.raw, &all);
+                let mean = [vk::BufferCopy::default().dst_offset(METER).size(4)];
+                device.cmd_copy_buffer(commands, self.state.raw, slot.metered.raw, &mean);
                 ready(&self.spread);
                 device.cmd_dispatch(commands, SPOTS.div_ceil(64), 1, 1);
                 gpu::full_barrier(device, commands);
+            }
+            if glare_count > 0 && shot.view == View::Color {
+                run(&self.glare, if frame.cleaned != 0 { shown } else { traced });
+                slot.clock.part(gpu, commands, "glare");
             }
             run(&self.finish, shown);
             if let Some(target) = target {
@@ -1032,7 +1071,15 @@ impl Renderer {
         let pixels = bytes.as_chunks::<8>().0.iter();
         let pixels = pixels.map(|pixel| {
             let halves = pixel.as_chunks::<2>().0;
-            std::array::from_fn(|i| whole(&halves[i]) / self.held)
+            let wide: [f32; 4] = std::array::from_fn(|i| whole(&halves[i]) / self.held);
+            // As `narrow` in shaders/scene.slang
+            let of = |by: [f32; 3]| by.iter().zip(wide).map(|(by, wide)| by * wide).sum();
+            [
+                of([1.660491, -0.587641, -0.072850]),
+                of([-0.124550, 1.1329, -0.008349]),
+                of([-0.018151, -0.100579, 1.11873]),
+                wide[3],
+            ]
         });
         Ok((image.extent.width, pixels.collect()))
     }
@@ -1118,7 +1165,7 @@ impl Slot {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let numbers = gpu.buffer("frame", size, usage, MemoryLocation::CpuToGpu)?;
             let usage = vk::BufferUsageFlags::TRANSFER_DST;
-            let metered = gpu.buffer("metered", METER, usage, MemoryLocation::GpuToCpu)?;
+            let metered = gpu.buffer("metered", METERED_SIZE, usage, MemoryLocation::GpuToCpu)?;
             Ok(Slot {
                 pool,
                 commands,
@@ -1132,6 +1179,7 @@ impl Slot {
                 frame: 0,
                 metered,
                 shiners: Buffer::default(),
+                glares: Buffer::default(),
                 look: None,
             })
         }
@@ -1158,7 +1206,7 @@ impl Drop for Renderer {
         for mut slot in self.slots.drain(..) {
             slot.top.retire(&mut slot.held);
             slot.moving.retire(&mut slot.held);
-            slot.held.buffers.extend([slot.numbers, slot.metered, slot.shiners]);
+            slot.held.buffers.extend([slot.numbers, slot.metered, slot.shiners, slot.glares]);
             slot.held.buffers.extend(slot.lamps.retire());
             store.free(&mut slot.held);
             // SAFETY: the card is done with every frame.
@@ -1189,6 +1237,8 @@ impl Drop for Renderer {
                 &self.truth,
                 &self.glow,
                 &self.gather,
+                &self.dazzle,
+                &self.glare,
                 &self.meter,
                 &self.spread,
                 &self.finish,

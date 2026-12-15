@@ -15,6 +15,7 @@ struct Part
     uint firstIndex;
     uint material;
     int shift; // how much further on its vertices were in verticesBefore, or NOT_SEEN
+    float lies; // above 0: how much of its sizes counts where others are in one plane with it; below: its size itself
 };
 
 static const int NOT_SEEN = int(0x80000000);
@@ -28,7 +29,8 @@ struct Instance
     Part* parts;
     Vertex* verticesBefore;
     uint material; // OWN_MATERIAL: as the parts say
-    uint spare;
+    uint sizedTriangles; // 1: there is a size for each triangle, a number; 0: for each part, in sixteenths
+    uint* sizes;
     float3x4 before;
 };
 
@@ -131,6 +133,21 @@ struct Ember
     uint spare;
 };
 
+// One of the game's draws that shows how something dazzles the eye.
+struct Glare
+{
+    uint* indices;
+    Vertex* vertices;
+    Vertex* verticesBefore;
+    int shift;      // as in Part
+    uint triangles;
+    uint first;     // how many the ones before it have together
+    uint how;       // GLARE_
+};
+
+static const uint GLARE_HELD = 1; // what dazzles is what the viewer holds
+static const uint GLARE_FAR = 2;  // or in the surroundings
+
 // What shines is one light with what is near it, where it is of the same kind: so many are told apart at once, of which
 // each odd one is held by the viewer, and each second pair of them flames.
 static const uint GROUPS = 1024;
@@ -190,7 +207,7 @@ struct Gist
     uint flags; // and in the upper half how much of what is straight from there comes from about one side
     float trend; // how much of it is about to be another
     uint towards; // that side
-    uint unused;
+    uint told;    // a lamp, from 1, that shines there and that the patch may not know
 };
 
 static const uint GIST_READY = 1;
@@ -281,7 +298,7 @@ struct Frame
     uint flags;
     Lamp* lamps;
     uint lampCount;
-    float skyStrength; // the brightness of what the sky sends down; its picture is made to fit that, if it is not 0
+    float skyStrength; // the brightness of what the sky sends down; its picture is made to fit that
     Bands sun;      // what falls on a surface facing it
     float3 sunTowards;
     float sunRadius;
@@ -294,7 +311,7 @@ struct Frame
     float sunFading; // by how much of itself the sun was another a few frames ago
     float exposure; // what light is multiplied by to be shown, where 1 is white
     float held;     // and what it is multiplied by in the traced picture
-    float skyOwn;   // how bright white in the sky's picture is, if `skyStrength` does not say
+    uint glareCount; // how many triangles all glares have together
     uint spare;
     uint* meter;    // how much of the picture is how bright
     Shiner* shiners;
@@ -305,6 +322,7 @@ struct Frame
     uint emberCount;
     float flame;    // how bright a flame is where the game shows it white
     uint burns;     // and whether it is as bright as one anywhere else
+    Glare* glares;
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
@@ -328,6 +346,7 @@ static const uint LAYER_FAR = 2;
 static const uint LAYER_HELD = 4;
 static const uint LAYER_OWN = 8; // only for rays that do not come straight from the eye
 static const uint LAYER_OPENING = 16; // where the world ends in sky
+static const uint LAYER_GLARE = 32; // what is nowhere but in the eye
 
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure scene;
 [[vk::binding(1, 0)]] SamplerState smooth;
@@ -345,10 +364,26 @@ static const uint LAYER_OPENING = 16; // where the world ends in sky
 
 [[vk::push_constant]] ConstantBuffer<Frame*> frame;
 
+// The traced picture and its guides tell colours by a red, green and blue that are purer than a screen's (ITU-R BT.2020):
+// so even those that a screen can not show, as of red paper under a candle, have some of each and none below 0. What
+// cleans the picture can not do with less.
+float3 wide(float3 c)
+{
+    return float3(dot(c, float3(0.627404, 0.329283, 0.043313)), dot(c, float3(0.069097, 0.919540, 0.011362)),
+        dot(c, float3(0.016391, 0.088013, 0.895595)));
+}
+
+// And back to those of a screen.
+float3 narrow(float3 c)
+{
+    return float3(dot(c, float3(1.660491, -0.587641, -0.072850)), dot(c, float3(-0.124550, 1.132900, -0.008349)),
+        dot(c, float3(-0.018151, -0.100579, 1.118730)));
+}
+
 // Light as it goes into the traced picture: no more than a pixel can hold.
 float3 exposed(Bands bands)
 {
-    return clamp(bands.color() * frame->held, -60000, 60000);
+    return clamp(wide(bands.color()) * frame->held, 0, 60000);
 }
 
 float3 unpackDirection(uint packed)
@@ -403,6 +438,54 @@ Surface surfaceAt(uint instance, uint part, uint triangle, float2 corner, float3
     s.material = m.material == OWN_MATERIAL ? p.material : m.material;
     return s;
 }
+
+uint materialOf(uint instance, uint part)
+{
+    Instance* m = frame->instances + instance;
+    return m.material == OWN_MATERIAL ? m.parts[part].material : m.material;
+}
+
+// A place on a triangle that a ray may go through: what it takes to find out, and no more.
+struct Veil
+{
+    float3 flat;
+    float2 uv;
+    float second;
+    float paint; // its alpha
+    float texelSpread;
+
+    static Veil at(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld)
+    {
+        Instance* m = frame->instances + instance;
+        uint* index = m.indices + m.parts[part].firstIndex + triangle * 3;
+        Vertex a = m.vertices[index[0]], b = m.vertices[index[1]], c = m.vertices[index[2]];
+        float3 across = cross(mul((float3x3)toWorld, b.position - a.position),
+            mul((float3x3)toWorld, c.position - a.position));
+        float area = length(across);
+        float3 w = float3(1 - corner.x - corner.y, corner);
+        Veil veil;
+        veil.flat = across / max(area, 1e-20);
+        veil.uv = a.uv * w.x + b.uv * w.y + c.uv * w.z;
+        veil.second = a.second * w.x + b.second * w.y + c.second * w.z;
+        veil.paint = dot(w, float3(a.paint >> 24, b.paint >> 24, c.paint >> 24)) / 255;
+        float2 u = b.uv - a.uv, v = c.uv - a.uv;
+        veil.texelSpread = sqrt(abs(u.x * v.y - u.y * v.x) / max(area, 1e-20));
+        return veil;
+    }
+
+    // As `shownAt` has it
+    float alpha(Material* m, float footprint)
+    {
+        uint flags = m.flags;
+        float most = m.alpha * paint;
+        if ((flags & MATERIAL_EVEN) != 0 || most <= 0)
+            return most;
+        float shape = m.base >= 0 ? texel(m.base, uv, footprint, flags).a : 1;
+        if (m.base2 >= 0 && second > 0)
+            shape = lerp(shape, texel(m.base2, uv, footprint, flags).a, second);
+        return most * shape;
+    }
+};
 
 // The same from the triangle's corners, without a word on its material.
 Surface surfaceOn(Vertex a, Vertex b, Vertex c, float2 corner, float3x4 toWorld)
@@ -480,6 +563,11 @@ float4 texel(int number, float2 uv, float footprint, uint flags)
     return t.SampleLevel(smooth, select(clamped, clamp(uv, edge, 1 - edge), uv), level);
 }
 
+bool drifts(uint flags, float3 flat)
+{
+    return (flags & MATERIAL_DRIFTS) != 0 && abs(dot(flat, frame->eye.forward)) > 0.99995;
+}
+
 // What a material's texture says where a ray as wide as `footprint` (in texture widths) meets it.
 Shown shownAt(Material m, Surface s, float footprint)
 {
@@ -499,7 +587,7 @@ Shown shownAt(Material m, Surface s, float footprint)
     shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0) * (m.bright > 0 ? m.bright : 1 / frame->exposure);
     shown.alpha = m.alpha * ((m.flags & MATERIAL_EVEN) != 0 ? s.paint.a : byAlpha);
     // Screens and signs stand somewhere in the world. Smoke is drawn on cards, each as flat as the picture itself
-    if ((m.flags & MATERIAL_DRIFTS) != 0 && abs(dot(s.flat, frame->eye.forward)) > 0.99995)
+    if (drifts(m.flags, s.flat))
     {
         shown.color += shown.glow / m.bright;
         shown.glow = 0;

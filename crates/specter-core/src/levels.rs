@@ -50,9 +50,21 @@ pub const GAME_WHITE: f32 = 1000.0;
 /// day is 400,000 times darker. So much steeper the world is.
 const STEEP: f32 = 4.3;
 
+/// How bright games draw the sky of a clear day, white being 1.
+const DAY_SKY: f32 = 0.4;
+
 /// What a light stated as `stated` has of its usual strength.
-fn left(stated: f32, usual: f32) -> f32 {
-    (stated / usual.max(1e-6)).clamp(0.0, 1.0).powf(STEEP)
+fn part(stated: f32, usual: f32) -> f32 {
+    (stated / usual.max(1e-6)).clamp(0.0, 1.0)
+}
+
+/// What lights a place from outside.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Outside {
+    /// What falls on a surface facing the sun, in lux.
+    pub sun: [f32; 3],
+    /// What the sky sends down on average, in candela per square meter.
+    pub sky: [f32; 3],
 }
 
 /// Lux on a surface facing the sun at this sine of its height, under a clear sky (Illuminating Engineering Society).
@@ -74,33 +86,35 @@ fn as_bright(color: [f32; 3], to: f32) -> [f32; 3] {
 }
 
 impl Levels {
-    /// What falls on a surface facing the sun, in lux.
-    pub fn sun(self, sun: &Sun, usual: &Usual) -> [f32; 3] {
-        match self {
-            Levels::Real => {
-                let stated = brightness(sun.strength);
-                as_bright(sun.strength, sun_at(sun.towards[2]) * left(stated, usual.sun))
-            }
-            Levels::Game => sun.strength.map(|part| part * GAME_WHITE),
-        }
-    }
-
-    /// What the sky sends down on average, in candela per square meter.
-    pub fn sky(self, sky: [f32; 3], sun: Option<&Sun>, usual: &Usual) -> [f32; 3] {
+    /// The light from outside, by everything that tells of it: the sun, what the sky is said to send down, and how bright
+    /// its `picture` is on average, white being 1. Makers state the second as it suits a place, and often next to nothing
+    /// under a blue sky; but what one sees there is what lights the place. The brightest of the three says what time of
+    /// day it is, and beside it the others are as the game has them.
+    pub fn outside(
+        self,
+        sun: Option<&Sun>,
+        sky: Option<[f32; 3]>,
+        picture: f32,
+        usual: &Usual,
+    ) -> Outside {
+        let strength = sun.map_or([0.0; 3], |sun| sun.strength);
+        let stated = sky.map_or(0.0, brightness);
+        let color = sky.filter(|_| stated > 0.0).unwrap_or([1.0; 3]);
         match self {
             Levels::Real => {
                 let height = sun.map_or(HEIGHT, |sun| sun.towards[2]);
-                as_bright(sky, sky_at(height) / PI * left(brightness(sky), usual.sky))
+                let of_sun = part(brightness(strength), usual.sun);
+                let of_sky = part(stated, usual.sky).max(part(picture, DAY_SKY));
+                let day = of_sun.max(of_sky).powf(STEEP - 1.0);
+                Outside {
+                    sun: as_bright(strength, sun_at(height) * of_sun * day),
+                    sky: as_bright(color, sky_at(height) / PI * of_sky * day),
+                }
             }
-            Levels::Game => sky.map(|part| part * GAME_WHITE),
-        }
-    }
-
-    /// And by how much its picture is made brighter where nothing says how bright the sky is.
-    pub fn sky_picture(self, usual: &Usual) -> f32 {
-        match self {
-            Levels::Real => sky_at(HEIGHT) / PI / usual.sky.max(1e-6),
-            Levels::Game => GAME_WHITE,
+            Levels::Game => Outside {
+                sun: strength.map(|part| part * GAME_WHITE),
+                sky: as_bright(color, stated.max(picture) * GAME_WHITE),
+            },
         }
     }
 
@@ -146,20 +160,37 @@ mod tests {
     #[test]
     fn a_day_and_a_night() {
         let usual = Usual::default();
-        let facing = |height, strength| Levels::Real.sun(&sun(height, strength), &usual)[0];
+        let facing = |height, strength| {
+            Levels::Real.outside(Some(&sun(height, strength)), None, 0.0, &usual).sun[0]
+        };
         assert!((95_000.0..105_000.0).contains(&facing(0.83, 5.0)));
         assert!(facing(0.1, 5.0) < 0.2 * facing(0.83, 5.0) && facing(-0.1, 5.0) == 0.0);
         // Moonlight
         assert!((0.05..1.0).contains(&facing(0.83, PI / 18.0)));
-        let sky = |sky| Levels::Real.sky([sky; 3], Some(&sun(0.83, 5.0)), &usual)[0] * PI;
+        let sky = |sky| Levels::Real.outside(None, Some([sky; 3]), 0.0, &usual).sky[0] * PI;
         assert!((13_000.0..17_000.0).contains(&sky(0.5)) && sky(0.02) < 0.1 && sky(0.0) == 0.0);
+    }
+
+    #[test]
+    fn a_sky_is_as_bright_as_it_is_seen() {
+        let usual = Usual::default();
+        let noon = sun(0.83, 5.0);
+        let sky = |sun, stated: f32, picture| {
+            Levels::Real.outside(sun, Some([stated; 3]), picture, &usual).sky[0]
+        };
+        // A day, whatever it is said to send down, or whether there is a sun
+        assert!(sky(Some(&noon), 0.01, 0.5) > 4000.0 && sky(None, 0.0, 0.5) > 4000.0);
+        // Stars only: as dark as night without a sun, and still far darker than by day with one
+        assert!(sky(None, 0.0, 0.007) < 0.01 && sky(Some(&noon), 0.0, 0.007) < 100.0);
+        // It is never made darker than it is said to be
+        assert_eq!(sky(Some(&noon), 0.4, 0.1), sky(Some(&noon), 0.4, 0.0));
     }
 
     #[test]
     fn colours_stay() {
         let mut low = sun(0.5, 4.0);
         low.strength = [4.0, 2.0, 1.0];
-        let [red, green, blue] = Levels::Real.sun(&low, &Usual::default());
+        let [red, green, blue] = Levels::Real.outside(Some(&low), None, 0.0, &Usual::default()).sun;
         assert!((red / green - 2.0).abs() < 1e-4 && (green / blue - 2.0).abs() < 1e-4);
     }
 

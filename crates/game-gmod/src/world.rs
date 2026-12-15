@@ -1,17 +1,21 @@
 //! A map turned into Specter's scene.
 
-use crate::bsp::{self, LampKind, Map};
+use crate::bsp::{self, LampKind, Map, value, vector};
 use crate::files::Files;
 use crate::vmt::{self, Mirrored, Vmt};
 use crate::vtf::{self, Format};
 use crate::{Result, mdl};
 use specter_core::levels::Usual;
+use specter_core::say;
 use specter_core::scene::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Source's unit is an inch by the engine's own scale for its players and doors.
 pub const UNITS_PER_METER: f32 = 39.37;
+
+/// As bright as a middle grey, on the screen's curve.
+const UNKNOWN: f32 = 0.46;
 
 /// The engine's turn from pitch, yaw and roll in degrees, then a scale and a place.
 pub fn transform(angles: [f32; 3], scale: f32, origin: [f32; 3]) -> Transform {
@@ -68,6 +72,8 @@ struct Builder<'a> {
     scene: Scene,
     textures: HashMap<(String, bool), Option<u32>>,
     materials: HashMap<String, u32>,
+    /// Those the game has nothing to show for either.
+    missing: Vec<String>,
 }
 
 impl Builder<'_> {
@@ -87,14 +93,19 @@ impl Builder<'_> {
         if let Some(&known) = self.materials.get(name) {
             return known;
         }
-        let vmt = vmt::read(self.files, name).unwrap_or_else(|| Vmt {
-            color: [1.0; 3],
-            alpha: 1.0,
-            ..Vmt::default()
-        });
+        let vmt = vmt::read(self.files, name);
+        let found = vmt.is_some();
+        let vmt = vmt.unwrap_or_else(|| Vmt { color: [1.0; 3], alpha: 1.0, ..Vmt::default() });
+        let base = vmt.base.as_deref().and_then(|name| self.texture(name, true));
+        // Of what is not there only its shape is known. Most things are about this bright, and white would blind
+        let gone = !found || (vmt.base.is_some() && base.is_none());
+        if gone {
+            self.missing.push(name.to_owned());
+        }
+        let tint = if gone { [UNKNOWN; 3] } else { vmt.color };
         let material = Material {
             name: name.to_owned(),
-            base: vmt.base.as_deref().and_then(|name| self.texture(name, true)),
+            base,
             base2: vmt.base2.as_deref().and_then(|name| self.texture(name, true)),
             blend: match vmt.blend {
                 vmt::Blend::None => Blend::None,
@@ -103,7 +114,7 @@ impl Builder<'_> {
                 vmt::Blend::Add => Blend::AddByAlpha,
             },
             two_sided: vmt.two_sided,
-            tint: vmt.color,
+            tint,
             alpha: vmt.alpha,
             opening: false,
             glow: match (vmt.unlit, vmt.self_lit) {
@@ -236,6 +247,35 @@ fn lamp(from: &bsp::Lamp) -> Option<Lamp> {
     })
 }
 
+/// Where the sun is, for one whose light comes from `lit`. A map says by itself where its sun is seen, and many makers did
+/// not mind when that is a little elsewhere. There is only one, so its light comes from there; unless the two are so far
+/// apart that it cannot have been the same that was meant.
+fn sun_seen(entities: &[bsp::Entity], lit: [f32; 3]) -> [f32; 3] {
+    const APART: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let named = |name: &str| {
+        entities
+            .iter()
+            .find(|e| value(e, "targetname").is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    };
+    let seen =
+        entities.iter().filter(|e| value(e, "classname") == Some("env_sun")).find_map(|sun| {
+            let way = if value(sun, "use_angles") == Some("1") {
+                let [pitch, yaw, _] = vector(sun, "angles")?;
+                let own = value(sun, "pitch").and_then(|text| text.parse().ok());
+                let up = -own.filter(|own: &f32| *own != 0.0).unwrap_or(pitch).to_radians();
+                let yaw = yaw.to_radians();
+                [-yaw.cos() * up.cos(), -yaw.sin() * up.cos(), up.sin()]
+            } else {
+                let target = named(value(sun, "target").filter(|name| !name.is_empty())?)?;
+                let (from, to) = (vector(target, "origin")?, vector(sun, "origin")?);
+                std::array::from_fn(|i| to[i] - from[i])
+            };
+            let long = way.iter().map(|part| part * part).sum::<f32>().sqrt();
+            (long > 0.0).then(|| way.map(|part| part / long))
+        });
+    seen.filter(|way| way.iter().zip(lit).map(|(a, b)| a * b).sum::<f32>() > APART).unwrap_or(lit)
+}
+
 /// The map as it stands before anything moves. `files` gets the map's own files put in front.
 pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
     let Some(file) = files.read(&format!("maps/{name}.bsp")) else {
@@ -248,11 +288,12 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         scene: Scene { units_per_meter: UNITS_PER_METER, usual: USUAL, ..Scene::default() },
         textures: HashMap::new(),
         materials: HashMap::new(),
+        missing: Vec::new(),
     };
 
     let the = |kind| map.lamps.iter().find(|lamp| lamp.kind == kind);
     builder.scene.sun = the(LampKind::Sun).map(|sun| Sun {
-        towards: sun.direction.map(|d| -d),
+        towards: sun_seen(&map.entities, sun.direction.map(|d| -d)),
         strength: sun.color.map(|c| c * std::f32::consts::PI),
         radius: SUN_RADIUS,
         style: u32::try_from(sun.style).unwrap_or(0),
@@ -319,6 +360,10 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
             builder.put(mesh, transform(prop.angles, prop.scale, prop.origin), Layer::World);
         }
     }
+    if !builder.missing.is_empty() {
+        let (count, names) = (builder.missing.len(), builder.missing.join(", "));
+        say!("{name}: the game has no picture for {count} of its surfaces: {names}");
+    }
     Ok((builder.scene, map))
 }
 
@@ -328,6 +373,22 @@ mod tests {
 
     fn near(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn one_sun() {
+        let entity = |pairs: &[(&str, &str)]| -> bsp::Entity {
+            pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+        };
+        let mut sun = vec![("classname", "env_sun"), ("use_angles", "1"), ("pitch", "-60")];
+        sun.push(("angles", "0 180 0"));
+        let seen = [0.5, 0.0, 0.75f32.sqrt()];
+        assert!(near(sun_seen(&[entity(&sun)], [0.28, 0.0, 0.96]), seen));
+        // The other side of the sky: not the same
+        assert!(near(sun_seen(&[entity(&sun)], [-0.8, 0.0, 0.6]), [-0.8, 0.0, 0.6]));
+        let aimed = [("classname", "env_sun"), ("target", "Here"), ("origin", "0 0 9")];
+        let here = [("targetname", "here"), ("origin", "0 0 5")];
+        assert!(near(sun_seen(&[entity(&aimed), entity(&here)], [0.0, 0.6, 0.8]), [0.0, 0.0, 1.0]));
     }
 
     #[test]

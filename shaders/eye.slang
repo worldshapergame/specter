@@ -14,7 +14,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 pixel = id.xy * EVERY + EVERY / 2;
     if (any(pixel >= size))
         return;
-    float3 c = (frame->cleaned != 0 ? clean[pixel].rgb : light[pixel].rgb) / frame->held;
+    float3 c = narrow(frame->cleaned != 0 ? clean[pixel].rgb : light[pixel].rgb) / frame->held;
     float bright = dot(c, float3(0.2126, 0.7152, 0.0722));
     float step = bright > 0 ? (log2(bright) - DARKEST) * ((STEPS - 2) / (BRIGHTEST - DARKEST)) + 1 : 0;
     // (what is in the middle counts for more: that is where one looks)

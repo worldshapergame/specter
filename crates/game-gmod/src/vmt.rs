@@ -114,7 +114,11 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
     };
     let (one, two) = (color("$color"), color("$color2"));
     let texture = |key: &str| text(key).map(|name| name.to_ascii_lowercase().replace('\\', "/"));
-    let blend = if on("$additive") {
+    // It shows what is behind it, bent: as clear as glass is, until light is bent here too
+    let bends = shader == "refract" && text("$basetexture").is_none();
+    let blend = if bends {
+        Blend::Alpha
+    } else if on("$additive") {
         Blend::Add
     } else if on("$alphatest") {
         Blend::Cutout(number("$alphatestreference").filter(|value| *value > 0.0).unwrap_or(0.5))
@@ -134,6 +138,7 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         leaving: number("$abovewater") == Some(0.0),
     });
     let mirrored = text("$envmap").map(|_| color("$envmaptint").into_iter().fold(0.0, f32::max));
+    let mirrored = if bends { Some(1.0) } else { mirrored };
     Vmt {
         medium,
         mirrored: mirrored.filter(|tint| *tint > 0.0),
@@ -149,7 +154,7 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         blend,
         two_sided: on("$nocull"),
         color: std::array::from_fn(|i| one[i] * two[i]),
-        alpha: number("$alpha").unwrap_or(1.0),
+        alpha: if bends { 0.0 } else { number("$alpha").unwrap_or(1.0) },
         // (a picture of its own for that is not read yet)
         self_lit: on("$selfillum") && texture("$selfillummask").is_none(),
         unlit: shader.starts_with("unlit") || shader == "sky",
@@ -178,6 +183,8 @@ mod tests {
         assert_eq!(glass.mirrored, None);
         let pane = read("LightmappedGeneric { $envmap env_cubemap $envmaptint \"[.1 .3 .2]\" }");
         assert_eq!((pane.mirrored, pane.mirrored_by), (Some(0.3), None));
+        let bent = read("Refract { $normalmap \"a/b\" $refractamount .1 }");
+        assert_eq!((bent.blend, bent.alpha, bent.mirrored), (Blend::Alpha, 0.0, Some(1.0)));
         let fence = read("VertexLitGeneric { $alphatest 1 $alphatestreference .3 }");
         assert_eq!(fence.blend, Blend::Cutout(0.3));
         let lake = read(

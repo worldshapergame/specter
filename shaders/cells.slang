@@ -11,6 +11,10 @@ static const uint CELLS = 1 << 18;
 // A patch is in one of so many places, one after the other
 static const uint ROW = 8;
 static const uint LAMPS = 16;
+// A new patch goes through all lamps, so many each time it is looked at
+static const uint LOOKS = 512;
+// No more than so many looks count: what they found before that is forgotten bit by bit
+static const float MEMORY = 64;
 
 // How far from the eye patches begin to get larger, and how wide they are up to there
 static const float NEAR = 256;
@@ -207,6 +211,9 @@ Bands lampsFrom(Lit lit, Skin skin, uint cell, bool fixed, bool glows, float lea
         if (other != NONE)
         {
             float w = frame->lamps[other].bright * reach(lit, skin, frame->lamps + other) * frame->lampsFixed;
+            // (brighter than those it knows are on average: one that was just switched on, perhaps)
+            if (cell != NONE && w * LAMPS > sum * frame->lampsFixed)
+                frame->cells.gists[cell].told = other + 1;
             sum += w;
             if (w > 0 && random.next() * sum < w)
             {

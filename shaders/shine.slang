@@ -28,6 +28,8 @@ struct KnownGlints : Glints
         Bands falls = lampsFrom(lit, skin, wantCell(lit), true, false, least, random, moves, mirrored);
         return all + falls * mirrored;
     }
+
+    static bool sharp() { return true; }
 };
 
 [shader("compute")]

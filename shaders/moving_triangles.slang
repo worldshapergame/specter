@@ -91,6 +91,8 @@ void main(uint3 id : SV_DispatchThreadID)
     float area = length(across);
     if (!(area > 0))
         return;
+    // Sixteenths of half of it, and no more than a number holds for all
+    InterlockedAdd(*moved->size, uint(min(area * 4, 4e9 / moved->triangles)) + 1);
     float3 flat = across / area;
     if (moved->positions == 0)
     {

@@ -5,6 +5,7 @@
 //! - A lamp over a grey floor: less by the square of the distance.
 //! - The same over a floor in a colour, by the eight wavelengths.
 //! - A sealed room under the open sky at noon: nothing at all gets in.
+//! - Surfaces that lie in one plane: the smallest is seen over the rest, everywhere, and through it the next larger.
 //! - Rooms that shine, mirror and have panes in them: as the slow way shows them.
 
 use specter_core::levels::{GAME_WHITE, Levels};
@@ -82,6 +83,104 @@ fn lamp(height: f32, strength: f32) -> Lamp {
 fn linear(value: u8) -> f32 {
     let value = f32::from(value) / 255.0;
     if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Half as wide as each of the squares of [`flush`], and their colours; through the last the one before it is seen.
+const SQUARES: [(f32, [u8; 3]); 4] =
+    [(40.0, [0, 180, 0]), (90.0, [180, 0, 0]), (8.0, [180, 180, 180]), (20.0, [0, 0, 180])];
+/// How all of them lean, and where their middle is.
+const LEAN: [[f32; 3]; 3] = [[0.8, 0.0, 0.6], [0.36, 0.8, -0.48], [-0.48, 0.6, 0.64]];
+const MIDDLE: [f32; 3] = [4000.3, -2900.7, 350.1];
+
+/// Squares around the same place in the same plane, each a mesh of its own that is turned in it by another angle, so that
+/// no two are in exactly the same place in numbers.
+fn flush() -> Scene {
+    let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
+    for (number, (half, color)) in SQUARES.into_iter().enumerate() {
+        let (texture, mut material) = material(color, 255);
+        (material.base, material.glow) = (Some(number as u32), Glow::None);
+        if number == 3 {
+            (material.blend, material.alpha) = (Blend::Alpha, 0.5);
+        }
+        let (sin, cos) = (0.7 * number as f32).sin_cos();
+        let vertices = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| Vertex {
+            // (turned back here, and forth by the instance)
+            position: [half * (a * cos + b * sin), half * (b * cos - a * sin), 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.5; 2],
+            second: 0.0,
+        });
+        scene.meshes.push(Mesh {
+            name: "square".into(),
+            vertices: vertices.to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            parts: vec![Part { material: number as u32, first_index: 0, indices: 6 }],
+        });
+        let transform = std::array::from_fn(|i| {
+            let [x, y, z] = [LEAN[0][i], LEAN[1][i], LEAN[2][i]];
+            [x * cos + y * sin, y * cos - x * sin, z, MIDDLE[i]]
+        });
+        scene.instances.push(Instance { mesh: number as u32, transform, layer: Layer::World });
+        scene.textures.push(texture);
+        scene.materials.push(material);
+    }
+    scene
+}
+
+/// How much of a picture of [`flush`] is not as it should be, seen from so far over it and to the side.
+fn fights(
+    renderer: &mut Renderer,
+    over: f32,
+    aside: f32,
+) -> Result<f32, Box<dyn std::error::Error>> {
+    let along = |by: [f32; 3]| -> [f32; 3] {
+        std::array::from_fn(|i| by[0] * LEAN[0][i] + by[1] * LEAN[1][i] + by[2] * LEAN[2][i])
+    };
+    let far = (over * over + aside * aside).sqrt();
+    let (up, out) = (over / far, aside / far);
+    let camera = Camera {
+        position: std::array::from_fn(|i| MIDDLE[i] + along([-aside, 0.0, over])[i]),
+        forward: along([out, 0.0, -up]),
+        right: along([0.0, -1.0, 0.0]),
+        up: along([up, 0.0, out]),
+        tangent: [16.0 / 9.0 * 40.0 / far, 40.0 / far],
+    };
+    let shot = Shot { camera, width: WIDTH, height: HEIGHT, view: View::Plain };
+    renderer.still(&shot, Game::default())?;
+    let pixels = renderer.light()?.1;
+    let plain = |number: usize| SQUARES[number].1.map(linear);
+    let (mut wrong, mut all) = (0.0, 0.0);
+    for (number, pixel) in pixels.iter().enumerate() {
+        let x = (number as u32 % WIDTH) as f32 + 0.5;
+        let y = (number as u32 / WIDTH) as f32 + 0.5;
+        let a = (x / WIDTH as f32 * 2.0 - 1.0) * camera.tangent[0];
+        let b = (1.0 - y / HEIGHT as f32 * 2.0) * camera.tangent[1];
+        // In the squares' plane: the way there is (out + b up, -a, b out - up)
+        let by = over / (up - b * out);
+        if by <= 0.0 {
+            continue;
+        }
+        let at = (by * (out + b * up) - aside, -a * by);
+        // (what a pixel sees is as large as this, and the one beside it is another matter)
+        let edge = 3.0 * by * camera.tangent[0] / WIDTH as f32 / (up - b * out).max(0.02);
+        let within = |number: usize| SQUARES[number].0 - at.0.abs().max(at.1.abs());
+        if (0..4).any(|number| within(number).abs() < edge) || within(1) < 0.0 {
+            continue;
+        }
+        let right = match () {
+            _ if within(2) > 0.0 => plain(2),
+            _ if within(3) > 0.0 => {
+                let (over, under) = (plain(3), plain(0));
+                std::array::from_fn(|i| (over[i] + under[i]) / 2.0)
+            }
+            _ if within(0) > 0.0 => plain(0),
+            _ => plain(1),
+        };
+        let off = right.iter().zip(pixel).map(|(a, b)| (a - b).abs());
+        all += 1.0;
+        wrong += f32::from(off.fold(0.0, f32::max) > 0.05);
+    }
+    Ok(if all > 1000.0 { wrong / all } else { 1.0 })
 }
 
 /// The light in the picture, averaged over many frames, for each pixel: 1 is white.
@@ -187,6 +286,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lit = dark.iter().filter(|pixel| pixel.iter().any(|value| *value != 0.0)).count();
     say(&format!("sealed room, pixels not black: {lit}"), [lit as f32; 3], [0.0; 3], 0.0);
 
+    let squares = renderer.store().load(&flush())?;
+    renderer.show(Some(squares));
+    for (over, aside) in [(150.0, 0.0), (60.0, 200.0), (12.0, 250.0), (3000.0, 2000.0)] {
+        let wrong = fights(&mut renderer, over, aside)?;
+        let what = format!("surfaces in one plane, from {over} over them and {aside} aside");
+        say(&what, [wrong; 3], [0.0; 3], 0.0);
+    }
+
     // Whatever mirrors, beside the slow way
     let mut slow = Renderer::new(
         Gpu::new(specter_testbed::device()?)?,
@@ -217,6 +324,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let worst = off.max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
         println!("      its worst part is {:+.1}% off", worst * 100.0);
     }
+
+    // Of very many lamps just one shines here, the last: every patch has to find it, and soon
+    let mut many = room([128; 3], 0, 1);
+    many.lamps = vec![lamp(-500.0, 14_400.0); 1999];
+    many.lamps.push(lamp(40.0, 14_400.0));
+    let scene = renderer.store().load(&many)?;
+    renderer.show(Some(scene));
+    let high = Camera { position: [0.0, 0.0, 60.0], ..down };
+    let shot = Shot { camera: high, width: WIDTH, height: HEIGHT, view: View::Color };
+    for _ in 0..30 {
+        renderer.still(&shot, Game::default())?;
+    }
+    let all = renderer.light()?.1;
+    let unlit = all.iter().filter(|pixel| pixel[1] <= 0.0).count() as f32 / all.len() as f32;
+    say("one lamp of 2000, what is dark under it", [unlit; 3], [0.0; 3], 0.01);
 
     // A lamp goes out, in a room that gives back most of its light: how much is left so many pictures later
     let mut room = room([230; 3], 0, 6);
