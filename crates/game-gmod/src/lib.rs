@@ -1,0 +1,14 @@
+//! What Specter knows about Garry's Mod and the Source engine's files. Written from the formats' public descriptions
+//! (the Valve Developer Community wiki) and checked against the game's own files. The rest of Specter sees none of it.
+
+pub mod bsp;
+pub mod bytes;
+pub mod files;
+pub mod keyvalues;
+pub mod mdl;
+pub mod vmt;
+pub mod vpk;
+pub mod vtf;
+mod zip;
+
+pub use bytes::{Error, Result};

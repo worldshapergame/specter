@@ -1,0 +1,146 @@
+//! Valve's material files: which textures a surface has and how the engine blends it. Only what the draw itself would
+//! show is read here. What the surface is made of is never taken from a name or from `$surfaceprop`.
+
+use crate::files::Files;
+use crate::keyvalues::{Value, parse};
+
+/// How the engine puts a surface over what is behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Blend {
+    #[default]
+    None,
+    /// Texels with less alpha than this are holes.
+    Cutout(f32),
+    Alpha,
+    Add,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Vmt {
+    /// The engine's shader, in lower case.
+    pub shader: String,
+    pub base: Option<String>,
+    /// The second texture of a surface that blends two by its vertices' alpha.
+    pub base2: Option<String>,
+    pub normal: Option<String>,
+    pub normal2: Option<String>,
+    pub blend: Blend,
+    pub two_sided: bool,
+    pub color: [f32; 3],
+    pub alpha: f32,
+    /// The base texture's alpha says where it glows.
+    pub self_lit: bool,
+    /// Drawn at its texture's own brightness, light or no light.
+    pub unlit: bool,
+    pub invisible: bool,
+}
+
+/// Reads `materials/<name>.vmt` and what it patches.
+pub fn read(files: &Files, name: &str) -> Option<Vmt> {
+    let name = name.to_ascii_lowercase().replace('\\', "/");
+    let name = name.strip_suffix(".vmt").unwrap_or(&name);
+    let name = name.strip_prefix("materials/").unwrap_or(name);
+    let (shader, pairs) = merged(files, &format!("materials/{name}.vmt"), 0)?;
+    Some(understand(shader, &pairs))
+}
+
+fn merged(files: &Files, path: &str, depth: usize) -> Option<(String, Vec<(String, Value)>)> {
+    let (shader, value) = parse(&files.read(path)?).into_iter().next()?;
+    let Value::Block(pairs) = value else { return None };
+    if shader != "patch" {
+        return Some((shader, pairs));
+    }
+    // A patch takes another file and sets some of its values (a map's cubemaps and water come this way)
+    let include = pairs.iter().find_map(|(key, value)| match value {
+        Value::Text(text) if key == "include" => Some(text.clone()),
+        _ => None,
+    })?;
+    if depth > 8 {
+        return None;
+    }
+    let (shader, mut base) = merged(files, &include, depth + 1)?;
+    for (key, value) in pairs {
+        if let Value::Block(changes) = value
+            && matches!(key.as_str(), "insert" | "replace")
+        {
+            for change in changes {
+                base.retain(|(old, _)| *old != change.0);
+                base.push(change);
+            }
+        }
+    }
+    Some((shader, base))
+}
+
+/// Numbers out of `.5`, `[1 .5 0]` (from 0 to 1) or `{255 128 0}` (from 0 to 255).
+fn numbers(text: &str) -> Vec<f32> {
+    let most = if text.trim_start().starts_with('{') { 255.0 } else { 1.0 };
+    text.split(|c: char| c.is_whitespace() || "[]{}\"".contains(c))
+        .filter_map(|part| part.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value / most)
+        .collect()
+}
+
+fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
+    let text = |key: &str| {
+        pairs.iter().rev().find_map(|(name, value)| match value {
+            Value::Text(text) if name == key && !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+    };
+    let number = |key: &str| text(key).and_then(|text| numbers(text).first().copied());
+    let on = |key: &str| number(key).is_some_and(|value| value != 0.0);
+    let color = |key: &str| match text(key).map(numbers).as_deref() {
+        Some([r, g, b, ..]) => [*r, *g, *b],
+        Some([all]) => [*all; 3],
+        _ => [1.0; 3],
+    };
+    let (one, two) = (color("$color"), color("$color2"));
+    let texture = |key: &str| text(key).map(|name| name.to_ascii_lowercase().replace('\\', "/"));
+    let blend = if on("$additive") {
+        Blend::Add
+    } else if on("$alphatest") {
+        Blend::Cutout(number("$alphatestreference").filter(|value| *value > 0.0).unwrap_or(0.5))
+    } else if on("$translucent") || number("$alpha").is_some_and(|alpha| alpha < 1.0) {
+        Blend::Alpha
+    } else {
+        Blend::None
+    };
+    Vmt {
+        base: texture("$basetexture"),
+        base2: texture("$basetexture2"),
+        normal: texture("$bumpmap").or_else(|| texture("$normalmap")),
+        normal2: texture("$bumpmap2"),
+        blend,
+        two_sided: on("$nocull"),
+        color: std::array::from_fn(|i| one[i] * two[i]),
+        alpha: number("$alpha").unwrap_or(1.0),
+        self_lit: on("$selfillum"),
+        unlit: shader.starts_with("unlit") || shader == "sky",
+        invisible: on("$no_draw") || on("%compilenodraw"),
+        shader,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_and_color() {
+        let read = |text: &str| {
+            let (shader, value) = parse(text.as_bytes()).remove(0);
+            let Value::Block(pairs) = value else { panic!() };
+            understand(shader, &pairs)
+        };
+        let glass = read(
+            "LightmappedGeneric { $basetexture \"Glass\\A\" $translucent 1 $color \"{255 0 51}\" }",
+        );
+        assert_eq!(glass.base.as_deref(), Some("glass/a"));
+        assert_eq!(glass.blend, Blend::Alpha);
+        assert_eq!(glass.color, [1.0, 0.0, 0.2]);
+        let fence = read("VertexLitGeneric { $alphatest 1 $alphatestreference .3 }");
+        assert_eq!(fence.blend, Blend::Cutout(0.3));
+    }
+}

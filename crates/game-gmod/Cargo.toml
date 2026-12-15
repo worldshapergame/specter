@@ -1,0 +1,11 @@
+[package]
+name = "game-gmod"
+description = "What Specter knows about Garry's Mod: its archives, maps, textures and models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lzma-rs = "0.3"
+memmap2 = "0.9"
