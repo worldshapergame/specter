@@ -17,8 +17,10 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GAME = ROOT / "testbed" / "GarrysMod"
+# Where the 64-bit game looks for d3d9.dll first: the folder of the engine's own DLLs
+PLACE = GAME / "bin/win64"
 OURS = {"d3d9.dll": ROOT / "target/release/d3d9.dll", "specter_dxvk.dll": ROOT / "build/dxvk/specter_dxvk.dll"}
-LOGS = ["specter.log", "gmod_win64_d3d9.log", "garrysmod/console.log"]
+LOGS = ["bin/win64/specter.log", "bin/win64/gmod_win64_d3d9.log", "garrysmod/console.log"]
 SETTINGS = r"HKCU\Software\Valve\Source\garrysmod\Settings"
 
 
@@ -46,7 +48,7 @@ def main():
     out.mkdir(parents=True)
 
     for name, built in OURS.items():
-        target = GAME / name
+        target = PLACE / name
         if args.stock:
             target.unlink(missing_ok=True)
         else:
