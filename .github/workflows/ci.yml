@@ -26,10 +26,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SLANG: 2026.1
         run: |
-          case "$RUNNER_OS" in Windows) os=windows exe=slangc.exe ;; *) os=linux exe=slangc ;; esac
+          [ "$RUNNER_OS" = Windows ] && os=windows || os=linux
           mkdir -p "$RUNNER_TEMP/slang"
-          gh release download "v$SLANG" -R shader-slang/slang -p "slang-$SLANG-$os-x86_64.tar.gz" -D "$RUNNER_TEMP/slang"
-          tar -xzf "$RUNNER_TEMP/slang/slang-$SLANG-$os-x86_64.tar.gz" -C "$RUNNER_TEMP/slang"
+          cd "$RUNNER_TEMP/slang"
+          gh release download "v$SLANG" -R shader-slang/slang -p "slang-$SLANG-$os-x86_64.tar.gz"
+          tar -xzf "slang-$SLANG-$os-x86_64.tar.gz"
           echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
       - run: rustup show
       - run: cargo fmt --all --check
