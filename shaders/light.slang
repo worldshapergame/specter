@@ -29,5 +29,5 @@ void main(uint3 id : SV_DispatchThreadID)
     bool moves;
     falls = lampsFrom(lit, skin, cell, true, 0, random, moves, mirrored);
     shows = shows + falls * (even + clear * mirrored);
-    light[pixel].rgb += shows.color();
+    light[pixel].rgb += exposed(shows);
 }

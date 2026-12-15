@@ -59,6 +59,7 @@ struct Material
     uint gloss; // how it mirrors, a byte each: how rough, how much it reflects, how rough where polished, what says where
     float3 glowByAlpha;
     int polish; // the texture that says where it is polished, or -1
+    float bright; // how bright its own light is where that is white
 };
 
 struct Eye
@@ -234,6 +235,11 @@ struct Frame
     Seen* shines;   // what mirrors: with the pixel each is for over its layer
     uint lampsFixed; // the lamps from there on come, go and move
     float sunFading; // by how much of itself the sun was another a few frames ago
+    float exposure; // what light is multiplied by to be shown, where 1 is white
+    float held;     // and what it is multiplied by in the traced picture
+    float skyOwn;   // how bright white in the sky's picture is, if `skyStrength` does not say
+    uint spare;
+    uint* meter;    // how much of the picture is how bright
 };
 
 // The scene says where the world ends in sky: light comes from nowhere else.
@@ -265,6 +271,12 @@ static const uint LAYER_OPENING = 16; // where the world ends in sky
 [[vk::binding(0, 1)]] Texture2D textures[];
 
 [[vk::push_constant]] ConstantBuffer<Frame*> frame;
+
+// Light as it goes into the traced picture: no more than a pixel can hold.
+float3 exposed(Bands bands)
+{
+    return clamp(bands.color() * frame->held, -16000, 16000);
+}
 
 float3 unpackDirection(uint packed)
 {
@@ -403,7 +415,7 @@ Shown shownAt(Material m, Surface s, float footprint)
     color.rgb *= s.paint.rgb;
     Shown shown;
     shown.color = color.rgb * max(m.tint + byAlpha * m.tintByAlpha, 0);
-    shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0);
+    shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0) * m.bright;
     shown.alpha = m.alpha * ((m.flags & MATERIAL_EVEN) != 0 ? s.paint.a : byAlpha);
     return shown;
 }

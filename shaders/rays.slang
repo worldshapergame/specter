@@ -292,7 +292,8 @@ Bands skyBands(float3 along)
 {
     if (frame.sky < 0)
         return frame->skyPlain;
-    float fit = frame->skyStrength > 0 ? frame->skyStrength / max(frame->state->skyMean, 1e-6) : 1;
+    float fit = frame->skyStrength > 0 ? frame->skyStrength / max(frame->state->skyMean, 1e-6)
+        : frame->skyOwn;
     return lightBands(skyAt(along) * fit);
 }
 

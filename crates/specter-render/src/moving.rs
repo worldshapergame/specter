@@ -351,6 +351,7 @@ impl Moving {
                 texture.map(|number| Store::moving_texture(slot, number)),
                 &draw.finish,
                 draw.blend,
+                store.levels,
             ));
             parts.push(GpuPart {
                 first_index: first_triangle * 3,

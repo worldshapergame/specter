@@ -28,6 +28,21 @@ fn main() {
         *kinds.entry(format!("{:?}", lamp.kind)).or_insert(0) += 1;
     }
     println!("lamps {kinds:?}");
+    let bright = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    for lamp in &map.lamps {
+        if matches!(lamp.kind, bsp::LampKind::Sun | bsp::LampKind::Sky) {
+            println!("  {:?} {:?} towards {:?}", lamp.kind, lamp.color, lamp.direction);
+        }
+    }
+    let of_lamp =
+        |lamp: &bsp::Lamp| (lamp.strength > 0.0).then(|| bright(lamp.color) * lamp.strength);
+    let mut strengths: Vec<f32> = map.lamps.iter().filter_map(of_lamp).collect();
+    strengths.sort_by(f32::total_cmp);
+    if let Some(last) = strengths.len().checked_sub(1) {
+        let at = |part: f32| strengths[(last as f32 * part) as usize] / 1e4;
+        let parts = [0.0, 0.1, 0.5, 0.9, 1.0].map(at);
+        println!("  as bright 100 units away, from the least to the most: {parts:.3?}");
+    }
 
     let mut materials: BTreeSet<String> = BTreeSet::new();
     for part in map.world.iter().chain(&map.sky_parts).chain(map.brushes.iter().flatten()) {

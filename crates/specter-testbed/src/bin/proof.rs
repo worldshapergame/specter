@@ -7,6 +7,7 @@
 //! - A sealed room under the open sky at noon: nothing at all gets in.
 //! - Rooms that shine, mirror and have panes in them: as the slow way shows them.
 
+use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
 use specter_render::{Game, Gpu, Light, Options, Renderer, Shot, View};
 use std::sync::Arc;
@@ -83,7 +84,7 @@ fn linear(value: u8) -> f32 {
     if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
 }
 
-/// The light in the picture, averaged over many frames, for each pixel.
+/// The light in the picture, averaged over many frames, for each pixel: 1 is white.
 fn light(
     renderer: &mut Renderer,
     scene: &Scene,
@@ -98,7 +99,8 @@ fn light(
         renderer.still(&shot, Game::default())?;
         if frame >= from {
             for (sum, one) in sum.iter_mut().zip(renderer.light()?.1) {
-                *sum = std::array::from_fn(|i| sum[i] + one[i] / (FRAMES - from) as f32);
+                let count = (FRAMES - from) as f32 * GAME_WHITE;
+                *sum = std::array::from_fn(|i| sum[i] + one[i] / count);
             }
         }
     }
@@ -117,6 +119,7 @@ fn mean(pixels: impl Iterator<Item = [f32; 3]>) -> [f32; 3] {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = Options::from_env();
     options.model = None;
+    options.levels = Levels::Game;
     let mut renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, options)?;
     let ahead = Camera {
         position: [-50.0, 10.0, 0.0],
@@ -187,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Whatever mirrors, beside the slow way
     let mut slow = Renderer::new(
         Gpu::new(specter_testbed::device()?)?,
-        Options { light: Light::Truth, model: None, ..Options::from_env() },
+        Options { light: Light::Truth, ..options },
     )?;
     // (of light that comes over another surface, only for what is straight from a lamp is it known which way it goes on)
     for (what, reflects, rough, within) in [

@@ -1,6 +1,7 @@
 //! What Specter draws, in words no game owns. Adapters fill this in; the renderer reads it. Lengths are in the game's
 //! own unit, which [`Scene::units_per_meter`] makes physical.
 
+use crate::levels::Usual;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,6 +276,8 @@ impl Default for Far {
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
     pub units_per_meter: f32,
+    /// How strong the lights below are in this game if they are nothing special.
+    pub usual: Usual,
     pub far: Far,
     pub textures: Vec<Texture>,
     pub materials: Vec<Material>,

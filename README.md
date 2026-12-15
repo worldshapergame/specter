@@ -10,7 +10,7 @@ scene. Garry's Mod comes first. The engine knows nothing about any one game, so 
 |---|---|---|
 | 1 | Specter's `d3d9.dll` runs the game on Vulkan with ray tracing switched on | done |
 | 2 | The game's scene in the ray tracer: map, props, characters, effects, mirrors, water | done |
-| 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | being built: Ray Reconstruction runs |
+| 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | being built: light, mirrors and the eye work |
 | 4 | Materials and surface depth from plain game textures | |
 | 5 | Refraction, colour splitting, caustics, thin films, water, fog | |
 | 6 | Traced sound | |
@@ -33,6 +33,11 @@ No game file is changed. Specter's DLLs sit next to the game's program and are f
 **Multiplayer:** Specter is for singleplayer and for playing with friends. It puts its own code in the game, so it is
 meant to be used with Garry's Mod started with `-insecure`, which keeps it off servers that use VAC. It does not hide
 from anti-cheat, and will not.
+
+**Light levels:** games show a lamp and the sun nearly equally bright. Specter gives them the strengths they have outside:
+about 100,000 lux in the sun, a few hundred under a lamp, a screen of 500 candelas per square meter. An eye then gets
+used to each place as yours would. `SPECTER_LEVELS=game` keeps the game's own balance instead. Where no light gets to it
+is black, either way.
 
 ## Building
 

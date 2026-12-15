@@ -6,7 +6,7 @@ import surface;
 import rays;
 import cells;
 
-// What is less bright than this in a pixel is mostly left out, and counts for more when it is not
+// What is less bright than this in a pixel, white being 1, is mostly left out, and counts for more when it is not
 static const float FAINT = 0.02;
 
 struct KnownGlints : Glints
@@ -17,14 +17,15 @@ struct KnownGlints : Glints
         float mirrored;
         float bright = skin.worth(frame->sunTowards, frame->sunRadius) * max(dot(lit.normal, frame->sunTowards), 0)
             * frame->sun.brightness();
-        float kept = min(bright / FAINT, 1);
+        float least = FAINT / frame->exposure;
+        float kept = min(bright / least, 1);
         if (random.next() < kept)
         {
             Bands falls = sunOn(lit, skin, random, mirrored);
             all = falls * (mirrored / kept);
         }
         bool moves;
-        Bands falls = lampsFrom(lit, skin, wantCell(lit), true, FAINT, random, moves, mirrored);
+        Bands falls = lampsFrom(lit, skin, wantCell(lit), true, least, random, moves, mirrored);
         return all + falls * mirrored;
     }
 };
@@ -68,7 +69,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (any(later.color != 0) || gloss.reflects > 0)
             frame->later[Count.add(frame->counts + 1)] = later;
     }
-    light[pixel].rgb += (found + way.found).color();
+    light[pixel].rgb += exposed(found + way.found);
 
     // Where what is mirrored seems to be, behind the surface, and was a frame ago
     if ((seen.layer & SEEN_TURNED) != 0)

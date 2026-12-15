@@ -13,6 +13,8 @@ use crate::{Error, Light, Options, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
+use specter_core::eye;
+use specter_core::levels::Usual;
 use specter_core::scene::{Beam, Camera, Lamp};
 use specter_core::spectral::{Bands, brightness};
 use specter_vendor::reconstruction::Inputs;
@@ -94,10 +96,23 @@ struct Frame {
     lamps_fixed: u32,
     /// By how much of itself the sun was another a few frames ago.
     sun_fading: f32,
+    /// What light is multiplied by to be shown, where 1 is white.
+    exposure: f32,
+    /// And what it is multiplied by in the traced picture.
+    held: f32,
+    /// How bright white in the sky's picture is, if nothing says how bright the sky is.
+    sky_own: f32,
+    spare: u32,
+    /// How much of the picture is how bright.
+    meter: u64,
 }
 
 /// How much of a lamp's brightness in a frame goes into what it was lately.
 const LATELY: f32 = 0.1;
+
+/// How much brighter than to the eye light is in the traced picture at first. (The cleaning does not mind, and an eye
+/// that comes out of the light opens much further than one that comes out of the dark closes.)
+const HELD: f32 = 64.0;
 
 /// For `Frame::flags`.
 const CLOSED: u32 = 1;
@@ -106,6 +121,9 @@ const CLOSED: u32 = 1;
 const SEEN: u64 = 48;
 /// Those of them that are for later: each pixel may ask for two.
 const LATER: u64 = 2 * SEEN;
+/// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
+const METER: u64 = 4 * eye::STEPS as u64;
+const METERED: u32 = 4;
 /// And what the slow way adds up there.
 const SUM: u64 = 16;
 /// `State` there, with room to grow.
@@ -178,6 +196,10 @@ struct Slot {
     held: Held,
     /// Which frame it was used for last; 0: none.
     frame: u32,
+    /// How much of its picture was how bright.
+    metered: Buffer,
+    /// When that is of any use: how long after the frame before, in seconds, and whether that one was of something else.
+    look: Option<(f32, bool)>,
 }
 
 /// The images a picture is made in, all as large as the traced one: its light, and what is known of the surface seen.
@@ -239,6 +261,7 @@ pub struct Renderer {
     later: Kernel,
     light: Kernel,
     truth: Kernel,
+    meter: Kernel,
     finish: Kernel,
     cells: Cells,
     /// How bright the lamps that follow each flicker were lately.
@@ -250,6 +273,14 @@ pub struct Renderer {
     summed_lamps: Vec<u8>,
     makers: Makers,
     cleaner: Cleaner,
+    eye: eye::Eye,
+    /// The last frame it has seen.
+    seen: u32,
+    /// What light is multiplied by in the traced picture. It stays the same while the eye gets used to more or less light:
+    /// Ray Reconstruction would take each change for one of the light, and is slow to follow where that gets brighter.
+    held: f32,
+    /// What the card counts the brightnesses in.
+    meter_counts: Buffer,
     slots: Vec<Slot>,
     /// The number of the last frame the card finished, which the card writes itself.
     finished: Buffer,
@@ -275,7 +306,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(gpu: Gpu, options: Options) -> Result<Self> {
-        let store = Arc::new(Store::new(gpu)?);
+        let store = Arc::new(Store::new(gpu, options.levels)?);
         let gpu = &store.gpu;
         let device = &gpu.device;
         let cleaner = Cleaner::new(gpu, options.model);
@@ -342,6 +373,8 @@ impl Renderer {
             let light = Kernel::new(device, layout, light)?;
             let truth = include_bytes!(concat!(env!("OUT_DIR"), "/truth.spv"));
             let truth = Kernel::new(device, layout, truth)?;
+            let meter = include_bytes!(concat!(env!("OUT_DIR"), "/eye.spv"));
+            let meter = Kernel::new(device, layout, meter)?;
             let finish = include_bytes!(concat!(env!("OUT_DIR"), "/finish.spv"));
             let finish = Kernel::new(device, layout, finish)?;
             let vertices = include_bytes!(concat!(env!("OUT_DIR"), "/moving_vertices.spv"));
@@ -381,6 +414,8 @@ impl Renderer {
             finished.bytes().ok_or_else(|| Error("memory the CPU cannot reach".into()))?.fill(0);
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
             let state = gpu.buffer("state", STATE, usage, MemoryLocation::GpuOnly)?;
+            let both = usage | vk::BufferUsageFlags::TRANSFER_SRC;
+            let meter_counts = gpu.buffer("meter", METER, both, MemoryLocation::GpuOnly)?;
             gpu.once(|work| {
                 device.cmd_fill_buffer(work.commands, state.raw, 0, vk::WHOLE_SIZE, 0);
                 Ok(())
@@ -399,6 +434,7 @@ impl Renderer {
                 later,
                 light,
                 truth,
+                meter,
                 finish,
                 cells: Cells::new(gpu)?,
                 flickers: Vec::new(),
@@ -407,6 +443,10 @@ impl Renderer {
                 summed_lamps: Vec::new(),
                 makers,
                 cleaner,
+                eye: eye::Eye::default(),
+                seen: 0,
+                held: 1.0,
+                meter_counts,
                 options,
                 slots,
                 finished,
@@ -470,6 +510,31 @@ impl Renderer {
                 self.times.add(&times);
             }
         }
+    }
+
+    /// Shows the eye the pictures that are finished. True if what it sees is all new to it.
+    fn look(&mut self) -> bool {
+        let mut new = false;
+        while self.seen != self.frame {
+            let next = self.seen.wrapping_add(1).max(1);
+            if !self.done(next) {
+                break;
+            }
+            self.seen = next;
+            let slot = &mut self.slots[next as usize % SLOTS];
+            if slot.frame != next {
+                continue;
+            }
+            let Some((seconds, cut)) = slot.look.take() else { continue };
+            let Some(counts) = slot.metered.bytes() else { continue };
+            let mut read = [0u32; eye::STEPS];
+            bytemuck::cast_slice_mut(&mut read).copy_from_slice(&counts[..METER as usize]);
+            if cut {
+                self.eye.open();
+            }
+            new |= self.eye.see(&read, seconds);
+        }
+        new
     }
 
     /// The card's mean time for each part of a frame, in milliseconds, since this was asked last, and for how many frames.
@@ -579,6 +644,7 @@ impl Renderer {
             self.wait(self.slots[at].frame)?;
         }
         self.read_times();
+        let new_to_eye = self.look();
         self.cleaner.tidy(number);
         // Without a scene of its own, everything there is was drawn by the game
         let (units_per_meter, far_scale, still_number) = self
@@ -594,6 +660,11 @@ impl Renderer {
         }
         self.summed.0 += 1;
         let cut = self.cut(&shot.camera);
+        let exposure = if shot.view == View::Color { self.eye.exposure() } else { 1.0 };
+        let mut other = cut || new_to_eye;
+        if new_to_eye || !(exposure / 4.0..=exposure * 256.0).contains(&self.held) {
+            (self.held, other) = (exposure * HELD, true);
+        }
         let store = self.store.clone();
         let gpu = &store.gpu;
         let device = &gpu.device;
@@ -647,6 +718,7 @@ impl Renderer {
                 .iter()
                 .map(|(lamp, style)| lamp.dimmed(flicker(*style)).after(lately(*style)));
             let mut work = Work { gpu, commands, held: &mut slot.held };
+            let lamps_by = lights.map_or(1.0, |lights| lights.lamps_by);
             let mut moving = Vec::with_capacity(game.lamps.len());
             for lamp in game.lamps {
                 let picture = match &lamp.beam {
@@ -655,7 +727,8 @@ impl Renderer {
                     }
                     _ => None,
                 };
-                moving.push(GpuLamp::new(lamp, picture).dimmed(flicker(lamp.style)));
+                let lamp_now = GpuLamp::new(lamp, picture).stronger(lamps_by);
+                moving.push(lamp_now.dimmed(flicker(lamp.style)));
             }
             let (lamps, lamp_count) = slot.lamps.write(&mut work, lamps.chain(moving))?;
             if images.sum.is_some() {
@@ -711,6 +784,14 @@ impl Renderer {
                 sun_fading: sun.map_or(0.0, |(sun, _)| {
                     (lately(sun.style) - flicker(sun.style)).abs() / flicker(sun.style).max(0.01)
                 }),
+                exposure,
+                held: self.held,
+                sky_own: lights.map_or_else(
+                    || store.levels.sky_picture(&Usual::default()),
+                    |lights| lights.sky_own,
+                ),
+                spare: 0,
+                meter: self.meter_counts.address,
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -774,6 +855,7 @@ impl Renderer {
             self.cells.begin(gpu, commands);
             // (how many patches were asked for in this frame: after `skyMean`)
             device.cmd_fill_buffer(commands, self.state.raw, 4 + 4 * u64::from(number & 1), 4, 0);
+            device.cmd_fill_buffer(commands, self.meter_counts.raw, 0, METER, 0);
             gpu::full_barrier(device, commands);
             if sky.is_some() {
                 run(&self.sky, [1, 1]);
@@ -821,7 +903,7 @@ impl Renderer {
                     out: resource(clean),
                     // (it asks how far the picture was moved, which is the other way round)
                     jitter: jitter.map(|part| -part),
-                    reset: cut.into(),
+                    reset: other.into(),
                     milliseconds: (now - before).as_secs_f32() * 1e3,
                 };
                 frame.cleaned = self.cleaner.run(commands, number, inputs).into();
@@ -833,6 +915,14 @@ impl Renderer {
             let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
             bytes[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
             run(&self.finish, shown);
+            let passed = self.before.as_ref().map_or(now, |before| before.when);
+            slot.look = (shot.view == View::Color).then(|| ((now - passed).as_secs_f32(), cut));
+            if slot.look.is_some() {
+                let size = if frame.cleaned != 0 { shown } else { traced };
+                run(&self.meter, size.map(|size| size / METERED));
+                let all = [vk::BufferCopy::default().size(METER)];
+                device.cmd_copy_buffer(commands, self.meter_counts.raw, slot.metered.raw, &all);
+            }
             if let Some(target) = target {
                 copy_over(device, commands, (picture.raw, shown[0], shown[1]), target);
                 gpu::full_barrier(device, commands);
@@ -866,8 +956,8 @@ impl Renderer {
         self.bring_back(picture, 4)
     }
 
-    /// The light of the last picture before it is made fit for a screen, with its width: red, green, blue and one more
-    /// for each pixel. For tests.
+    /// The light of the last picture before it is made fit for a screen, with its width: red, green and blue, each 1 in
+    /// white of a candela per square meter, and one more for each pixel. For tests.
     pub fn light(&self) -> Result<(u32, Vec<[f32; 4]>)> {
         let traced = self.traced.as_ref().map(|traced| &traced.images[0]);
         let clean = self.clean.as_ref().map(|(clean, _)| clean);
@@ -887,7 +977,7 @@ impl Renderer {
         let pixels = bytes.as_chunks::<8>().0.iter();
         let pixels = pixels.map(|pixel| {
             let halves = pixel.as_chunks::<2>().0;
-            std::array::from_fn(|i| whole(&halves[i]))
+            std::array::from_fn(|i| whole(&halves[i]) / self.held)
         });
         Ok((image.extent.width, pixels.collect()))
     }
@@ -972,6 +1062,8 @@ impl Slot {
             let size = size_of::<Frame>() as u64;
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let numbers = gpu.buffer("frame", size, usage, MemoryLocation::CpuToGpu)?;
+            let usage = vk::BufferUsageFlags::TRANSFER_DST;
+            let metered = gpu.buffer("metered", METER, usage, MemoryLocation::GpuToCpu)?;
             Ok(Slot {
                 pool,
                 commands,
@@ -983,6 +1075,8 @@ impl Slot {
                 lamps: Lamps::default(),
                 held: Held::default(),
                 frame: 0,
+                metered,
+                look: None,
             })
         }
     }
@@ -1007,7 +1101,7 @@ impl Drop for Renderer {
         for mut slot in self.slots.drain(..) {
             slot.top.retire(&mut slot.held);
             slot.moving.retire(&mut slot.held);
-            slot.held.buffers.push(slot.numbers);
+            slot.held.buffers.extend([slot.numbers, slot.metered]);
             slot.held.buffers.extend(slot.lamps.retire());
             store.free(&mut slot.held);
             // SAFETY: the card is done with every frame.
@@ -1018,6 +1112,7 @@ impl Drop for Renderer {
         }
         gpu.free(std::mem::take(&mut self.finished));
         gpu.free(std::mem::take(&mut self.state));
+        gpu.free(std::mem::take(&mut self.meter_counts));
         for buffer in self.cells.retire() {
             gpu.free(buffer);
         }
@@ -1035,6 +1130,7 @@ impl Drop for Renderer {
                 &self.later,
                 &self.light,
                 &self.truth,
+                &self.meter,
                 &self.finish,
             ];
             let kernels = kernels.map(|kernel| kernel.pipeline);

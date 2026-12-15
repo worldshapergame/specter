@@ -174,6 +174,8 @@ struct Sight
             since = hit.distance;
             float wide = footprint(s, along, hit.distance, spread);
             Shown shown = shownAt(m, s, wide);
+            if (frame->view == VIEW_PLAIN)
+                shown.glow /= m.bright;
             if (frame->view == VIEW_NORMAL || frame->view == VIEW_MATERIAL)
             {
                 shown.color = 0;
@@ -269,7 +271,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (sight.clear.brightness() > sight.guide.weight)
             sight.guide.any = false;
     }
-    light[pixel] = float4(sight.found.color(), 1);
+    light[pixel] = float4(exposed(sight.found), 1);
     uint number = pixel.y * frame->size.x + pixel.x;
     sight.lit.color = pack(sight.share * sight.weights, sight.random.next());
     sight.lit.clear = pack(sight.shareClear * sight.weights, sight.random.next());

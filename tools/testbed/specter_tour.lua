@@ -1,5 +1,6 @@
 -- The test tour. tools/testbed/tour.py puts this in the GMod test copy's lua/autorun and writes data/specter/tour.json;
 -- without that file it does nothing. At each stop it waits for the picture to settle, saves it, and times frames.
+-- A stop with `film` saves so many pictures more, one frame after the other; with `to` the camera goes there meanwhile.
 -- A stop with `play` is seen through the player's own eyes, hands and panels included, and `press` holds keys down there.
 local PLAN = "specter/tour.json"
 if not file.Exists(PLAN, "DATA") then return end
@@ -157,7 +158,13 @@ hook.Add("CalcView", "specter_tour", function()
         -- A stop that turns ends where it would stand
         local left = plan.settle + plan.frames + 1 - (frame + 1)
         local turned = Angle(angles.p, angles.y - (plan.stops[stop].turn or 0) * left, 0)
-        return { origin = origin, angles = turned, fov = plan.fov or 90, drawviewer = false }
+        -- And one with `to` goes there while it is filmed
+        local s, at = plan.stops[stop], origin
+        if s.to then
+            local way = math.Clamp((frame - plan.settle - plan.frames - 1) / (s.film or 1), 0, 1)
+            at = LerpVector(way, origin, Vector(unpack(s.to)))
+        end
+        return { origin = at, angles = turned, fov = plan.fov or 90, drawviewer = false }
     end
 end)
 hook.Add("HUDShouldDraw", "specter_tour", function()

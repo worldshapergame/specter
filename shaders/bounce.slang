@@ -66,5 +66,5 @@ void main(uint3 id : SV_DispatchThreadID)
                 frame->later[Count.add(frame->counts + 1)] = later;
         }
     }
-    light[pixel].rgb += way.found.color();
+    light[pixel].rgb += exposed(way.found);
 }

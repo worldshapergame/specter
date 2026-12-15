@@ -1,10 +1,12 @@
 //! What every part of Specter shares.
 
 pub mod carried;
+pub mod eye;
 pub mod game;
 pub mod gloss;
 pub mod home;
 pub mod known;
+pub mod levels;
 pub mod log;
 pub mod scene;
 pub mod spectral;

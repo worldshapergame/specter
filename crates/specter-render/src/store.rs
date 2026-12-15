@@ -8,6 +8,7 @@ use crate::{Error, Result, textures};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
+use specter_core::levels::Levels;
 use specter_core::say;
 use specter_core::scene::{Blend, Gloss, Glow, Material, Says, Scene, Texture};
 use std::collections::HashMap;
@@ -33,6 +34,8 @@ pub struct GpuMaterial {
     glow_by_alpha: [f32; 3],
     /// The texture that says where it is polished, or -1.
     polish: i32,
+    /// How bright its own light is where that is white.
+    bright: f32,
 }
 
 /// A texture of the game's, and the layout it is in.
@@ -142,7 +145,7 @@ fn strength(blend: Blend) -> f32 {
 
 impl GpuMaterial {
     /// Of something the game draws, with a texture of its own.
-    pub fn moving(texture: Option<u32>, finish: &Finish, blend: Blend) -> Self {
+    pub fn moving(texture: Option<u32>, finish: &Finish, blend: Blend, levels: Levels) -> Self {
         let mut flags = blend_flags(blend);
         for (on, bit) in [
             (finish.even, flag::EVEN),
@@ -166,6 +169,7 @@ impl GpuMaterial {
             glow_by_alpha: finish.glow_by_alpha,
             gloss: pack_gloss(&Gloss { polish: None, ..finish.gloss }),
             polish: -1,
+            bright: levels.glow(blend),
             half: 0.0,
         }
     }
@@ -229,6 +233,7 @@ struct Lists {
 
 pub struct Store {
     pub gpu: Gpu,
+    pub(crate) levels: Levels,
     pub(crate) sampler: vk::Sampler,
     /// One that stays inside, and the table of what surfaces of each colour give back.
     pub(crate) within: vk::Sampler,
@@ -258,7 +263,7 @@ pub struct Still {
 }
 
 impl Store {
-    pub(crate) fn new(gpu: Gpu) -> Result<Self> {
+    pub(crate) fn new(gpu: Gpu, levels: Levels) -> Result<Self> {
         let device = &gpu.device;
         // SAFETY: everything made here is made from the live device and kept until the store is dropped.
         unsafe {
@@ -329,6 +334,7 @@ impl Store {
             });
             Ok(Store {
                 gpu,
+                levels,
                 sampler,
                 within,
                 surfaces,
@@ -464,7 +470,7 @@ impl Store {
             units_per_meter: scene.units_per_meter,
             far_scale: scene.far.scale,
             placed: Vec::new(),
-            lights: Lights::of(scene),
+            lights: Lights::of(scene, self.levels),
             number: NUMBER.fetch_add(1, Relaxed),
             textures: Vec::new(),
             materials: Vec::new(),
@@ -531,6 +537,7 @@ impl Store {
                 glow_by_alpha,
                 gloss: pack_gloss(&material.gloss),
                 polish: place(material.gloss.polish.map(|polish| polish.texture)),
+                bright: self.levels.glow(material.blend),
             })?);
         }
         let part_material = |number: u32| {

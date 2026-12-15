@@ -1,5 +1,6 @@
 //! What may be chosen about the picture.
 
+use specter_core::levels::Levels;
 use specter_vendor::reconstruction::Model;
 
 /// How the light is found.
@@ -17,19 +18,26 @@ pub struct Options {
     /// How many pixels are traced for each one shown, across and down. Only a picture that is cleaned can be smaller.
     pub scale: f32,
     pub light: Light,
+    pub levels: Levels,
     /// Whether each picture is moved by a part of a pixel even if it is not cleaned, for adding many of them up.
     pub jitter: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { model: Some(Model::Usual), scale: 2.0 / 3.0, light: Light::Live, jitter: false }
+        Options {
+            model: Some(Model::Usual),
+            scale: 2.0 / 3.0,
+            light: Light::Live,
+            levels: Levels::Real,
+            jitter: false,
+        }
     }
 }
 
 impl Options {
-    /// From `SPECTER_MODEL` (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth) and `SPECTER_JITTER`
-    /// (1), for trying things out.
+    /// From `SPECTER_LEVELS` (game: lights as bright as the game has them), and for trying things out, `SPECTER_MODEL`
+    /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth) and `SPECTER_JITTER` (1).
     pub fn from_env() -> Self {
         Self::read(|name| std::env::var(name).ok())
     }
@@ -49,6 +57,10 @@ impl Options {
             Some("truth") => Light::Truth,
             _ => usual.light,
         };
+        let levels = match find("SPECTER_LEVELS").as_deref() {
+            Some("game") => Levels::Game,
+            _ => usual.levels,
+        };
         // (what is true already is neither cleaned nor made larger)
         let model = model.filter(|_| light == Light::Live);
         let jitter = find("SPECTER_JITTER").is_some_and(|jitter| jitter == "1");
@@ -56,6 +68,7 @@ impl Options {
             model,
             scale: scale.map_or(usual.scale, |scale| scale.clamp(0.33, 1.0)),
             light,
+            levels,
             jitter,
         }
     }

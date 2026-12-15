@@ -5,6 +5,7 @@ use crate::files::Files;
 use crate::vmt::{self, Mirrored, Vmt};
 use crate::vtf::{self, Format};
 use crate::{Result, mdl};
+use specter_core::levels::Usual;
 use specter_core::scene::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -195,6 +196,14 @@ impl Builder<'_> {
     }
 }
 
+/// What map makers usually give the sun and the sky of a clear day, and a lamp: 0.685 on the engine's scale at the 100
+/// units from it that they are stated for, the middle one of all in gm_construct.
+const USUAL: Usual = {
+    use std::f32::consts::PI;
+    const AT: f32 = 100.0 / UNITS_PER_METER;
+    Usual { sun: 0.9 * PI, sky: 0.35, lamp: 0.685 * PI * AT * AT }
+};
+
 /// Half as wide as a lamp is taken to be: about as much as a bulb.
 pub const BULB: f32 = 2.0;
 
@@ -236,7 +245,7 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
     files.set_map(std::mem::take(&mut map.files));
     let mut builder = Builder {
         files,
-        scene: Scene { units_per_meter: UNITS_PER_METER, ..Scene::default() },
+        scene: Scene { units_per_meter: UNITS_PER_METER, usual: USUAL, ..Scene::default() },
         textures: HashMap::new(),
         materials: HashMap::new(),
     };

@@ -210,7 +210,8 @@ void main(uint3 id : SV_DispatchThreadID)
     float share = max(1 / known.count, known.trend);
     known.rest = known.rest + (rest + known.rest * -1) * share;
     known.moving = known.moving + (given.moving + known.moving * -1) * max(1 / known.count, 1 / SHORT);
-    if (known.moving.most() < 1e-5)
+    // (what nobody could see any more)
+    if (known.moving.most() < 1e-5 / frame->exposure)
         known.moving = Bands(0);
     frame->cells.known[cell] = known;
 
