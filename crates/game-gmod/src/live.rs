@@ -2,13 +2,16 @@
 
 use crate::files::Files;
 use crate::world;
-use specter_core::game::Game;
-use specter_core::say;
+use specter_core::game::{Constants, Drawing, Game};
 use specter_core::scene::Scene;
+use specter_core::{say, view, vtable};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 /// The folder that holds `garrysmod`, if the program running now is Garry's Mod.
 fn root() -> Option<PathBuf> {
@@ -59,12 +62,252 @@ impl Interface {
 }
 
 // Places in IVEngineClient's table, in the order of the public Source SDK
+const GET_LOCAL_PLAYER: usize = 12;
 const IS_IN_GAME: usize = 26;
+const CULL_BOX: usize = 33;
+const WORLD_TO_SCREEN: usize = 36;
 const GET_LEVEL_NAME: usize = 51;
+/// And in IVRenderView's.
+const DRAW_WORLD_LISTS: usize = 13;
+/// The first of three ways in IVEfx's to leave a mark on something.
+const DECAL_SHOOT: usize = 1;
+/// And in IClientEntityList's, IClientUnknown's and IClientRenderable's.
+const GET_CLIENT_ENTITY: usize = 3;
+const GET_CLIENT_RENDERABLE: usize = 5;
+const DRAW_MODEL: usize = 10;
+/// And in ICvar's.
+const FIND_VAR: usize = 12;
+
+type Rows = [[f32; 4]; 4];
+/// Whether a box is out of sight: what the game asks of each thing before it draws it.
+type CullBox = unsafe extern "C" fn(*mut c_void, *const [f32; 3], *const [f32; 3]) -> bool;
+/// The last argument is not in the public SDK: a material to draw everything with, or null.
+type DrawWorldLists = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, f32, *mut c_void);
+
+static FOLLOWED: AtomicBool = AtomicBool::new(false);
+static REAL_CULL_BOX: OnceLock<CullBox> = OnceLock::new();
+static REAL_DRAW_WORLD_LISTS: OnceLock<DrawWorldLists> = OnceLock::new();
+static ENGINE: OnceLock<Interface> = OnceLock::new();
+static VIEW: Mutex<Option<Rows>> = Mutex::new(None);
+
+unsafe extern "C" fn cull_box(
+    engine: *mut c_void,
+    least: *const [f32; 3],
+    most: *const [f32; 3],
+) -> bool {
+    if FOLLOWED.load(Relaxed) {
+        return false;
+    }
+    // SAFETY: the game's own arguments, handed on.
+    REAL_CULL_BOX.get().is_some_and(|real| unsafe { real(engine, least, most) })
+}
+
+/// A mark was left on something since they were drawn last.
+static MARKED: AtomicBool = AtomicBool::new(true);
+/// What is being drawn now: a [`Drawing`].
+static NOW: AtomicU8 = AtomicU8::new(Drawing::Usual as u8);
+static REAL_DECAL_SHOOT: [AtomicPtr<c_void>; 3] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 3];
+/// The thread the game talks to Direct3D on.
+static DRAWS: AtomicU32 = AtomicU32::new(0);
+
+/// Stands in front of one of the engine's three functions, whatever that one takes.
+#[unsafe(naked)]
+unsafe extern "C" fn decal_shoot<const WHICH: usize>() {
+    std::arch::naked_asm!(
+        "mov byte ptr [rip + {marked}], 1",
+        "jmp qword ptr [rip + {real} + {at}]",
+        marked = sym MARKED,
+        real = sym REAL_DECAL_SHOOT,
+        at = const WHICH * size_of::<usize>(),
+    )
+}
+
+/// When the marks on the map are drawn. The game draws them along with the whole map, which takes long; but they stay
+/// where they are, so once is enough until there is another one, or others come into view.
+struct Marks {
+    /// When they were drawn last, and from where.
+    drawn: Option<(Instant, [f32; 3])>,
+    /// From where the map was drawn last. In a frame that is the world's own eye at the end; before it may come that of
+    /// the surroundings.
+    eye: [f32; 3],
+    /// The same of the frame before.
+    last_eye: [f32; 3],
+    /// Whether they are in this frame.
+    now: Option<bool>,
+}
+static MARKS: Mutex<Marks> =
+    Mutex::new(Marks { drawn: None, eye: [0.0; 3], last_eye: [0.0; 3], now: None });
+
+fn far(a: [f32; 3], b: [f32; 3], apart: f32) -> bool {
+    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() > apart * apart
+}
+
+impl Marks {
+    fn due(&mut self) -> bool {
+        // What takes marks away again tells nobody
+        const AT_LEAST_EVERY: Duration = Duration::from_secs(1);
+        const APART: f32 = 64.0;
+        if let Some(now) = self.now {
+            return now;
+        }
+        let due = MARKED.swap(false, Relaxed)
+            || self.drawn.is_none_or(|(when, from)| {
+                when.elapsed() > AT_LEAST_EVERY || far(from, self.last_eye, APART)
+            });
+        if due {
+            self.drawn = Some((Instant::now(), self.last_eye));
+        }
+        *self.now.insert(due)
+    }
+}
+
+/// Draws the player's own body, which the game leaves out where the eye is in it.
+///
+/// # Safety
+/// The game is drawing the world, on the thread it does everything on.
+unsafe fn draw_body(engine: &Interface) {
+    type LocalPlayer = unsafe extern "C" fn(*mut c_void) -> i32;
+    type Entity = unsafe extern "C" fn(*mut c_void, i32) -> *mut c_void;
+    type Renderable = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type DrawModel = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+    const STUDIO_RENDER: i32 = 1;
+    const RENDERABLE_AT: u32 = 8;
+    static FOUND: OnceLock<Option<(Interface, DrawModel)>> = OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        // The player's own function says no, and then goes on to this one
+        let table = vtable::of_class("client.dll", "C_BaseAnimating", RENDERABLE_AT);
+        let entities = interface("client.dll", c"VClientEntityList003");
+        if table.is_none() || entities.is_none() {
+            say!("the player's own body stays unseen");
+        }
+        // SAFETY: the table is that of the class, which has that function there.
+        Some((entities?, unsafe {
+            std::mem::transmute::<*const c_void, DrawModel>(*table?.add(DRAW_MODEL))
+        }))
+    });
+    let Some((entities, draw)) = found else { return };
+    // SAFETY: the engine's functions have these signatures. A player is a C_BaseAnimating, whose face for being drawn is
+    // the one its function table was looked up for.
+    unsafe {
+        let number = engine.function::<LocalPlayer>(GET_LOCAL_PLAYER)(engine.0);
+        let player = entities.function::<Entity>(GET_CLIENT_ENTITY)(entities.0, number);
+        if player.is_null() {
+            return;
+        }
+        let shown = Interface(player).function::<Renderable>(GET_CLIENT_RENDERABLE)(player);
+        if !shown.is_null() {
+            NOW.store(Drawing::Own as u8, Relaxed);
+            draw(shown, STUDIO_RENDER);
+        }
+    }
+}
+
+/// Draws the map itself: of which only the sky is wanted, and what was left on the walls since.
+unsafe extern "C" fn draw_world_lists(
+    view: *mut c_void,
+    lists: *mut c_void,
+    mut flags: u32,
+    water: f32,
+    material: *mut c_void,
+) {
+    const SKY: u32 = 0x10 | 0x20;
+    const OF_ANY_WATER: u32 = 0x1 | 0x2 | 0x4;
+    const OF_ANOTHER_EYE: u32 = 0x40 | 0x80 | 0x100;
+    let mut body = None;
+    if FOLLOWED.load(Relaxed) {
+        let mut wanted = SKY;
+        if flags & OF_ANOTHER_EYE == 0
+            && let Some(engine) = ENGINE.get()
+            && let (Ok(mut kept), Ok(mut marks)) = (VIEW.lock(), MARKS.lock())
+        {
+            type WorldToScreen = unsafe extern "C" fn(*mut c_void) -> *const Rows;
+            // SAFETY: the engine gives the address of its own matrix, set for what is being drawn now; the other
+            // function only asks Windows for a number.
+            let here = unsafe {
+                *kept =
+                    engine.function::<WorldToScreen>(WORLD_TO_SCREEN)(engine.0).as_ref().copied();
+                GetCurrentThreadId() == DRAWS.load(Relaxed)
+            };
+            // With the drawing on a thread of its own, nobody can tell there which draws are of these lists
+            let due = !here || marks.due();
+            if let Some(camera) = kept.as_ref().and_then(view::camera) {
+                marks.eye = camera.position;
+                // Not in the surroundings. But in every picture from here: nothing tells which of them is the world's own,
+                // and what comes twice is caught once
+                const STILL_HERE: f32 = 200.0;
+                if here && !far(marks.eye, marks.last_eye, STILL_HERE) {
+                    body = Some(engine);
+                }
+            }
+            if due {
+                wanted |= OF_ANY_WATER;
+            }
+            if here && due {
+                NOW.store(Drawing::Lasting as u8, Relaxed);
+            }
+        }
+        flags &= wanted;
+    }
+    if let Some(real) = REAL_DRAW_WORLD_LISTS.get() {
+        // SAFETY: the game's own arguments, handed on, but for less to draw.
+        unsafe { real(view, lists, flags, water, material) };
+    }
+    if let Some(engine) = body {
+        // SAFETY: this is the game's own call to draw the world.
+        unsafe { draw_body(engine) };
+    }
+    NOW.store(Drawing::Usual as u8, Relaxed);
+}
+
+/// One of the game's settings. Its place in memory is the engine's own, for as long as the process runs.
+#[derive(Clone, Copy)]
+struct Setting(*mut c_void);
+// SAFETY: settings are whole numbers the engine itself reads and sets from several threads.
+unsafe impl Send for Setting {}
+
+impl Setting {
+    fn named(name: &CStr) -> Option<Self> {
+        type FindVar = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+        let all = interface("vstdlib.dll", c"VEngineCvar004")?;
+        // SAFETY: the function is there, with this signature, and only looks the name up.
+        let found = unsafe { all.function::<FindVar>(FIND_VAR)(all.0, name.as_ptr()) };
+        (!found.is_null()).then_some(Setting(found))
+    }
+
+    // A ConVar of the public SDK, as 64-bit code has it: its second function table at 0x30, what it stands for at 0x38,
+    // and there the whole number at 0x58
+
+    fn value(self) -> i32 {
+        // SAFETY: the engine's own object, with that layout.
+        unsafe { *(*self.0.byte_add(0x38).cast::<*const c_void>()).byte_add(0x58).cast::<i32>() }
+    }
+
+    fn set(self, value: i32) {
+        type SetValue = unsafe extern "C" fn(*mut c_void, i32);
+        // SAFETY: as above; the first function of the second table sets a whole number.
+        unsafe {
+            let face = Interface(self.0.byte_add(0x30));
+            face.function::<SetValue>(0)(face.0, value);
+        }
+    }
+}
+
+/// Settings that keep the game from work that shows nowhere while Specter draws, each with its value for that: things
+/// the scene already has, shadows and reflections of the game's own, and what is left out beside the eye's view.
+const SETTINGS: [(&CStr, i32); 6] = [
+    (c"r_frustumcullworld", 0),
+    (c"r_PortalTestEnts", 0),
+    (c"r_drawstaticprops", 0),
+    (c"r_shadows", 0),
+    (c"r_WaterDrawReflection", 0),
+    (c"r_WaterDrawRefraction", 0),
+];
 
 pub struct Gmod {
     root: PathBuf,
-    engine: OnceLock<Interface>,
+    /// Settings that were changed, and what they were.
+    changed: Mutex<Vec<(Setting, i32)>>,
 }
 
 impl Gmod {
@@ -72,14 +315,41 @@ impl Gmod {
     pub fn found() -> Option<Self> {
         let root = root()?;
         say!("the game is Garry's Mod, in {}", root.display());
-        Some(Gmod { root, engine: OnceLock::new() })
+        Some(Gmod { root, changed: Mutex::new(Vec::new()) })
     }
 
     fn engine(&self) -> Option<&Interface> {
-        if self.engine.get().is_none() {
-            let _ = self.engine.set(interface("engine.dll", c"VEngineClient013")?);
+        if ENGINE.get().is_none() {
+            let _ = ENGINE.set(interface("engine.dll", c"VEngineClient013")?);
         }
-        self.engine.get()
+        ENGINE.get()
+    }
+
+    /// Puts Specter's functions in front of the engine's, once.
+    fn step_in(&self) {
+        if REAL_CULL_BOX.get().is_some() {
+            return;
+        }
+        let view = interface("engine.dll", c"VEngineRenderView014");
+        let (Some(engine), Some(view)) = (self.engine(), view) else { return };
+        // SAFETY: the engine's objects live on, and their functions there have these signatures.
+        unsafe {
+            let _ = REAL_DRAW_WORLD_LISTS.set(view.function(DRAW_WORLD_LISTS));
+            let new = draw_world_lists as DrawWorldLists as *const c_void;
+            vtable::replace(view.0, DRAW_WORLD_LISTS, new);
+            let _ = REAL_CULL_BOX.set(engine.function(CULL_BOX));
+            vtable::replace(engine.0, CULL_BOX, cull_box as CullBox as *const c_void);
+        }
+        let Some(effects) = interface("engine.dll", c"VEngineEffects001") else { return };
+        let new: [unsafe extern "C" fn(); 3] =
+            [decal_shoot::<0>, decal_shoot::<1>, decal_shoot::<2>];
+        for (number, (real, new)) in REAL_DECAL_SHOOT.iter().zip(new).enumerate() {
+            // SAFETY: as above; the new ones hand everything on as it came, whatever the signature.
+            unsafe {
+                real.store(effects.function(DECAL_SHOOT + number), Relaxed);
+                vtable::replace(effects.0, DECAL_SHOOT + number, new as *const c_void);
+            }
+        }
     }
 }
 
@@ -88,8 +358,14 @@ impl Game for Gmod {
         "Garry's Mod"
     }
 
-    fn world_to_picture(&self) -> usize {
-        8
+    fn constants(&self) -> Constants {
+        Constants {
+            picture: 8,
+            model: 58,
+            // cLightScale: the exposure, as it is for light and for a screen
+            levels: &[(30, 0), (30, 3)],
+            folded_normals: true,
+        }
     }
 
     fn place(&self) -> Option<String> {
@@ -105,6 +381,50 @@ impl Game for Gmod {
             let name = (!name.is_null()).then(|| CStr::from_ptr(name))?.to_str().ok()?;
             let name = name.strip_prefix("maps/").unwrap_or(name);
             Some(name.strip_suffix(".bsp")?.to_owned())
+        }
+    }
+
+    fn follow(&self, on: bool) {
+        // SAFETY: only asks Windows for a number.
+        DRAWS.store(unsafe { GetCurrentThreadId() }, Relaxed);
+        if let Ok(mut marks) = MARKS.lock() {
+            marks.now = None;
+            marks.last_eye = marks.eye;
+            if !on {
+                marks.drawn = None;
+            }
+        }
+        if FOLLOWED.swap(on, Relaxed) == on {
+            return;
+        }
+        let Ok(mut changed) = self.changed.lock() else { return };
+        if on {
+            self.step_in();
+            for (name, value) in SETTINGS {
+                match Setting::named(name) {
+                    Some(setting) => {
+                        changed.push((setting, setting.value()));
+                        setting.set(value);
+                    }
+                    None => say!("the game has no {}", name.to_string_lossy()),
+                }
+            }
+        } else {
+            for (setting, value) in changed.drain(..) {
+                setting.set(value);
+            }
+        }
+    }
+
+    fn view(&self) -> Option<Rows> {
+        VIEW.lock().ok()?.take()
+    }
+
+    fn drawing(&self) -> Drawing {
+        match NOW.load(Relaxed) {
+            now if now == Drawing::Lasting as u8 => Drawing::Lasting,
+            now if now == Drawing::Own as u8 => Drawing::Own,
+            _ => Drawing::Usual,
         }
     }
 

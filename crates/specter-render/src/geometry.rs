@@ -10,19 +10,20 @@ use specter_core::scene::{Layer, Mesh, Transform};
 /// A vertex as the kernels read it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuVertex {
+pub struct GpuVertex {
     position: [f32; 3],
     normal: u32,
     uv: [f32; 2],
     second: f32,
-    spare: u32,
+    /// A colour the texture is multiplied by, on the screen's curve, red lowest.
+    paint: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuPart {
-    first_index: u32,
-    material: u32,
+pub struct GpuPart {
+    pub first_index: u32,
+    pub material: u32,
 }
 
 /// The material number that means: as each part of the mesh says.
@@ -87,6 +88,8 @@ pub struct Pending {
 pub struct PartMaterial {
     pub number: u32,
     pub solid: bool,
+    /// It is seen from behind too: rays only meet the fronts of triangles, so there it needs them both ways round.
+    pub two_sided: bool,
 }
 
 /// Sends a mesh's numbers to the card. `material` tells of a scene's material number.
@@ -115,20 +118,29 @@ pub fn send(
             normal: pack_direction(v.normal),
             uv: v.uv,
             second: v.second,
-            spare: 0,
+            paint: u32::MAX,
         })
         .collect();
-    let parts: Vec<GpuPart> = mesh
-        .parts
-        .iter()
-        .zip(&materials)
-        .map(|(part, material)| GpuPart {
-            first_index: part.first_index,
-            material: material.number,
-        })
-        .collect();
+    let mut all_indices = Vec::with_capacity(mesh.indices.len());
+    let mut parts = Vec::with_capacity(mesh.parts.len());
+    let mut ranges = Vec::with_capacity(mesh.parts.len());
+    for (part, material) in mesh.parts.iter().zip(&materials) {
+        let first = all_indices.len() as u32;
+        parts.push(GpuPart { first_index: first, material: material.number });
+        let own = &mesh.indices[part.first_index as usize..][..part.indices as usize];
+        all_indices.extend_from_slice(own);
+        if material.two_sided {
+            all_indices
+                .extend(own.chunks_exact(3).flat_map(|corner| [corner[0], corner[2], corner[1]]));
+        }
+        ranges.push(
+            vk::AccelerationStructureBuildRangeInfoKHR::default()
+                .primitive_count((all_indices.len() as u32 - first) / 3)
+                .primitive_offset(first * 4),
+        );
+    }
     let vertex_bytes: &[u8] = bytemuck::cast_slice(&vertices);
-    let index_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+    let index_bytes: &[u8] = bytemuck::cast_slice(&all_indices);
     let data = [vertex_bytes, index_bytes, bytemuck::cast_slice(&parts)].concat();
     let data = work.filled(
         &mesh.name,
@@ -156,15 +168,6 @@ pub fn send(
                 .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
                 .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
                 .flags(flags)
-        })
-        .collect();
-    let ranges = mesh
-        .parts
-        .iter()
-        .map(|part| {
-            vk::AccelerationStructureBuildRangeInfoKHR::default()
-                .primitive_count(part.indices / 3)
-                .primitive_offset(part.first_index * 4)
         })
         .collect();
     Ok(Pending {
@@ -241,23 +244,22 @@ impl Gpu {
     }
 }
 
-struct Structure {
-    raw: vk::AccelerationStructureKHR,
-    address: u64,
-    buffer: Buffer,
+pub struct Structure {
+    pub raw: vk::AccelerationStructureKHR,
+    pub address: u64,
+    pub buffer: Buffer,
 }
 
 impl Structure {
-    /// An empty structure with room for what `info` describes, and the scratch memory its building needs.
-    fn room(
+    /// How large a structure of what `info` describes may get, and the scratch memory its building needs.
+    fn sizes(
         gpu: &Gpu,
-        name: &str,
         info: &vk::AccelerationStructureBuildGeometryInfoKHR,
         ranges: &[vk::AccelerationStructureBuildRangeInfoKHR],
-    ) -> Result<(Self, u64)> {
+    ) -> (u64, u64) {
         let counts: Vec<u32> = ranges.iter().map(|range| range.primitive_count).collect();
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        // SAFETY: `info` describes as many geometries as there are ranges; the buffer is as large as Vulkan says.
+        // SAFETY: `info` describes as many geometries as there are ranges.
         unsafe {
             gpu.acceleration.get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
@@ -265,31 +267,71 @@ impl Structure {
                 &counts,
                 &mut sizes,
             );
-            let buffer = gpu.buffer(
-                name,
-                sizes.acceleration_structure_size,
-                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
-                MemoryLocation::GpuOnly,
-            )?;
-            let create = vk::AccelerationStructureCreateInfoKHR::default()
-                .buffer(buffer.raw)
-                .size(sizes.acceleration_structure_size)
-                .ty(info.ty);
+        }
+        (sizes.acceleration_structure_size, sizes.build_scratch_size)
+    }
+
+    fn empty(
+        gpu: &Gpu,
+        name: &str,
+        ty: vk::AccelerationStructureTypeKHR,
+        size: u64,
+    ) -> Result<Self> {
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
+        let buffer = gpu.buffer(name, size, usage, MemoryLocation::GpuOnly)?;
+        let create =
+            vk::AccelerationStructureCreateInfoKHR::default().buffer(buffer.raw).size(size).ty(ty);
+        // SAFETY: the buffer has the size the structure is made with, and goes only after it.
+        unsafe {
             let raw = gpu.acceleration.create_acceleration_structure(&create, None)?;
             let address = gpu.acceleration.get_acceleration_structure_device_address(
                 &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                     .acceleration_structure(raw),
             );
-            Ok((Structure { raw, address, buffer }, sizes.build_scratch_size))
+            Ok(Structure { raw, address, buffer })
         }
+    }
+
+    /// An empty structure with room for what `info` describes, and the scratch memory its building needs.
+    fn room(
+        gpu: &Gpu,
+        name: &str,
+        info: &vk::AccelerationStructureBuildGeometryInfoKHR,
+        ranges: &[vk::AccelerationStructureBuildRangeInfoKHR],
+    ) -> Result<(Self, u64)> {
+        let (size, scratch) = Self::sizes(gpu, info, ranges);
+        Ok((Self::empty(gpu, name, info.ty, size)?, scratch))
+    }
+
+    /// Makes `kept` large enough for what `info` describes, with some to spare when it is not, and gives the scratch
+    /// memory the building needs. Nothing on the card may be using it any more.
+    pub fn fit(
+        gpu: &Gpu,
+        name: &str,
+        info: &vk::AccelerationStructureBuildGeometryInfoKHR,
+        ranges: &[vk::AccelerationStructureBuildRangeInfoKHR],
+        kept: &mut Option<Structure>,
+    ) -> Result<u64> {
+        let (size, scratch) = Self::sizes(gpu, info, ranges);
+        if kept.as_ref().is_none_or(|kept| kept.buffer.size < size) {
+            if let Some(old) = kept.take() {
+                // SAFETY: the card is done with it, by the caller's word.
+                unsafe { gpu.acceleration.destroy_acceleration_structure(old.raw, None) };
+                gpu.free(old.buffer);
+            }
+            *kept = Some(Self::empty(gpu, name, info.ty, size + size / 2)?);
+        }
+        Ok(scratch)
     }
 }
 
 /// Which rays see an instance.
-fn mask(layer: Layer) -> u8 {
+pub fn mask(layer: Layer) -> u8 {
     match layer {
         Layer::World => 1,
         Layer::Far => 2,
+        Layer::Held => 4,
+        Layer::Own => 8,
     }
 }
 
@@ -301,36 +343,38 @@ pub struct Placed {
 }
 
 impl Placed {
-    pub fn new(
-        mesh: &Geometry,
+    pub fn new(mesh: &Geometry, now: &Transform, layer: Layer) -> Self {
+        let lists = (mesh.data.address, mesh.indices, mesh.parts);
+        Self::at(mesh.reference, lists, now, mask(layer))
+    }
+
+    /// A structure with the lists of its vertices, indices and parts, by their addresses.
+    pub fn at(
+        structure: u64,
+        (vertices, indices, parts): (u64, u64, u64),
         now: &Transform,
-        before: &Transform,
-        layer: Layer,
-        material: u32,
+        mask: u8,
     ) -> Self {
-        let flat = |from: &Transform| {
-            let mut to = [0.0; 12];
-            to.copy_from_slice(from.as_flattened());
-            to
-        };
+        let mut matrix = [0.0; 12];
+        matrix.copy_from_slice(now.as_flattened());
         Placed {
             place: vk::AccelerationStructureInstanceKHR {
-                transform: vk::TransformMatrixKHR { matrix: flat(now) },
+                transform: vk::TransformMatrixKHR { matrix },
                 // (its number is its place in the list, filled in there)
-                instance_custom_index_and_mask: vk::Packed24_8::new(0, mask(layer)),
+                instance_custom_index_and_mask: vk::Packed24_8::new(0, mask),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, 0),
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                    device_handle: mesh.reference,
+                    device_handle: structure,
                 },
             },
             record: GpuInstance {
-                vertices: mesh.data.address,
-                indices: mesh.indices,
-                parts: mesh.parts,
-                vertices_before: mesh.data.address,
-                material,
+                vertices,
+                indices,
+                parts,
+                vertices_before: vertices,
+                material: OWN_MATERIAL,
                 spare: 0,
-                before: flat(before),
+                before: matrix,
             },
         }
     }

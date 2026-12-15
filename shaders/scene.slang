@@ -6,7 +6,7 @@ struct Vertex
     uint normal;
     float2 uv;
     float second;
-    uint spare;
+    uint paint; // a colour on the screen's curve, red lowest
 };
 
 struct Part
@@ -32,17 +32,29 @@ static const uint MATERIAL_OPENING = 1;
 static const uint MATERIAL_CUTOUT = 2;
 static const uint MATERIAL_ALPHA = 4;
 static const uint MATERIAL_ADD = 8;
-static const uint MATERIAL_TWO_SIDED = 16;
-static const uint MATERIAL_UNLIT = 32;
+static const uint MATERIAL_MULTIPLY = 32;
+static const uint MATERIAL_EVEN = 128;          // the texture's alpha is not how solid it is
+static const uint MATERIAL_PREMULTIPLIED = 256; // its colours already are as weak as its alpha says
+static const uint MATERIAL_CLAMPED_U = 512;     // the texture's edge goes on for ever
+static const uint MATERIAL_CLAMPED_V = 1024;
+static const uint MATERIAL_MIRROR = 2048;
+static const uint MATERIAL_MEDIUM = 4096;       // clear itself; behind it begins what dims light, its glow the colour
+static const uint MATERIAL_LEAVING = 8192;      // and here that ends
 
 struct Material
 {
-    float3 tint;
+    float3 tint; // how much of the light that falls on it comes back, over the texture's colour
     float alpha;
+    float3 glow; // its own light, over the texture's colour
+    float cutout; // texels with less alpha are holes; or what a colour that multiplies is multiplied by itself
     int base;
     int base2;
     uint flags;
-    float cutout;
+    float half; // how far into a medium half of the light gets
+    float3 tintByAlpha; // how much more of both there is where the texture's alpha is full
+    uint spare;
+    float3 glowByAlpha;
+    uint spareToo;
 };
 
 struct Frame
@@ -57,10 +69,14 @@ struct Frame
     uint view;
     Instance* instances;
     Material* materials;
+    int sky; // six pictures of what the game draws behind everything, or -1
+    uint spare;
 };
 
 static const uint LAYER_WORLD = 1;
 static const uint LAYER_FAR = 2;
+static const uint LAYER_HELD = 4;
+static const uint LAYER_OWN = 8; // only for rays that do not come straight from the eye
 
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure scene;
 [[vk::binding(1, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> picture;
@@ -86,13 +102,25 @@ struct Surface
     float3 normal; // the one between its corners
     float2 uv;
     float second;
+    float4 paint;
     uint material;
     float texelSpread; // texture widths crossed by one unit of length along the surface
 };
 
+float3 toLight(float3 c)
+{
+    return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4));
+}
+
+float4 unpackPaint(uint packed)
+{
+    float4 c = float4(packed >> uint4(0, 8, 16, 24) & 0xff) / 255.0;
+    return float4(toLight(c.rgb), c.a);
+}
+
 Surface surfaceAt(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld)
 {
-    Instance m = frame->instances[instance];
+    Instance m = frame.instances[instance];
     Part p = m.parts[part];
     uint first = p.firstIndex + triangle * 3;
     Vertex a = m.vertices[m.indices[first]];
@@ -109,32 +137,70 @@ Surface surfaceAt(uint instance, uint part, uint triangle, float2 corner, float3
     float3 n = unpackDirection(a.normal) * w.x + unpackDirection(b.normal) * w.y + unpackDirection(c.normal) * w.z;
     // (instances are turned, moved and scaled evenly, so a normal goes the way a length does)
     s.normal = normalize(mul((float3x3)toWorld, n));
+    // Seen from behind, where that can be
+    if (dot(s.normal, s.flat) < 0)
+        s.normal = -s.normal;
     s.uv = a.uv * w.x + b.uv * w.y + c.uv * w.z;
     s.second = a.second * w.x + b.second * w.y + c.second * w.z;
+    s.paint = unpackPaint(a.paint) * w.x + unpackPaint(b.paint) * w.y + unpackPaint(c.paint) * w.z;
     s.material = m.material == OWN_MATERIAL ? p.material : m.material;
     float2 u = b.uv - a.uv, v = c.uv - a.uv;
     s.texelSpread = sqrt(abs(u.x * v.y - u.y * v.x) / max(area, 1e-20));
     return s;
 }
 
-// A material's texture where a ray as wide as `footprint` (in texture widths) meets it: colour without light, and alpha.
-float4 colorAt(Material m, float2 uv, float second, float footprint)
+// What a surface is where a ray meets it.
+struct Shown
 {
+    float3 color; // without light
+    float3 glow;
+    float alpha;
+};
+
+// A texture where a ray as wide as `footprint` (in texture widths) meets it.
+float4 texel(int number, float2 uv, float footprint, uint flags)
+{
+    Texture2D t = textures[NonUniformResourceIndex(number)];
+    uint width, height;
+    t.GetDimensions(width, height);
+    float level = log2(max(footprint * sqrt(float(width) * height), 1e-6));
+    bool2 clamped = bool2((flags & MATERIAL_CLAMPED_U) != 0, (flags & MATERIAL_CLAMPED_V) != 0);
+    // (half a texel away from the edge, nothing of the far side is mixed in)
+    float2 edge = min(0.5 * exp2(max(level, 0)) / float2(width, height), 0.5);
+    return t.SampleLevel(smooth, select(clamped, clamp(uv, edge, 1 - edge), uv), level);
+}
+
+// What a material's texture says where a ray as wide as `footprint` (in texture widths) meets it.
+Shown shownAt(Material m, Surface s, float footprint)
+{
+    float2 uv = s.uv;
+    float second = s.second;
     float4 color = 1;
     if (m.base >= 0)
-    {
-        Texture2D t = textures[NonUniformResourceIndex(m.base)];
-        uint width, height;
-        t.GetDimensions(width, height);
-        color = t.SampleLevel(smooth, uv, log2(max(footprint * sqrt(float(width) * height), 1e-6)));
-    }
+        color = texel(m.base, uv, footprint, m.flags);
     if (m.base2 >= 0 && second > 0)
-    {
-        Texture2D t = textures[NonUniformResourceIndex(m.base2)];
-        uint width, height;
-        t.GetDimensions(width, height);
-        float4 other = t.SampleLevel(smooth, uv, log2(max(footprint * sqrt(float(width) * height), 1e-6)));
-        color = lerp(color, other, second);
-    }
-    return color * float4(m.tint, m.alpha);
+        color = lerp(color, texel(m.base2, uv, footprint, m.flags), second);
+    float byAlpha = color.a * s.paint.a;
+    color.rgb *= s.paint.rgb;
+    Shown shown;
+    shown.color = color.rgb * max(m.tint + byAlpha * m.tintByAlpha, 0);
+    shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0);
+    shown.alpha = m.alpha * ((m.flags & MATERIAL_EVEN) != 0 ? s.paint.a : byAlpha);
+    return shown;
+}
+
+// The light from behind everything. The six pictures look along +x, +y, +z above and -x, -y, -z below; in each the next
+// axis goes right and the one after it up, with a texel to spare all round.
+float3 skyAt(float3 along)
+{
+    if (frame.sky < 0)
+        return 0;
+    float3 size = abs(along);
+    uint axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+    Texture2D t = textures[NonUniformResourceIndex(frame.sky)];
+    uint width, height;
+    t.GetDimensions(width, height);
+    float inner = 1 - 6.0 / width;
+    float2 at = float2(along[(axis + 1) % 3], -along[(axis + 2) % 3]) / size[axis] * inner * 0.5 + 0.5;
+    return t.SampleLevel(smooth, (at + float2(axis, along[axis] < 0 ? 1 : 0)) / float2(3, 2), 0).rgb;
 }

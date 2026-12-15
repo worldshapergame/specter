@@ -1,19 +1,21 @@
 diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
-index 96ae240f..4f05604d 100644
+index 96ae240f..4cb9a074 100644
 --- a/src/d3d9/d3d9.def
 +++ b/src/d3d9/d3d9.def
-@@ -28,3 +28,6 @@ EXPORTS
+@@ -28,3 +28,8 @@ EXPORTS
    
    Direct3DCreate9On12 @20
    Direct3DCreate9On12Ex @21
 +
 +  specter_set_vulkan_loader @40
 +  specter_record @41
++  specter_capture @42
++  specter_sample @43
 diff --git a/src/d3d9/d3d9_interop.cpp b/src/d3d9/d3d9_interop.cpp
-index 7594eb15..874c6be4 100644
+index 7594eb15..af0b2077 100644
 --- a/src/d3d9/d3d9_interop.cpp
 +++ b/src/d3d9/d3d9_interop.cpp
-@@ -253,6 +253,31 @@ namespace dxvk {
+@@ -253,6 +253,287 @@ namespace dxvk {
      m_lock = D3D9DeviceLock();
    }
  
@@ -31,6 +33,8 @@ index 7594eb15..874c6be4 100644
 +    if (unlikely(image == nullptr))
 +      return D3DERR_INVALIDCALL;
 +
++    pDevice->m_d3d9Interop.m_capturedSize = 0u;
++
 +    pDevice->EmitCs([
 +      cImage  = std::move(image),
 +      cRecord = record,
@@ -42,10 +46,264 @@ index 7594eb15..874c6be4 100644
 +    return D3D_OK;
 +  }
 +
++  HRESULT D3D9VkInteropDevice::SpecterCaptureDraw(
++          D3D9DeviceEx*         pDevice,
++    const SpecterCapture&       capture) {
++    D3D9DeviceLock lock = pDevice->LockDevice();
++    auto& self = pDevice->m_d3d9Interop;
++
++    if (unlikely(!pDevice->SupportsSWVP()))
++      return D3DERR_NOTAVAILABLE;
++
++    auto view = [&capture] (uint32_t i) -> Rc<DxvkImageView> {
++      auto texture = GetCommonTexture(capture.textures[i]);
++
++      if (!texture || texture->GetType() != D3DRTYPE_TEXTURE)
++        return nullptr;
++
++      return texture->GetSampleView(capture.linear & (1u << i));
++    };
++
++    // Textures alone, with nothing drawn
++    if (!capture.vertexCount) {
++      pDevice->EmitCs([cTextures = std::array<Rc<DxvkImageView>, 2>{ view(0u), view(1u) }] (DxvkContext* ctx) {
++        ctx->captureForeign(SpecterDraw(), 0u, 0u, DxvkBufferSlice(), { }, cTextures);
++      });
++
++      return D3D_OK;
++    }
++
++    if (unlikely(pDevice->m_state.vertexDecl == nullptr))
++      return D3DERR_INVALIDCALL;
++
++    // What is kept of each vertex: 32 bytes
++    constexpr VkDeviceSize VertexSize = 32u;
++    bool painted = capture.paint != ~0u;
++
++    auto usage = [] (uint32_t output) { return BYTE(output >> 8u); };
++    auto number = [] (uint32_t output) { return BYTE(output); };
++
++    D3D9CompactVertexElements elements;
++
++    elements.emplace_back(D3DVERTEXELEMENT9 { 0, 0,
++      D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 });
++    elements.emplace_back(D3DVERTEXELEMENT9 { 0, 16,
++      D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, usage(capture.place), number(capture.place) });
++    elements.emplace_back(D3DVERTEXELEMENT9 { 0, 24, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT,
++      painted ? usage(capture.paint) : BYTE(D3DDECLUSAGE_COLOR), painted ? number(capture.paint) : BYTE(0) });
++    elements.emplace_back(D3DVERTEXELEMENT9 { 0, 28,
++      D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 1 });
++
++    // A buffer keeps every view ever made of it, so it is let go now and then
++    constexpr VkDeviceSize SmallestBuffer = 16u << 20;
++    constexpr uint32_t MostViews = 1u << 16;
++
++    VkDeviceSize size = align(capture.vertexCount * VertexSize, 256u);
++    bool full = self.m_captured == nullptr || self.m_capturedSize + size > self.m_captured->info().size;
++
++    if (full || (self.m_capturedViews >= MostViews && !self.m_capturedSize)) {
++      DxvkBufferCreateInfo info = { };
++      info.size = SmallestBuffer;
++
++      while (info.size < 2u * (self.m_capturedSize + size))
++        info.size *= 2u;
++
++      info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
++      info.stages = VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
++      info.access = VK_ACCESS_SHADER_WRITE_BIT;
++      info.debugName = "Specter's captured vertices";
++
++      // (draws captured before hold on to the old one)
++      self.m_captured = pDevice->GetDXVKDevice()->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      self.m_capturedSize = 0u;
++      self.m_capturedViews = 0u;
++    }
++
++    DxvkBufferSlice outputs(self.m_captured, self.m_capturedSize, capture.vertexCount * VertexSize);
++    self.m_capturedSize += size;
++    self.m_capturedViews += 1u;
++
++    std::array<SpecterInput, 2> inputs = { };
++
++    for (const auto& element : pDevice->m_state.vertexDecl->GetElements()) {
++      if (element.UsageIndex)
++        continue;
++
++      SpecterInput input = { };
++      input.used = true;
++      input.stream = element.Stream;
++      input.offset = element.Offset;
++      input.type = element.Type;
++
++      if (element.Usage == D3DDECLUSAGE_POSITION)
++        inputs[0] = input;
++
++      if (element.Usage == D3DDECLUSAGE_NORMAL)
++        inputs[1] = input;
++    }
++
++    bool dynamicVBOs = false;
++    bool dynamicIBO = false;
++    uint32_t firstVertex = capture.firstVertex;
++    uint32_t firstIndex = capture.firstIndex;
++    int32_t baseVertex = capture.baseVertex;
++
++    pDevice->UploadPerDrawData(firstVertex, capture.vertexCount, firstIndex,
++      capture.indexCount, baseVertex, &dynamicVBOs, &dynamicIBO);
++    pDevice->PrepareDraw(D3DPT_FORCE_DWORD, !dynamicVBOs, capture.indexCount && !dynamicIBO);
++
++    // (preparing the draw has brought the textures up to date, where the pixel shader reads them)
++    std::array<Rc<DxvkImageView>, 2> textures = { view(0u), view(1u) };
++
++    SpecterDraw draw = { };
++    draw.vertexCount = capture.vertexCount;
++    draw.indexCount = capture.indexCount;
++    draw.lowest = capture.indexCount ? capture.firstVertex : 0u;
++    draw.painted = painted;
++
++    pDevice->EmitCs([pDevice,
++      cElements   = std::move(elements),
++      cDraw       = draw,
++      cFirst      = firstVertex + uint32_t(baseVertex),
++      cFirstIndex = firstIndex,
++      cOutputs    = std::move(outputs),
++      cInputs     = inputs,
++      cTextures   = std::move(textures)
++    ] (DxvkContext* ctx) mutable {
++      DxvkBufferViewKey viewKey = { };
++      viewKey.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++      viewKey.offset = cOutputs.offset();
++      viewKey.size = cOutputs.length();
++
++      uint32_t slot = D3D9ShaderResourceMapping::getSwvpBufferIndex();
++      D3D9SwvpShaderArgs args = { };
++
++      ctx->bindShader<VK_SHADER_STAGE_FRAGMENT_BIT>(nullptr);
++      ctx->bindShader<VK_SHADER_STAGE_GEOMETRY_BIT>(pDevice->m_swvpEmulator.GetShaderModule(pDevice, std::move(cElements)));
++      ctx->bindResourceBufferView(VK_SHADER_STAGE_GEOMETRY_BIT, slot, cOutputs.buffer()->createView(viewKey));
++      ctx->pushData(VK_SHADER_STAGE_GEOMETRY_BIT, 0u, sizeof(args), &args);
++      ctx->captureForeign(cDraw, cFirst, cFirstIndex, cOutputs, cInputs, cTextures);
++      ctx->bindResourceBufferView(VK_SHADER_STAGE_GEOMETRY_BIT, slot, nullptr);
++      ctx->bindShader<VK_SHADER_STAGE_GEOMETRY_BIT>(nullptr);
++    });
++
++    // The pixel shader goes back to what it was
++    if (pDevice->m_state.pixelShader != nullptr) {
++      pDevice->BindShader<D3D9ShaderType::PixelShader>(
++        GetCommonShader(pDevice->m_state.pixelShader));
++    } else {
++      pDevice->m_dirty.set(D3D9DeviceDirtyFlag::FFPixelShader);
++      pDevice->BindFFUbershader<D3D9ShaderType::PixelShader>();
++    }
++
++    return D3D_OK;
++  }
++
++  void D3D9VkInteropDevice::SpecterForget(
++          D3D9DeviceEx*         pDevice) {
++    D3D9DeviceLock lock = pDevice->LockDevice();
++    pDevice->m_d3d9Interop.m_capturedSize = 0u;
++
++    pDevice->EmitCs([] (DxvkContext* ctx) {
++      ctx->forgetForeign();
++    });
++  }
++
++  uint32_t D3D9VkInteropDevice::SpecterSample(
++          D3D9DeviceEx*         pDevice,
++    const SpecterCapture&       capture,
++          uint32_t              count,
++          SpecterCorner*        corners) {
++    D3D9DeviceLock lock = pDevice->LockDevice();
++    const auto& state = pDevice->m_state;
++
++    if (state.vertexDecl == nullptr)
++      return 0u;
++
++    const D3DVERTEXELEMENT9* position = nullptr;
++    const D3DVERTEXELEMENT9* uv = nullptr;
++
++    for (const auto& element : state.vertexDecl->GetElements()) {
++      if (element.Usage == D3DDECLUSAGE_POSITION && !element.UsageIndex)
++        position = &element;
++
++      if (element.Usage == D3DDECLUSAGE_TEXCOORD && !element.UsageIndex)
++        uv = &element;
++    }
++
++    auto isFloat = [] (const D3DVERTEXELEMENT9* element, BYTE first) {
++      return element && element->Type >= first && element->Type <= D3DDECLTYPE_FLOAT4;
++    };
++
++    if (!isFloat(position, D3DDECLTYPE_FLOAT3) || !isFloat(uv, D3DDECLTYPE_FLOAT2) || uv->Stream != position->Stream)
++      return 0u;
++
++    const auto& vbo = state.vertexBuffers[position->Stream];
++
++    if (vbo.vertexBuffer == nullptr)
++      return 0u;
++
++    // Memory the CPU reads slowly is only ever given to what changes all the time
++    const auto* vertices = vbo.vertexBuffer->GetCommonBuffer();
++
++    if ((vertices->Desc()->Usage & D3DUSAGE_DYNAMIC) || vertices->NeedsReadback() || vertices->GetMappedSlice() == nullptr)
++      return 0u;
++
++    const auto* vertexData = static_cast<const char*>(vertices->GetMappedSlice()->mapPtr());
++    const char* indexData = nullptr;
++    uint32_t total = capture.vertexCount;
++    uint32_t indexSize = 0u;
++
++    if (capture.indexCount) {
++      if (state.indices == nullptr)
++        return 0u;
++
++      const auto* indices = state.indices->GetCommonBuffer();
++      indexSize = indices->Desc()->Format == D3D9Format::INDEX16 ? 2u : 4u;
++
++      if (indices->GetMappedSlice() == nullptr
++       || (uint64_t(capture.firstIndex) + capture.indexCount) * indexSize > indices->Desc()->Size)
++        return 0u;
++
++      indexData = static_cast<const char*>(indices->GetMappedSlice()->mapPtr());
++      total = capture.indexCount;
++
++      if (!indexData)
++        return 0u;
++    }
++
++    if (!vertexData || !total)
++      return 0u;
++
++    for (uint32_t i = 0u; i < count; i++) {
++      uint32_t at = count > 1u ? uint32_t(uint64_t(total - 1u) * i / (count - 1u)) : 0u;
++      int64_t vertex = int64_t(capture.firstVertex) + at;
++
++      if (indexData) {
++        const char* index = indexData + (size_t(capture.firstIndex) + at) * indexSize;
++        uint32_t value = 0u;
++        std::memcpy(&value, index, indexSize);
++        vertex = int64_t(capture.baseVertex) + value;
++      }
++
++      int64_t offset = vbo.offset + vertex * vbo.stride;
++
++      uint32_t needed = std::max(position->Offset + sizeof(corners[i].position), uv->Offset + sizeof(corners[i].uv));
++
++      if (vertex < 0 || uint64_t(offset) + needed > vertices->Desc()->Size)
++        return 0u;
++
++      std::memcpy(corners[i].position, vertexData + offset + position->Offset, sizeof(corners[i].position));
++      std::memcpy(corners[i].uv, vertexData + offset + uv->Offset, sizeof(corners[i].uv));
++    }
++
++    return count;
++  }
++
    static Rc<DxvkPagedResource> GetDxvkResource(IDirect3DResource9 *pResource) {
      switch (pResource->GetType()) {
        case D3DRTYPE_SURFACE:       return static_cast<D3D9Surface*>     (pResource)->GetCommonTexture()->GetImage();
-@@ -398,3 +423,16 @@ namespace dxvk {
+@@ -398,3 +679,46 @@ namespace dxvk {
    }
  
  }
@@ -62,21 +320,70 @@ index 7594eb15..874c6be4 100644
 +  return dxvk::D3D9VkInteropDevice::SpecterRecord(
 +    static_cast<dxvk::D3D9DeviceEx*>(pDevice), pSurface, record, data);
 +}
++
++// Specter: see DxvkContext::captureForeign. \c pDevice is this DLL's own device. Without a draw, those captured so far
++// are let go.
++extern "C" __declspec(dllexport) HRESULT __stdcall specter_capture(
++        IDirect3DDevice9*         pDevice,
++  const SpecterCapture*           pCapture) {
++  if (!pDevice)
++    return D3DERR_INVALIDCALL;
++
++  if (!pCapture) {
++    dxvk::D3D9VkInteropDevice::SpecterForget(static_cast<dxvk::D3D9DeviceEx*>(pDevice));
++    return D3D_OK;
++  }
++
++  return dxvk::D3D9VkInteropDevice::SpecterCaptureDraw(
++    static_cast<dxvk::D3D9DeviceEx*>(pDevice), *pCapture);
++}
++
++// Specter: see D3D9VkInteropDevice::SpecterSample. \c pDevice is this DLL's own device.
++extern "C" __declspec(dllexport) uint32_t __stdcall specter_sample(
++        IDirect3DDevice9*         pDevice,
++  const SpecterCapture*           pCapture,
++        uint32_t                  count,
++        SpecterCorner*            pCorners) {
++  if (!pDevice || !pCapture || !pCorners)
++    return 0u;
++
++  return dxvk::D3D9VkInteropDevice::SpecterSample(
++    static_cast<dxvk::D3D9DeviceEx*>(pDevice), *pCapture, count, pCorners);
++}
 diff --git a/src/d3d9/d3d9_interop.h b/src/d3d9/d3d9_interop.h
-index 9909893f..ee894825 100644
+index 9909893f..6773006e 100644
 --- a/src/d3d9/d3d9_interop.h
 +++ b/src/d3d9/d3d9_interop.h
-@@ -6,6 +6,9 @@
+@@ -6,6 +6,28 @@
  
  #include "../util/sync/sync_scoped.h"
  
-+/// Specter: as in dxvk_context.h
-+using PFN_specterRecord = VkCommandBuffer (__stdcall *)(VkImage image, void* data);
++#include "../dxvk/dxvk_buffer.h"
++#include "../dxvk/dxvk_specter.h"
++
++/// Specter: a draw the game is about to make. Matches \c Wanted in Specter's capture-d3d9.
++struct SpecterCapture {
++  uint32_t                firstVertex = 0u; ///< With indices: the lowest of them
++  uint32_t                vertexCount = 0u;
++  int32_t                 baseVertex = 0;
++  uint32_t                firstIndex = 0u;
++  uint32_t                indexCount = 0u;  ///< 0: the vertices are drawn in order
++  uint32_t                linear = 0u;      ///< A bit for each texture to be read as colours on the screen's curve
++  uint32_t                place = 0u;       ///< Output to keep as the place on the texture: usage << 8 | its number
++  uint32_t                paint = 0u;       ///< And as the colour; ~0u: none
++  IDirect3DBaseTexture9*  textures[2] = { };
++};
++
++/// Specter: where a vertex is, and its place on the first texture. Matches \c Corner in specter-core.
++struct SpecterCorner {
++  float position[3] = { };
++  float uv[2] = { };
++};
 +
  namespace dxvk {
  
    class D3D9InterfaceEx;
-@@ -87,6 +90,13 @@ namespace dxvk {
+@@ -87,6 +109,30 @@ namespace dxvk {
  
    public:
  
@@ -87,9 +394,38 @@ index 9909893f..ee894825 100644
 +            PFN_specterRecord     record,
 +            void*                 data);
 +
++    /// Specter: see DxvkContext::captureForeign
++    static HRESULT SpecterCaptureDraw(
++            D3D9DeviceEx*         pDevice,
++      const SpecterCapture&       capture);
++
++    /// Specter: lets go of the draws captured so far
++    static void SpecterForget(
++            D3D9DeviceEx*         pDevice);
++
++    /// Specter: reads some of a draw's vertices as the game wrote them, from its first to its last. Gives how many
++    /// there are: none where the vertices change all the time, or are not plain numbers.
++    static uint32_t SpecterSample(
++            D3D9DeviceEx*         pDevice,
++      const SpecterCapture&       capture,
++            uint32_t              count,
++            SpecterCorner*        corners);
++
      D3D9VkInteropDevice(
              D3D9DeviceEx*         pInterface);
  
+@@ -144,6 +190,11 @@ namespace dxvk {
+     D3D9DeviceEx*  m_device;
+     D3D9DeviceLock m_lock;
+ 
++    /// Specter: where captured vertices go, emptied with each recording
++    Rc<DxvkBuffer> m_captured;
++    VkDeviceSize   m_capturedSize = 0u;
++    uint32_t       m_capturedViews = 0u;
++
+   };
+ 
+   class D3D9VkExtInterface final : public ID3D9VkExtInterface {
 diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
 index 585d1c15..27c7ace4 100644
 --- a/src/dxvk/dxvk_cmdlist.h
@@ -111,10 +447,10 @@ index 585d1c15..27c7ace4 100644
      
      DxvkDevice*               m_device;
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index 28741ead..f402e566 100644
+index 28741ead..7d3d2726 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
-@@ -173,6 +173,48 @@ namespace dxvk {
+@@ -173,6 +173,146 @@ namespace dxvk {
    }
  
    
@@ -122,6 +458,13 @@ index 28741ead..f402e566 100644
 +    const Rc<DxvkImage>&      image,
 +          PFN_specterRecord   record,
 +          void*               data) {
++    // The foreign commands read textures in the layout they have when nothing is drawn to them
++    endCurrentPass(true);
++
++    restoreImageLayouts([] (DxvkImage& image) {
++      return true;
++    }, false);
++
 +    endCurrentCommands();
 +
 +    // One barrier that is always right, since the foreign commands may touch anything
@@ -146,10 +489,14 @@ index 28741ead..f402e566 100644
 +    m_trackingId += 1u;
 +    m_cmd->next();
 +
-+    if (VkCommandBuffer cmdBuffer = record(image->handle(), data))
++    VkCommandBuffer cmdBuffer = record(image->handle(),
++      m_foreignDraws.data(), m_foreignDraws.size(), data);
++
++    if (cmdBuffer)
 +      m_cmd->executeForeign(cmdBuffer);
 +
 +    beginCurrentCommands();
++    forgetForeign();
 +
 +    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 +    barrier.newLayout = image->info().layout;
@@ -160,24 +507,110 @@ index 28741ead..f402e566 100644
 +  }
 +
 +
++  void DxvkContext::captureForeign(
++          SpecterDraw         draw,
++          uint32_t            first,
++          uint32_t            firstIndex,
++    const DxvkBufferSlice&    outputs,
++    const std::array<SpecterInput, 2>& inputs,
++    const std::array<Rc<DxvkImageView>, 2>& textures) {
++    if (draw.vertexCount) {
++      VkDrawIndirectCommand points = { };
++      points.vertexCount = draw.vertexCount;
++      points.instanceCount = 1u;
++      points.firstVertex = first;
++      this->draw(1u, &points);
++    }
++
++    auto keep = [this] (const DxvkBufferSlice& slice) {
++      auto memory = slice.buffer()->storage();
++
++      if (m_foreignMemory.empty() || m_foreignMemory.back() != memory)
++        m_foreignMemory.push_back(std::move(memory));
++    };
++
++    if (outputs.defined()) {
++      keep(outputs);
++      draw.outputs = outputs.getSliceInfo().gpuAddress;
++    }
++
++    // Never beyond what is bound: an address has no bounds of its own
++    auto find = [&] (const SpecterInput& input, VkDeviceAddress& address, uint32_t& stride, uint32_t& type) {
++      const auto& slice = m_state.vi.vertexBuffers[input.stream];
++      uint32_t step = m_state.vi.vertexStrides[input.stream];
++      VkDeviceSize start = VkDeviceSize(first) * step + input.offset;
++
++      if (!input.used || !step || !slice.defined()
++       || start + VkDeviceSize(draw.vertexCount) * step > slice.length() + input.offset)
++        return;
++
++      keep(slice);
++      address = slice.getSliceInfo().gpuAddress + start;
++      stride = step;
++      type = input.type;
++    };
++
++    find(inputs[0], draw.positions, draw.positionStride, draw.positionType);
++    find(inputs[1], draw.normals, draw.normalStride, draw.normalType);
++
++    if (draw.indexCount) {
++      const auto& slice = m_state.vi.indexBuffer;
++      draw.indexSize = m_state.vi.indexType == VK_INDEX_TYPE_UINT16 ? 2u : 4u;
++
++      // (the caller counts the draws, so one that cannot be read is handed on with nothing in it)
++      if (!slice.defined() || (VkDeviceSize(firstIndex) + draw.indexCount) * draw.indexSize > slice.length()) {
++        draw.vertexCount = 0u;
++      } else {
++        keep(slice);
++        draw.indices = slice.getSliceInfo().gpuAddress + VkDeviceSize(firstIndex) * draw.indexSize;
++      }
++    }
++
++    for (uint32_t i = 0u; i < 2u; i++) {
++      if (textures[i] == nullptr)
++        continue;
++
++      draw.textures[i] = textures[i]->handle();
++      draw.layouts[i] = textures[i]->getLayout();
++
++      if (m_foreignImages.empty() || m_foreignImages.back().ptr() != textures[i]->image())
++        m_foreignImages.push_back(textures[i]->image());
++    }
++
++    m_foreignDraws.push_back(draw);
++  }
++
++
++  void DxvkContext::forgetForeign() {
++    for (auto& memory : m_foreignMemory)
++      m_cmd->track(std::move(memory));
++
++    for (auto& texture : m_foreignImages)
++      m_cmd->track(std::move(texture), DxvkAccess::Read);
++
++    m_foreignDraws.clear();
++    m_foreignMemory.clear();
++    m_foreignImages.clear();
++  }
++
++
    void DxvkContext::beginQuery(const Rc<DxvkQuery>& query) {
      m_queryManager.enableQuery(m_cmd, query);
    }
 diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
-index df247b96..5a67483d 100644
+index df247b96..cdd0f6b8 100644
 --- a/src/dxvk/dxvk_context.h
 +++ b/src/dxvk/dxvk_context.h
-@@ -11,6 +11,9 @@
+@@ -11,6 +11,8 @@
  #include "dxvk_queue.h"
  #include "dxvk_util.h"
  
-+/// Specter: hands over a finished command buffer, or null. While it runs the picture is in VK_IMAGE_LAYOUT_GENERAL.
-+using PFN_specterRecord = VkCommandBuffer (__stdcall *)(VkImage image, void* data);
++#include "dxvk_specter.h"
 +
  namespace dxvk {
  
    /**
-@@ -97,6 +100,18 @@ namespace dxvk {
+@@ -97,6 +99,41 @@ namespace dxvk {
       */
      Rc<DxvkCommandList> beginExternalRendering();
  
@@ -193,9 +626,90 @@ index df247b96..5a67483d 100644
 +            PFN_specterRecord   record,
 +            void*               data);
 +
++    /**
++     * \brief Specter: draws points through the vertex shader alone, keeping what it puts out
++     *
++     * The rest of \c draw is filled in from what is bound: the geometry shader that writes
++     * the points, the buffer it writes to, the game's vertices and its indices.
++     * \param [in] draw What the caller knows of the draw
++     * \param [in] first The first vertex
++     * \param [in] firstIndex The first index
++     * \param [in] outputs The bound output buffer's part for this draw
++     * \param [in] inputs Where in a vertex the position and the normal are
++     * \param [in] textures What the draw shows
++     */
++    void captureForeign(
++            SpecterDraw         draw,
++            uint32_t            first,
++            uint32_t            firstIndex,
++      const DxvkBufferSlice&    outputs,
++      const std::array<SpecterInput, 2>& inputs,
++      const std::array<Rc<DxvkImageView>, 2>& textures);
++
++    /// Specter: lets go of the draws captured so far
++    void forgetForeign();
++
      /**
       * \brief Begins generating query data
       * \param [in] query The query to end
+@@ -1377,6 +1414,11 @@ namespace dxvk {
+ 
+     std::vector<Rc<DxvkImage>> m_nonDefaultLayoutImages;
+ 
++    /// Specter: draws captured since the last foreign commands, and all they point at
++    std::vector<SpecterDraw>                m_foreignDraws;
++    std::vector<Rc<DxvkResourceAllocation>> m_foreignMemory;
++    std::vector<Rc<DxvkImage>>              m_foreignImages;
++
+     DxvkDescriptorCopyWorker m_descriptorWorker;
+ 
+     DxvkImplicitResolveTracker  m_implicitResolves;
+diff --git a/src/dxvk/dxvk_specter.h b/src/dxvk/dxvk_specter.h
+new file mode 100644
+index 00000000..415c4c83
+--- /dev/null
++++ b/src/dxvk/dxvk_specter.h
+@@ -0,0 +1,40 @@
++#pragma once
++
++#include "dxvk_include.h"
++
++/// Specter: a draw whose vertices were captured as its vertex shader left them, and where the rest of what it draws
++/// lies. Matches \c Captured in specter-render.
++struct SpecterDraw {
++  VkDeviceAddress outputs = 0u;   ///< 32 bytes each: place in the picture, texture coordinate, two colours
++  VkDeviceAddress indices = 0u;   ///< The game's own; 0 if the vertices are drawn in order
++  VkDeviceAddress positions = 0u; ///< The game's own, of the first captured vertex; 0 if there are none
++  VkDeviceAddress normals = 0u;
++  uint32_t vertexCount = 0u;
++  uint32_t indexCount = 0u;
++  uint32_t indexSize = 0u;
++  uint32_t lowest = 0u;           ///< The index of the first captured vertex
++  uint32_t positionStride = 0u;
++  uint32_t positionType = 0u;     ///< D3DDECLTYPE
++  uint32_t normalStride = 0u;
++  uint32_t normalType = 0u;
++  uint32_t painted = 0u;          ///< The game gives each vertex a colour
++  uint32_t spare = 0u;
++  VkImageView textures[2] = { };
++  VkImageLayout layouts[2] = { };
++};
++
++/// Specter: hands over a finished command buffer, or null. While it runs the picture is in VK_IMAGE_LAYOUT_GENERAL, and
++/// what the draws captured since the last time point at can be read.
++using PFN_specterRecord = VkCommandBuffer (__stdcall *)(
++        VkImage       image,
++  const SpecterDraw*  draws,
++        uint32_t      drawCount,
++        void*         data);
++
++/// Specter: one element of a vertex
++struct SpecterInput {
++  bool     used = false;
++  uint32_t stream = 0u;
++  uint32_t offset = 0u;
++  uint32_t type = 0u;
++};
 diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
 index a9d8ffb9..d6d83920 100644
 --- a/src/vulkan/vulkan_loader.cpp

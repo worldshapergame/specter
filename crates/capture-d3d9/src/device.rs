@@ -1,8 +1,11 @@
 //! What Specter sees of the game's Direct3D 9 device.
 
-use crate::live::Live;
-use crate::{E_FAIL, trace, vtable};
+use crate::catch::Call;
+use crate::com::Viewport;
+use crate::live::{Live, Stretch};
+use crate::{E_FAIL, trace};
 use specter_core::say;
+use specter_core::vtable;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -106,7 +109,23 @@ fn look<T>(device: *mut c_void, look: impl FnOnce(&mut Live) -> T) -> Option<T> 
     seen.ok().flatten()
 }
 
-/// Stand-ins that let Specter look at a call before DXVK gets it.
+/// What becomes of a call of the game's that was looked at.
+trait Verdict {
+    /// It goes no further.
+    fn ends_here(self) -> bool;
+}
+impl Verdict for () {
+    fn ends_here(self) -> bool {
+        false
+    }
+}
+impl Verdict for bool {
+    fn ends_here(self) -> bool {
+        self
+    }
+}
+
+/// Stand-ins that let Specter look at a call before DXVK gets it, or take it out where the look comes to `true`.
 macro_rules! seen {
     ($($slot:literal $name:ident($($arg:ident: $type:ty),*) |$live:ident| $look:expr;)+) => {
         $(mod $name {
@@ -114,7 +133,9 @@ macro_rules! seen {
             pub type Function = unsafe extern "system" fn(*mut c_void, $($type),*) -> i32;
             pub static REAL: OnceLock<Function> = OnceLock::new();
             pub unsafe extern "system" fn call(device: *mut c_void, $($arg: $type),*) -> i32 {
-                look(device, |$live| $look);
+                if look(device, |$live| $look).is_some_and(Verdict::ends_here) {
+                    return 0;
+                }
                 match REAL.get() {
                     // SAFETY: the game's own arguments, handed on.
                     Some(real) => unsafe { real(device, $($arg),*) },
@@ -135,17 +156,12 @@ macro_rules! seen {
     };
 }
 
-/// `D3DVIEWPORT9`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Viewport {
-    area: [u32; 4],
-    depth: [f32; 2],
-}
-
 seen! {
-    34 stretch_rect(from: *mut c_void, a: *const c_void, to: *mut c_void, b: *const c_void, filter: u32)
-        |live| live.copy(from, to);
+    32 get_render_target_data(from: *mut c_void, to: *mut c_void)
+        |live| live.read(from);
+    34 stretch_rect(from: *mut c_void, a: *const [i32; 4], to: *mut c_void, b: *const [i32; 4], filter: u32)
+        // SAFETY: both areas are null or the game's.
+        |live| live.copy(from, to, unsafe { Stretch { from: a.as_ref().copied(), to: b.as_ref().copied(), filter } });
     37 set_render_target(index: u32, surface: *mut c_void)
         |live| live.render_target(index, surface);
     47 set_viewport(to: *const Viewport)
@@ -155,20 +171,74 @@ seen! {
         |live| live.render_state(state, value);
     65 set_texture(stage: u32, texture: *mut c_void)
         |live| live.texture(stage, texture);
+    69 set_sampler_state(sampler: u32, state: u32, value: u32)
+        |live| live.sampler_state(sampler, state, value);
     81 draw_primitive(kind: u32, first: u32, count: u32)
-        |live| live.draw();
+        |live| live.draw(Some(Call { kind, count, base: 0, lowest: first, vertices: 0, first_index: 0 }));
     82 draw_indexed_primitive(kind: u32, base: i32, lowest: u32, vertices: u32, first: u32, count: u32)
-        |live| live.draw();
+        |live| live.draw(Some(Call { kind, count, base, lowest, vertices, first_index: first }));
     83 draw_primitive_up(kind: u32, count: u32, vertices: *const c_void, stride: u32)
-        |live| live.draw();
+        |live| live.draw(None);
     84 draw_indexed_primitive_up(
         kind: u32, lowest: u32, vertices: u32, count: u32, indices: *const c_void, format: u32, from: *const c_void,
         stride: u32
     )
-        |live| live.draw();
+        |live| live.draw(None);
     94 set_vertex_shader_constant_f(first: u32, values: *const [f32; 4], count: u32)
         // SAFETY: that many rows, by the game's word.
         |live| if !values.is_null() { unsafe { live.constants(first, values, count) } };
+    92 set_vertex_shader(shader: *mut c_void)
+        |live| live.vertex_shader(shader);
+    107 set_pixel_shader(shader: *mut c_void)
+        |live| live.pixel_shader(shader);
+    109 set_pixel_shader_constant_f(first: u32, values: *const [f32; 4], count: u32)
+        // SAFETY: that many rows, by the game's word.
+        |live| if !values.is_null() { unsafe { live.pixel_constants(first, values, count) } };
+    100 set_stream_source(number: u32, buffer: *mut c_void, offset: u32, stride: u32)
+        |live| live.stream(number, buffer, offset, stride);
+    104 set_indices(buffer: *mut c_void)
+        |live| live.indices(buffer);
+}
+
+type CreateShader = unsafe extern "system" fn(*mut c_void, *const u32, *mut *mut c_void) -> i32;
+static CREATE_VERTEX_SHADER: OnceLock<CreateShader> = OnceLock::new();
+static CREATE_PIXEL_SHADER: OnceLock<CreateShader> = OnceLock::new();
+
+unsafe extern "system" fn create_vertex_shader(
+    device: *mut c_void,
+    code: *const u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: the game's own arguments, handed on.
+    unsafe { create_shader(&CREATE_VERTEX_SHADER, device, code, out) }
+}
+
+unsafe extern "system" fn create_pixel_shader(
+    device: *mut c_void,
+    code: *const u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: the game's own arguments, handed on.
+    unsafe { create_shader(&CREATE_PIXEL_SHADER, device, code, out) }
+}
+
+/// # Safety
+/// The arguments are the game's own, for `real`.
+unsafe fn create_shader(
+    real: &OnceLock<CreateShader>,
+    device: *mut c_void,
+    code: *const u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    let Some(real) = real.get() else { return E_FAIL };
+    // SAFETY: by the caller's word; after a call that succeeded, `code` is a whole shader and `out` holds it.
+    unsafe {
+        let result = real(device, code, out);
+        if result >= 0 && !out.is_null() && !code.is_null() {
+            look(device, |live| live.made_shader(*out, code));
+        }
+        result
+    }
 }
 
 /// Watches an IDirect3D9 for the devices made with it.
@@ -251,6 +321,8 @@ unsafe fn made(result: i32, parameters: *const PresentParameters, out: *mut *mut
         // DXVK's one device class has the Ex functions whichever way it was made
         stand_in!(device, DEVICE_PRESENT_EX, PRESENT_EX, PresentEx, present_ex);
         watch_calls(device);
+        stand_in!(device, 91, CREATE_VERTEX_SHADER, CreateShader, create_vertex_shader);
+        stand_in!(device, 106, CREATE_PIXEL_SHADER, CreateShader, create_pixel_shader);
         trace::watch(device);
         if let Some(p) = parameters.as_ref() {
             say!(

@@ -34,6 +34,12 @@ fn load() -> Option<Library> {
         // SAFETY: Rust sets it through SetEnvironmentVariableW, which Windows guards itself.
         unsafe { std::env::set_var("DXVK_LOG_PATH", home::dir()) };
     }
+    // Specter reads the game's textures through views, which DXVK makes none of in its other way of handing them over;
+    // and keeps some of those for longer than a frame, so they must not move to another place in memory meanwhile
+    let mut config = std::env::var("DXVK_CONFIG").unwrap_or_default();
+    config.push_str(";dxvk.enableDescriptorHeap=False;dxvk.enableMemoryDefrag=False");
+    // SAFETY: as above.
+    unsafe { std::env::set_var("DXVK_CONFIG", config.trim_start_matches(';')) };
     let path = home::dir().join(FILE);
     // SAFETY: `path` is a zero-ended wide string; the setter has the signature DXVK's patch gives it.
     unsafe {

@@ -162,7 +162,6 @@ fn all<T>(data: &[u8], size: usize, read: impl Fn(Bytes) -> Result<T>) -> Result
 
 struct Face {
     plane: usize,
-    flipped: bool,
     first_edge: usize,
     edges: usize,
     texinfo: i16,
@@ -239,10 +238,10 @@ impl Build {
             .collect()
     }
 
-    /// The side a face is seen from.
+    /// The side a face is seen from: its own plane's. (The byte after it says how that lies to the plane that cuts the
+    /// map there.)
     fn facing(&self, face: &Face) -> Option<[f32; 3]> {
-        let normal = self.planes.get(face.plane)?.0;
-        Some(if face.flipped { normal.map(|x| -x) } else { normal })
+        Some(self.planes.get(face.plane)?.0)
     }
 
     /// Adds the face's triangles to the part of its material; `normal_at` is its place in the list of normals.
@@ -425,7 +424,6 @@ pub fn read(file: &[u8]) -> Result<Map> {
     let faces = all(&faces, 56, |r| {
         Ok(Face {
             plane: r.u16(0)? as usize,
-            flipped: r.u8(2)? != 0,
             first_edge: r.index(4)?,
             edges: r.i16(8)?.max(0) as usize,
             texinfo: r.i16(10)?,

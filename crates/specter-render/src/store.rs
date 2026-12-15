@@ -1,7 +1,7 @@
 //! What every frame shares: the lists of textures and materials, and the scenes that stand still. Loading fills it on a
 //! thread of its own while frames are drawn.
 
-use crate::geometry::{self, Geometry, OWN_MATERIAL, PartMaterial, Placed};
+use crate::geometry::{self, Geometry, PartMaterial, Placed};
 use crate::gpu::{Buffer, Gpu, Held, Image};
 use crate::{Error, Result, textures};
 use ash::vk;
@@ -17,10 +17,58 @@ use std::sync::{Mutex, MutexGuard};
 pub struct GpuMaterial {
     tint: [f32; 3],
     alpha: f32,
+    glow: [f32; 3],
+    cutout: f32,
     base: i32,
     base2: i32,
     flags: u32,
-    cutout: f32,
+    /// How far into what begins at this surface half of the light gets.
+    half: f32,
+    /// What the two above have more where the texture's alpha is full.
+    tint_by_alpha: [f32; 3],
+    spare: u32,
+    glow_by_alpha: [f32; 3],
+    spare_too: u32,
+}
+
+/// A texture of the game's, and the layout it is in.
+pub type Shown = (vk::ImageView, vk::ImageLayout);
+
+/// What a surface does with its texture, as far as the game's own shader says.
+#[derive(Debug, Clone, Copy)]
+pub struct Finish {
+    /// Its share of the light that falls on it, over the texture's colour; all of these as light, not on a curve.
+    pub tint: [f32; 3],
+    /// The light it gives itself, over the texture's colour.
+    pub glow: [f32; 3],
+    /// How much more of both there is where the texture's alpha is full; less than nothing: how much less.
+    pub tint_by_alpha: [f32; 3],
+    pub glow_by_alpha: [f32; 3],
+    pub alpha: f32,
+    /// The texture's alpha does not say how solid it is.
+    pub even: bool,
+    /// Across and down, the texture's edge goes on for ever instead of the texture starting again.
+    pub clamped: [bool; 2],
+    /// The colours of its vertices are light, not on the screen's curve.
+    pub linear_paint: bool,
+    /// It shows what it reflects, and the game has drawn a picture of that.
+    pub mirror: bool,
+}
+
+impl Default for Finish {
+    fn default() -> Self {
+        Finish {
+            tint: [1.0; 3],
+            glow: [0.0; 3],
+            tint_by_alpha: [0.0; 3],
+            glow_by_alpha: [0.0; 3],
+            alpha: 1.0,
+            even: false,
+            clamped: [false; 2],
+            linear_paint: false,
+            mirror: false,
+        }
+    }
 }
 
 mod flag {
@@ -28,8 +76,14 @@ mod flag {
     pub const CUTOUT: u32 = 2;
     pub const ALPHA: u32 = 4;
     pub const ADD: u32 = 8;
-    pub const TWO_SIDED: u32 = 16;
-    pub const UNLIT: u32 = 32;
+    pub const MULTIPLY: u32 = 32;
+    pub const EVEN: u32 = 128;
+    pub const PREMULTIPLIED: u32 = 256;
+    pub const CLAMPED_U: u32 = 512;
+    pub const CLAMPED_V: u32 = 1024;
+    pub const MIRROR: u32 = 2048;
+    pub const MEDIUM: u32 = 4096;
+    pub const LEAVING: u32 = 8192;
 }
 
 /// A colour from the screen's curve to light.
@@ -37,17 +91,62 @@ fn linear(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-fn flags(material: &Material) -> u32 {
-    let mut flags = match material.blend {
+fn blend_flags(blend: Blend) -> u32 {
+    match blend {
         Blend::None => 0,
         Blend::Cutout(_) => flag::CUTOUT,
         Blend::Alpha => flag::ALPHA,
+        Blend::Premultiplied => flag::ALPHA | flag::PREMULTIPLIED,
+        Blend::AddByAlpha => flag::ADD | flag::ALPHA,
         Blend::Add => flag::ADD,
-    };
+        Blend::Multiply(_) => flag::MULTIPLY,
+    }
+}
+
+/// The number that goes with a way to blend.
+fn strength(blend: Blend) -> f32 {
+    match blend {
+        Blend::Cutout(least) => least,
+        Blend::Multiply(by) => by,
+        _ => 0.0,
+    }
+}
+
+impl GpuMaterial {
+    /// Of something the game draws, with a texture of its own.
+    pub fn moving(texture: Option<u32>, finish: &Finish, blend: Blend) -> Self {
+        let mut flags = blend_flags(blend);
+        for (on, bit) in [
+            (finish.even, flag::EVEN),
+            (finish.clamped[0], flag::CLAMPED_U),
+            (finish.clamped[1], flag::CLAMPED_V),
+            (finish.mirror, flag::MIRROR),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        GpuMaterial {
+            tint: finish.tint,
+            alpha: finish.alpha,
+            glow: finish.glow,
+            cutout: strength(blend),
+            base: texture.map_or(-1, |number| number as i32),
+            base2: -1,
+            flags,
+            tint_by_alpha: finish.tint_by_alpha,
+            glow_by_alpha: finish.glow_by_alpha,
+            ..GpuMaterial::zeroed()
+        }
+    }
+}
+
+fn flags(material: &Material) -> u32 {
+    let mut flags = blend_flags(material.blend);
     for (on, bit) in [
         (material.opening, flag::OPENING),
-        (material.two_sided, flag::TWO_SIDED),
-        (material.unlit, flag::UNLIT),
+        (material.medium.is_some(), flag::MEDIUM),
+        (material.medium.is_some_and(|medium| medium.leaving), flag::LEAVING),
     ] {
         if on {
             flags |= bit;
@@ -80,7 +179,16 @@ impl Numbers {
 }
 
 /// How many materials there is room for.
-const MATERIALS: u32 = 65536;
+const MATERIALS: u32 = 131_072;
+
+/// How many of those, and of the textures, are kept for what moves in each frame on its way to the screen.
+pub const MOVING_MATERIALS: u32 = 4096;
+pub const MOVING_TEXTURES: u32 = 2048;
+/// So many parts like that: one for each frame on its way, then those that take turns with what stays.
+const PARTS: u32 = crate::renderer::SLOTS as u32 + crate::renderer::TURNS;
+/// The first of them.
+const STILL_MATERIALS: u32 = MATERIALS - PARTS * MOVING_MATERIALS;
+const STILL_TEXTURES: u32 = textures::MOST - PARTS * MOVING_TEXTURES;
 
 struct Lists {
     textures: Numbers,
@@ -102,6 +210,7 @@ pub struct Store {
 /// A scene that stands still, on the card.
 pub struct Still {
     pub(crate) units_per_meter: f32,
+    pub(crate) far_scale: f32,
     pub(crate) placed: Vec<Placed>,
     /// No two scenes have the same.
     pub(crate) number: u64,
@@ -164,8 +273,8 @@ impl Store {
             )?;
             let materials_address = material_buffer.address;
             let lists = Mutex::new(Lists {
-                textures: Numbers::new(textures::MOST),
-                materials: Numbers::new(MATERIALS),
+                textures: Numbers::new(STILL_TEXTURES),
+                materials: Numbers::new(STILL_MATERIALS),
                 material_buffer,
             });
             Ok(Store { gpu, sampler, texture_layout, texture_set, materials_address, pool, lists })
@@ -206,12 +315,72 @@ impl Store {
         Ok(number)
     }
 
+    /// The number in the list of textures of one in a frame's own part.
+    pub fn moving_texture(slot: u32, number: u32) -> u32 {
+        STILL_TEXTURES + slot * MOVING_TEXTURES + number
+    }
+
+    /// The number in the list of materials of one in a frame's own part.
+    pub fn moving_material(slot: u32, number: u32) -> u32 {
+        STILL_MATERIALS + slot * MOVING_MATERIALS + number
+    }
+
+    /// Fills a frame's own part of the lists. The card must be done with the last frame that used it.
+    pub fn name_moving(
+        &self,
+        slot: u32,
+        materials: &[GpuMaterial],
+        textures: &[(vk::ImageView, vk::ImageLayout)],
+    ) -> Result<()> {
+        let mut lists = self.lists()?;
+        let bytes: &[u8] = bytemuck::cast_slice(materials);
+        let at = Self::moving_material(slot, 0) as usize * size_of::<GpuMaterial>();
+        match lists.material_buffer.bytes() {
+            Some(list) => list[at..at + bytes.len()].copy_from_slice(bytes),
+            None => return Err(Error("memory the CPU cannot reach".into())),
+        }
+        let infos: Vec<_> = textures
+            .iter()
+            .map(|(view, layout)| {
+                vk::DescriptorImageInfo::default().image_view(*view).image_layout(*layout)
+            })
+            .collect();
+        if !infos.is_empty() {
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(self.texture_set)
+                .dst_binding(0)
+                .dst_array_element(Self::moving_texture(slot, 0))
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&infos);
+            // SAFETY: no frame on its way uses these numbers, and the lock keeps other writers of the set away.
+            unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
+        }
+        Ok(())
+    }
+
+    /// Names the picture of the sky for one frame.
+    pub fn name_sky(&self, slot: u32, (view, layout): Shown) -> Result<u32> {
+        let number = Self::moving_texture(slot, MOVING_TEXTURES - 1);
+        let info = [vk::DescriptorImageInfo::default().image_view(view).image_layout(layout)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.texture_set)
+            .dst_binding(0)
+            .dst_array_element(number)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&info);
+        let _alone = self.lists()?;
+        // SAFETY: no frame on its way uses this number, and the lock keeps other writers of the set away.
+        unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
+        Ok(number)
+    }
+
     /// Puts a scene on the card, beside whatever is there. Slow: for a thread of its own.
     pub fn load(&self, scene: &Scene) -> Result<Still> {
         static NUMBER: AtomicU64 = AtomicU64::new(1);
         let gpu = &self.gpu;
         let mut still = Still {
             units_per_meter: scene.units_per_meter,
+            far_scale: scene.far.scale,
             placed: Vec::new(),
             number: NUMBER.fetch_add(1, Relaxed),
             textures: Vec::new(),
@@ -259,22 +428,29 @@ impl Store {
             texture.and_then(|number| places.get(number as usize)).copied().unwrap_or(-1)
         };
         for material in &scene.materials {
+            let (tint, none) = (material.tint.map(linear), [0.0; 3]);
+            let (tint, glow) = match &material.medium {
+                Some(medium) => (none, medium.color.map(linear)),
+                None if material.unlit => (none, tint),
+                None => (tint, none),
+            };
             still.materials.push(self.name_material(GpuMaterial {
-                tint: material.tint.map(linear),
+                tint,
                 alpha: material.alpha,
+                glow,
+                cutout: strength(material.blend),
                 base: place(material.base),
                 base2: place(material.base2),
                 flags: flags(material),
-                cutout: match material.blend {
-                    Blend::Cutout(least) => least,
-                    _ => 0.0,
-                },
+                half: material.medium.map_or(0.0, |medium| medium.half),
+                ..GpuMaterial::zeroed()
             })?);
         }
         let part_material = |number: u32| {
             Some(PartMaterial {
                 number: *still.materials.get(number as usize)?,
                 solid: scene.materials[number as usize].blend == Blend::None,
+                two_sided: scene.materials[number as usize].two_sided,
             })
         };
         for meshes in scene.meshes.chunks(256) {
@@ -291,7 +467,7 @@ impl Store {
             .iter()
             .filter_map(|at| {
                 let mesh = still.meshes.get(at.mesh as usize)?;
-                Some(Placed::new(mesh, &at.transform, &at.transform, at.layer, OWN_MATERIAL))
+                Some(Placed::new(mesh, &at.transform, at.layer))
             })
             .collect();
         Ok(still)

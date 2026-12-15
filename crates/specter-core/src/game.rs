@@ -3,16 +3,53 @@
 
 use crate::scene::Scene;
 
+/// Where a game keeps what among its shaders' constants.
+#[derive(Debug, Clone, Copy)]
+pub struct Constants {
+    /// The first of the four vertex shader constants that take a place in the world to the picture, one for each of
+    /// the picture's x, y, z and w.
+    pub picture: usize,
+    /// The first of the three that take a place on a model to the world.
+    pub model: usize,
+    /// Parts of pixel shader constants that make the whole picture brighter or darker, by number and part. They follow
+    /// the game's own exposure, so they say nothing of the things in it.
+    pub levels: &'static [(usize, usize)],
+    /// Four bytes that hold a normal have it the way Source packs one into the first two.
+    pub folded_normals: bool,
+}
+
+/// What a game's draws are, where it can say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Drawing {
+    Usual,
+    /// It is there to stay, as marks on a wall are: it is kept as it is, and shown until the next time there is any.
+    Lasting,
+    /// The player's own body, which the game shows in mirrors only.
+    Own,
+}
+
 pub trait Game: Send + Sync {
     /// For the log.
     fn name(&self) -> &str;
 
-    /// The first of the four vertex shader constants that take a place in the world to the picture, one for each of
-    /// the picture's x, y, z and w.
-    fn world_to_picture(&self) -> usize;
+    fn constants(&self) -> Constants;
 
     /// The place being played in now, by a name [`Game::scene`] understands.
     fn place(&self) -> Option<String>;
+
+    /// From now on Specter draws the game's world, or no longer does. What is out of the eye's sight still throws shadows
+    /// and is seen in mirrors, so a game that leaves such things out has to be brought to draw them meanwhile; and what
+    /// is in [`Game::scene`] it need not draw at all.
+    fn follow(&self, on: bool);
+
+    /// The matrix the world was last looked at with, for a frame in which the game drew nothing of it. Each is given once.
+    fn view(&self) -> Option<[[f32; 4]; 4]>;
+
+    /// What the game is drawing now. Asked at each draw.
+    fn drawing(&self) -> Drawing {
+        Drawing::Usual
+    }
 
     /// Everything about a place that stands still. Slow: for a thread of its own.
     fn scene(&self, place: &str) -> Result<Scene, Box<dyn std::error::Error + Send + Sync>>;

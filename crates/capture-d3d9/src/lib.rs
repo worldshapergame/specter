@@ -3,11 +3,14 @@
 //! own, with a few of their functions replaced, so whatever Specter does not look at runs as fast as plain DXVK.
 #![cfg(windows)]
 
+mod catch;
+mod com;
 mod device;
 mod dxvk;
 mod live;
+mod shader;
+mod sky;
 mod trace;
-mod vtable;
 
 use std::ffi::c_void;
 

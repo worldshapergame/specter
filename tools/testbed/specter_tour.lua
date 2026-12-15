@@ -2,24 +2,70 @@
 -- without that file it does nothing. At each stop it waits for the picture to settle, saves it, and times frames.
 local PLAN = "specter/tour.json"
 if not file.Exists(PLAN, "DATA") then return end
+local plan = util.JSONToTable(file.Read(PLAN, "DATA"))
 
 if SERVER then
     util.AddNetworkString("specter_stop")
+
+    -- Things to look at, standing still so that every run shows the same
+    local function place(thing)
+        local pos, ang = Vector(unpack(thing.pos)), Angle(thing.pitch or 0, thing.yaw or 0, 0)
+        if thing.kind == "decal" then return util.Decal(thing.name, pos, Vector(unpack(thing.to))) end
+        local class = ({ prop = "prop_physics", ragdoll = "prop_ragdoll", fire = "env_fire", sprite = "env_sprite" })[thing.kind]
+        local ent = ents.Create(class or thing.class)
+        if not IsValid(ent) then return print("specter_tour: no " .. (class or thing.class)) end
+        if thing.model then ent:SetModel(thing.model) end
+        ent:SetPos(pos)
+        ent:SetAngles(ang)
+        if thing.color then ent:SetColor(Color(unpack(thing.color))) end
+        if thing.kind == "fire" then
+            for key, value in pairs({ health = 1000, firesize = 64, fireattack = 1, damagescale = 0, StartDisabled = 0, spawnflags = 1 + 2 + 4 + 128 }) do
+                ent:SetKeyValue(key, value)
+            end
+        elseif thing.kind == "sprite" then
+            for key, value in pairs({ model = "sprites/light_glow02_add.vmt", rendermode = 9, rendercolor = "255 220 120", scale = 1, spawnflags = 1 }) do
+                ent:SetKeyValue(key, tostring(value))
+            end
+        elseif thing.kind == "npc" then
+            ent:SetKeyValue("spawnflags", tostring(SF_NPC_WAIT_FOR_SCRIPT + SF_NPC_GAG))
+        end
+        ent:Spawn()
+        ent:Activate()
+        if thing.kind == "prop" then
+            -- Down to the ground, by its own lowest point
+            local ground = util.TraceLine({ start = pos, endpos = pos - Vector(0, 0, 500), filter = ent }).HitPos
+            local mins, maxs = ent:GetRotatedAABB(ent:OBBMins(), ent:OBBMaxs())
+            ent:SetPos(ground - Vector(0, 0, math.min(mins.z, maxs.z)))
+            local body = ent:GetPhysicsObject()
+            if IsValid(body) then body:EnableMotion(false) end
+        elseif thing.kind == "fire" then
+            ent:Fire("StartFire")
+        elseif thing.kind == "npc" then
+            ent:SetSchedule(SCHED_NPC_FREEZE)
+        end
+    end
+
+    local placed = false
     net.Receive("specter_stop", function(_, ply)
         if not game.SinglePlayer() then return end
-        local pos, ang = net.ReadVector(), net.ReadAngle()
+        local pos, ang, weapon = net.ReadVector(), net.ReadAngle(), net.ReadString()
+        if not placed then
+            placed = true
+            for _, thing in ipairs(plan.things or {}) do place(thing) end
+        end
         ply:SetMoveType(MOVETYPE_NOCLIP)
+        ply:SetNoTarget(true)
         ply:SetVelocity(-ply:GetVelocity())
         ply:SetPos(pos - Vector(0, 0, 64))
         ply:SetEyeAngles(ang)
         ply:StripWeapons()
+        if weapon ~= "" then ply:Give(weapon) end
     end)
     return
 end
 
-local plan = util.JSONToTable(file.Read(PLAN, "DATA"))
 local out = "specter/out/"
-local stop, frame, times, last, results = 0, 0, {}, 0, {}
+local stop, frame, times, last, results, away = 0, 0, {}, 0, {}, false
 local origin, angles
 
 local function go(n)
@@ -35,6 +81,7 @@ local function go(n)
     net.Start("specter_stop")
     net.WriteVector(origin)
     net.WriteAngle(angles)
+    net.WriteString(s.weapon or "")
     net.SendToServer()
 end
 
@@ -45,14 +92,22 @@ hook.Add("CalcView", "specter_tour", function()
 end)
 hook.Add("HUDShouldDraw", "specter_tour", function() return false end)
 
+-- The sandbox's hints would lie over the pictures
+hook.Add("InitPostEntity", "specter_tour_hints", function()
+    notification.AddLegacy = function() end
+    notification.AddProgress = function() end
+end)
+
 hook.Add("PostRender", "specter_tour", function()
     if stop == 0 then return end
     local now = SysTime()
     frame = frame + 1
     if frame == plan.settle then
-        times = {}
+        times, away = {}, false
     elseif frame > plan.settle and frame <= plan.settle + plan.frames then
         times[#times + 1] = (now - last) * 1000
+        -- The game slows down while another window has the keyboard
+        away = away or not system.HasFocus()
     elseif frame == plan.settle + plan.frames + 1 then
         local s = plan.stops[stop]
         local sum = 0
@@ -60,7 +115,7 @@ hook.Add("PostRender", "specter_tour", function()
         table.sort(times)
         local slow, count = 0, math.max(1, math.floor(#times / 100))
         for i = #times - count + 1, #times do slow = slow + times[i] end
-        results[#results + 1] = { name = s.name, mean_ms = sum / #times, slowest_1pct_ms = slow / count }
+        results[#results + 1] = { name = s.name, mean_ms = sum / #times, slowest_1pct_ms = slow / count, away = away }
         file.Write(out .. s.name .. ".png", render.Capture({
             format = "png", x = 0, y = 0, w = ScrW(), h = ScrH(), alpha = false,
         }))

@@ -1,9 +1,11 @@
 //! Writes down what the game asks of Direct3D, for finding out how a game draws. Off unless `SPECTER_TRACE` is set to a
-//! number: every so many frames, one whole frame goes to `trace-<frame>.txt` next to Specter's DLL.
+//! number: every so many frames, one whole frame goes to `trace-<frame>.txt` next to Specter's DLL. Set to `read`, every
+//! frame whose picture the game reads back does.
 
-use crate::vtable;
+use specter_core::vtable;
 use specter_core::{home, say};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
@@ -33,10 +35,17 @@ thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-fn every() -> Option<u64> {
-    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
-    *EVERY.get_or_init(|| {
-        std::env::var("SPECTER_TRACE").ok()?.parse().ok().filter(|every| *every > 0)
+#[derive(Clone, Copy)]
+enum Wanted {
+    Every(u64),
+    Read,
+}
+
+fn wanted() -> Option<Wanted> {
+    static WANTED: OnceLock<Option<Wanted>> = OnceLock::new();
+    *WANTED.get_or_init(|| match std::env::var("SPECTER_TRACE").ok()?.as_str() {
+        "read" => Some(Wanted::Read),
+        number => number.parse().ok().filter(|every| *every > 0).map(Wanted::Every),
     })
 }
 
@@ -101,6 +110,11 @@ unsafe fn describe(text: &mut String, slot: usize, a: [usize; 6]) {
             39 => write!(text, " {}", surface(a[0])),
             34 => write!(text, " {} to {}", surface(a[0]), surface(a[2])),
             65 => write!(text, " {} {}", a[0] as u32, texture(a[1])),
+            87 => write!(text, " {}", declaration(a[0])),
+            92 | 107 => {
+                keep_shader(a[0]);
+                write!(text, " {:x}", a[0])
+            }
             81 => write!(text, " kind {} from {} count {}", a[0] as u32, a[1] as u32, a[2] as u32),
             82 => write!(
                 text,
@@ -121,6 +135,55 @@ unsafe fn surface(at: usize) -> String {
     const GET_DESC: usize = 12;
     // SAFETY: by the caller's word.
     unsafe { about(at, GET_DESC, None) }
+}
+
+/// # Safety
+/// `at` is null or a live IDirect3DVertexDeclaration9.
+unsafe fn declaration(at: usize) -> String {
+    const GET_DECLARATION: usize = 4;
+    const MOST: usize = 65;
+    /// `D3DVERTEXELEMENT9`: stream, offset, type, method, usage, number of the usage.
+    type Element = (u16, u16, u8, u8, u8, u8);
+    type Get = unsafe extern "system" fn(*mut c_void, *mut Element, *mut u32) -> i32;
+    if at == 0 {
+        return "none".into();
+    }
+    let object = at as *mut c_void;
+    let (mut elements, mut count) = ([Element::default(); MOST], 0);
+    // SAFETY: by the caller's word; a declaration never has more elements than there is room for.
+    unsafe {
+        let get = vtable::slot(object, GET_DECLARATION);
+        std::mem::transmute::<*const c_void, Get>(get)(object, elements.as_mut_ptr(), &mut count);
+    }
+    let elements = elements[..(count as usize).min(MOST)].iter().filter(|e| e.0 != 0xff);
+    elements.fold(format!("{at:x}"), |text, (stream, offset, kind, _, usage, number)| {
+        format!("{text} {stream}+{offset}:type{kind}=usage{usage}.{number}")
+    })
+}
+
+/// Puts a shader's code into a file of its own, once. tools/testbed/shader.py shows what it says.
+///
+/// # Safety
+/// `at` is null or a live shader of Direct3D 9.
+unsafe fn keep_shader(at: usize) {
+    const GET_FUNCTION: usize = 4;
+    type Get = unsafe extern "system" fn(*mut c_void, *mut u8, *mut u32) -> i32;
+    static KEPT: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    let new = at != 0 && KEPT.lock().is_ok_and(|mut kept| kept.insert(at));
+    if !new {
+        return;
+    }
+    let object = at as *mut c_void;
+    let mut code = Vec::new();
+    // SAFETY: by the caller's word; asked without room, the function says how much it needs.
+    unsafe {
+        let get = std::mem::transmute::<*const c_void, Get>(vtable::slot(object, GET_FUNCTION));
+        let mut size = 0;
+        get(object, std::ptr::null_mut(), &mut size);
+        code.resize(size as usize, 0);
+        get(object, code.as_mut_ptr(), &mut size);
+    }
+    let _ = std::fs::write(home::dir().join(format!("trace-{at:x}.shader")), code);
 }
 
 /// # Safety
@@ -188,7 +251,7 @@ traced! {
 /// # Safety
 /// `device` is a live IDirect3DDevice9 of DXVK's.
 pub unsafe fn watch(device: *mut c_void) {
-    if every().is_none() {
+    if wanted().is_none() {
         return;
     }
     for (slot, call) in CALLS {
@@ -214,13 +277,18 @@ pub fn note(line: impl FnOnce() -> String) {
 
 /// A frame ends here.
 pub fn frame() {
-    let Some(every) = every() else { return };
+    let Some(wanted) = wanted() else { return };
     let number = FRAME.fetch_add(1, Relaxed) + 1;
-    if ON.swap(number.is_multiple_of(every), Relaxed)
+    let next = match wanted {
+        Wanted::Every(every) => number.is_multiple_of(every),
+        Wanted::Read => true,
+    };
+    if ON.swap(next, Relaxed)
         && let Ok(mut text) = TEXT.lock()
     {
         let path = home::dir().join(format!("trace-{:05}.txt", number - 1));
-        if let Err(error) = std::fs::write(&path, &*text) {
+        let keep = matches!(wanted, Wanted::Every(_)) || text.contains("GetRenderTargetData");
+        if keep && let Err(error) = std::fs::write(&path, &*text) {
             say!("{}: {error}", path.display());
         }
         text.clear();

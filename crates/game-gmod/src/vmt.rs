@@ -3,6 +3,7 @@
 
 use crate::files::Files;
 use crate::keyvalues::{Value, parse};
+use specter_core::scene::Medium;
 
 /// How the engine puts a surface over what is behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -33,6 +34,7 @@ pub struct Vmt {
     /// Drawn at its texture's own brightness, light or no light.
     pub unlit: bool,
     pub invisible: bool,
+    pub medium: Option<Medium>,
 }
 
 /// Reads `materials/<name>.vmt` and what it patches.
@@ -107,7 +109,18 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
     } else {
         Blend::None
     };
+    // The engine's fog under water grows evenly from start to end; light's way is by halves
+    let half = match (number("$fogstart"), number("$fogend")) {
+        (Some(start), Some(end)) if start + end > 2.0 => Some((start + end) / 2.0),
+        _ => None,
+    };
+    let medium = half.filter(|_| shader == "water" && on("$fogenable")).map(|half| Medium {
+        color: color("$fogcolor"),
+        half,
+        leaving: number("$abovewater") == Some(0.0),
+    });
     Vmt {
+        medium,
         base: texture("$basetexture"),
         base2: texture("$basetexture2"),
         normal: texture("$bumpmap").or_else(|| texture("$normalmap")),
@@ -142,5 +155,10 @@ mod tests {
         assert_eq!(glass.color, [1.0, 0.0, 0.2]);
         let fence = read("VertexLitGeneric { $alphatest 1 $alphatestreference .3 }");
         assert_eq!(fence.blend, Blend::Cutout(0.3));
+        let lake = read(
+            "Water { $abovewater 0 $fogenable 1 $fogcolor \"{51 0 255}\" $fogstart -100 $fogend 500 }",
+        );
+        let deep = Medium { color: [0.2, 0.0, 1.0], half: 200.0, leaving: true };
+        assert_eq!(lake.medium, Some(deep));
     }
 }

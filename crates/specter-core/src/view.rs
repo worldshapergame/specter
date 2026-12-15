@@ -55,6 +55,18 @@ pub fn camera(rows: &[[f32; 4]; 4]) -> Option<Camera> {
     Some(Camera { position, forward, right, up, tangent: [width, height] })
 }
 
+/// Whether `other` sees what `camera` would see in a mirror, wherever that stands.
+pub fn mirrored(camera: &Camera, other: &Camera) -> bool {
+    let apart = sum(camera.position, scaled(other.position, -1.0));
+    let distance = dot(apart, apart).sqrt();
+    if distance.is_nan() || distance < 0.1 {
+        return false;
+    }
+    let across = scaled(apart, 1.0 / distance);
+    let turned = sum(camera.forward, scaled(across, -2.0 * dot(camera.forward, across)));
+    dot(turned, other.forward) > 0.9999
+}
+
 /// The matrix of a camera, with things from `near` to `far` away put at depths 0 to 1.
 pub fn matrix(camera: &Camera, near: f32, far: f32) -> [[f32; 4]; 4] {
     let row = |axis: V3, by: f32| {
@@ -96,6 +108,22 @@ mod tests {
         rows[0].iter_mut().zip(w).for_each(|(x, w)| *x += w / 1366.0);
         let back = camera(&rows.map(|row| row.map(|v| v * 2.0))).unwrap();
         assert!(near(&back.position, &eye.position, 0.01) && near(&back.right, &eye.right, 1e-5));
+    }
+
+    #[test]
+    fn in_a_mirror() {
+        let (s, c) = 0.3f32.sin_cos();
+        let eye = Camera {
+            position: [10.0, 20.0, 64.0],
+            forward: [c, 0.0, -s],
+            right: [0.0, -1.0, 0.0],
+            up: [s, 0.0, c],
+            tangent: [1.3, 0.75],
+        };
+        let pond = Camera { position: [10.0, 20.0, -64.0], forward: [c, 0.0, s], ..eye };
+        assert!(mirrored(&eye, &pond));
+        assert!(!mirrored(&eye, &eye), "the same place");
+        assert!(!mirrored(&eye, &Camera { position: [10.0, 20.0, -64.0], ..eye }));
     }
 
     #[test]

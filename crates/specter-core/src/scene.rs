@@ -32,8 +32,27 @@ pub enum Blend {
     None,
     /// Texels with less alpha than this are holes.
     Cutout(f32),
+    /// What is behind shows by as much as alpha lacks.
     Alpha,
+    /// The same, with a colour that already is as weak as alpha says.
+    Premultiplied,
+    /// The colour is added to what is behind, by as much as alpha says.
+    AddByAlpha,
+    /// The colour is added to what is behind.
     Add,
+    /// What is behind is multiplied by the colour, and by this.
+    Multiply(f32),
+}
+
+/// Water and the like, behind its surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Medium {
+    /// What is seen where nothing gets through any more, on the same curve as a texture's values.
+    pub color: [f32; 3],
+    /// Half of what is this far behind the surface still gets through.
+    pub half: f32,
+    /// The surface is the one seen from within, where it ends.
+    pub leaving: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,6 +72,8 @@ pub struct Material {
     pub opening: bool,
     /// The game draws it at its own brightness, lit or not.
     pub unlit: bool,
+    /// The surface itself is clear, and this begins or ends there.
+    pub medium: Option<Medium>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -90,6 +111,10 @@ pub enum Layer {
     World,
     /// Surroundings only seen through the world's openings.
     Far,
+    /// What the player holds, seen before everything else.
+    Held,
+    /// The player's own body: the eye is in it and does not see it, but mirrors do, and it throws a shadow.
+    Own,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,9 +124,25 @@ pub struct Instance {
     pub layer: Layer,
 }
 
+/// How a scene's far surroundings are laid out: the game keeps them small, around a middle of their own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Far {
+    /// They are this much larger in the scene.
+    pub scale: f32,
+    /// Where the game has what stands at the scene's origin.
+    pub middle: [f32; 3],
+}
+
+impl Default for Far {
+    fn default() -> Self {
+        Far { scale: 1.0, middle: [0.0; 3] }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
     pub units_per_meter: f32,
+    pub far: Far,
     pub textures: Vec<Texture>,
     pub materials: Vec<Material>,
     pub meshes: Vec<Mesh>,

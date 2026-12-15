@@ -8,7 +8,8 @@ src=$root/third_party/dxvk
 out=$root/build/dxvk
 patch=$root/patches/dxvk/0001-host.patch
 if ! git -C "$src" apply --reverse --check "$patch" 2>/dev/null; then
-  git -C "$src" checkout -q -- .
+  git -C "$src" reset -q --hard
+  git -C "$src" clean -fdq src
   git -C "$src" apply "$patch"
 fi
 ninja_dir=$(python -c "import ninja; print(ninja.BIN_DIR)" 2>/dev/null || true)

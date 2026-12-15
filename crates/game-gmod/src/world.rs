@@ -94,13 +94,14 @@ impl Builder<'_> {
                 vmt::Blend::None => Blend::None,
                 vmt::Blend::Cutout(least) => Blend::Cutout(least),
                 vmt::Blend::Alpha => Blend::Alpha,
-                vmt::Blend::Add => Blend::Add,
+                vmt::Blend::Add => Blend::AddByAlpha,
             },
             two_sided: vmt.two_sided,
             tint: vmt.color,
             alpha: vmt.alpha,
             opening: false,
             unlit: vmt.unlit,
+            medium: vmt.medium,
         };
         self.scene.materials.push(material);
         let place = self.scene.materials.len() as u32 - 1;
@@ -185,19 +186,10 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
 
     // The sky room, enlarged around its camera so that the camera stands where the world's origin is
     let (grow, middle) = map.sky_room.map_or((1.0, [0.0; 3]), |room| (room.scale, room.origin));
+    builder.scene.far = Far { scale: grow, middle };
     let sky_room = builder.surfaces(&map, "sky room", &map.sky_parts);
     let enlarged = transform([0.0; 3], grow, middle.map(|value| -value * grow));
     builder.put(sky_room, enlarged, Layer::Far);
-
-    for entity in &map.entities {
-        let number = bsp::value(entity, "model").and_then(|model| model.strip_prefix('*'));
-        let Some(number) = number.and_then(|number| number.parse::<usize>().ok()) else { continue };
-        let Some(parts) = map.brushes.get(number).filter(|_| number > 0) else { continue };
-        let mesh = builder.surfaces(&map, &format!("*{number}"), parts);
-        let origin = bsp::vector(entity, "origin").unwrap_or_default();
-        let angles = bsp::vector(entity, "angles").unwrap_or_default();
-        builder.put(mesh, transform(angles, 1.0, origin), Layer::World);
-    }
 
     let mut models = HashMap::new();
     let mut meshes = HashMap::new();

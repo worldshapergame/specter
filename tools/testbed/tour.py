@@ -53,7 +53,7 @@ def main():
             target.unlink(missing_ok=True)
         else:
             shutil.copy2(built, target)
-    for log in [GAME / log for log in LOGS] + list(PLACE.glob("trace-*.txt")):
+    for log in [GAME / log for log in LOGS] + list(PLACE.glob("trace-*")):
         log.unlink(missing_ok=True)
 
     lua = GAME / "garrysmod/lua/autorun/specter_tour.lua"
@@ -93,14 +93,15 @@ def main():
     subprocess.run(["reg", "import", str(saved)], capture_output=True)
     if (data / "out").exists():
         shutil.copytree(data / "out", out, dirs_exist_ok=True)
-    for log in [GAME / log for log in LOGS] + list(PLACE.glob("trace-*.txt")):
+    for log in [GAME / log for log in LOGS] + list(PLACE.glob("trace-*")):
         if log.exists():
             shutil.copy2(log, out)
     lua.unlink(missing_ok=True)
     print(f"{args.name}: {verdict} after {time.time() - start:.0f} s")
     if (out / "times.json").exists():
         for row in json.loads((out / "times.json").read_text()):
-            print(f"  {row['name']:<12} {row['mean_ms']:7.2f} ms mean  {row['slowest_1pct_ms']:7.2f} ms slowest 1%")
+            away = "  (its window was not in front: not a fair time)" if row.get("away") else ""
+            print(f"  {row['name']:<12} {row['mean_ms']:7.2f} ms mean  {row['slowest_1pct_ms']:7.2f} ms slowest 1%{away}")
     sys.exit(0 if verdict == "done" else 1)
 
 

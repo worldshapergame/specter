@@ -1,9 +1,10 @@
 //! The passes that draw a frame, and the frames on their way to the screen.
 
-use crate::geometry::Top;
+use crate::geometry::{Placed, Top};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
 use crate::kernel::Kernel;
-use crate::store::{Still, Store};
+use crate::moving::{Around, Drawn, Makers, Moving};
+use crate::store::{Shown, Still, Store};
 use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
@@ -35,6 +36,8 @@ struct Frame {
     view: u32,
     instances: u64,
     materials: u64,
+    sky: i32,
+    spare: u32,
 }
 
 /// Where a finished picture goes: an image in the general layout.
@@ -54,8 +57,20 @@ pub struct Shot {
     pub view: View,
 }
 
+/// What the game drew for one picture.
+#[derive(Clone, Copy, Default)]
+pub struct Game<'a> {
+    pub drawn: &'a [Drawn],
+    /// What else it drew, and is to be seen from now on, until the next time there is such a list.
+    pub lasting: Option<&'a [Drawn]>,
+    /// What it draws behind everything, all round: six pictures in one, as `skyAt` in shaders/scene.slang wants them.
+    pub sky: Option<Shown>,
+}
+
 /// How many frames may be on their way at once; DXVK lets three wait.
-const SLOTS: usize = 4;
+pub const SLOTS: usize = 4;
+/// One frame may be the last to show what stayed before, and each one after it bring something else that stays.
+pub const TURNS: u32 = SLOTS as u32 + 1;
 
 /// What one frame on its way to the screen needs for itself.
 struct Slot {
@@ -65,6 +80,7 @@ struct Slot {
     numbers: Buffer,
     clock: vk::QueryPool,
     top: Top,
+    moving: Moving,
     held: Held,
     /// Which frame it was used for last; 0: none.
     frame: u32,
@@ -76,11 +92,17 @@ pub struct Renderer {
     layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
     primary: Kernel,
+    makers: Makers,
     slots: Vec<Slot>,
     /// The number of the last frame the card finished, which the card writes itself.
     finished: Buffer,
     frame: u32,
     still: Option<Still>,
+    /// What the game drew once, and stays.
+    lasting: Moving,
+    lasting_placed: Vec<Placed>,
+    /// Which part of the store's lists is the next one for that.
+    turn: u32,
     picture: Option<Image>,
     /// What left the scene since the last frame, held by the next one until it is done.
     leaving: Held,
@@ -134,6 +156,13 @@ impl Renderer {
             )?;
             let primary = include_bytes!(concat!(env!("OUT_DIR"), "/primary.spv"));
             let primary = Kernel::new(device, layout, primary)?;
+            let vertices = include_bytes!(concat!(env!("OUT_DIR"), "/moving_vertices.spv"));
+            let triangles = include_bytes!(concat!(env!("OUT_DIR"), "/moving_triangles.spv"));
+            let makers = Makers {
+                layout,
+                vertices: Kernel::new(device, layout, vertices)?.pipeline,
+                triangles: Kernel::new(device, layout, triangles)?.pipeline,
+            };
             let mut slots = Vec::new();
             for set in sets {
                 let samplers = [vk::DescriptorImageInfo::default().sampler(store.sampler)];
@@ -153,10 +182,14 @@ impl Renderer {
                 layout,
                 pool,
                 primary,
+                makers,
                 slots,
                 finished,
                 frame: 0,
                 still: None,
+                lasting: Moving::default(),
+                lasting_placed: Vec::new(),
+                turn: 0,
                 picture: None,
                 leaving: Held::default(),
                 store,
@@ -174,6 +207,9 @@ impl Renderer {
         if let Some(old) = std::mem::replace(&mut self.still, still) {
             old.retire(&mut self.leaving);
         }
+        // What stays does so in its own place only
+        self.lasting.retire(&mut self.leaving);
+        self.lasting_placed.clear();
     }
 
     pub fn has_scene(&self) -> bool {
@@ -209,6 +245,11 @@ impl Renderer {
         finished.wrapping_sub(frame) as i32 >= 0
     }
 
+    /// Waits until the card is done with everything recorded so far.
+    pub fn finish(&mut self) -> Result<()> {
+        if self.frame == 0 { Ok(()) } else { self.wait(self.frame) }
+    }
+
     /// Waits until the card is done with a frame.
     fn wait(&mut self, frame: u32) -> Result<()> {
         let start = Instant::now();
@@ -237,19 +278,24 @@ impl Renderer {
         Ok(found)
     }
 
-    /// Records one picture, and its copy to `target` if there is one. What comes back has to be handed to the card, and
-    /// in the order it was recorded.
-    pub fn record(&mut self, shot: &Shot, target: Option<Target>) -> Result<vk::CommandBuffer> {
+    /// Records one picture of the scene and everything the game drew, and its copy to `target` if there is one. What comes
+    /// back has to be handed to the card, and in the order it was recorded.
+    pub fn record(
+        &mut self,
+        shot: &Shot,
+        game: Game,
+        target: Option<Target>,
+    ) -> Result<vk::CommandBuffer> {
         let number = self.frame.wrapping_add(1).max(1);
         let at = number as usize % SLOTS;
         if self.slots[at].frame != 0 {
             self.wait(self.slots[at].frame)?;
         }
-        let Some((units_per_meter, still_number)) =
-            self.still.as_ref().map(|still| (still.units_per_meter, still.number))
-        else {
-            return Err(Error("no scene".into()));
-        };
+        // Without a scene of its own, everything there is was drawn by the game
+        let (units_per_meter, far_scale, still_number) = self
+            .still
+            .as_ref()
+            .map_or((1.0, 1.0, 0), |still| (still.units_per_meter, still.far_scale, still.number));
         let (width, height) = (shot.width.max(1), shot.height.max(1));
         let (picture, view, fresh) = self.picture(width, height)?;
         let store = self.store.clone();
@@ -271,7 +317,21 @@ impl Renderer {
             let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
             device.cmd_write_timestamp2(commands, stage, slot.clock, 0);
             let mut work = Work { gpu, commands, held: &mut slot.held };
-            let (top, instances) = slot.top.build(&mut work, (placed, still_number), &[])?;
+            let around = Around { camera: shot.camera, far_scale };
+            let part = (&*store, at as u32);
+            let mut moving =
+                slot.moving.make(&mut work, &self.makers, part, game.drawn, &around)?;
+            if let Some(drawn) = game.lasting {
+                self.lasting.retire(work.held);
+                self.lasting_placed.clear();
+                let part = (&*store, SLOTS as u32 + self.turn);
+                self.turn = (self.turn + 1) % TURNS;
+                self.lasting_placed =
+                    self.lasting.make(&mut work, &self.makers, part, drawn, &around)?;
+            }
+            moving.extend_from_slice(&self.lasting_placed);
+            let sky = game.sky.map(|sky| store.name_sky(at as u32, sky)).transpose()?;
+            let (top, instances) = slot.top.build(&mut work, (placed, still_number), &moving)?;
 
             let scaled = |axis: [f32; 3], by: f32| axis.map(|value| value * by);
             let camera = &shot.camera;
@@ -286,6 +346,8 @@ impl Renderer {
                 view: shot.view as u32,
                 instances,
                 materials: store.materials_address,
+                sky: sky.map_or(-1, |number| number as i32),
+                spare: 0,
             };
             let bytes = slot.numbers.bytes();
             let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
@@ -347,7 +409,7 @@ impl Renderer {
     /// Draws one picture and brings it back: rows from the top, four bytes to a pixel. For tests; a game's frame never
     /// waits for the card like this.
     pub fn still(&mut self, shot: &Shot) -> Result<Vec<u8>> {
-        let commands = [self.record(shot, None)?];
+        let commands = [self.record(shot, Game::default(), None)?];
         let work = vk::SubmitInfo::default().command_buffers(&commands);
         self.store.gpu.submit(&work, vk::Fence::null())?;
         self.wait(self.frame)?;
@@ -440,6 +502,7 @@ impl Slot {
                 numbers,
                 clock,
                 top: Top::default(),
+                moving: Moving::default(),
                 held: Held::default(),
                 frame: 0,
             })
@@ -461,6 +524,7 @@ impl Drop for Renderer {
         store.free(&mut self.leaving);
         for mut slot in self.slots.drain(..) {
             slot.top.retire(&mut slot.held);
+            slot.moving.retire(&mut slot.held);
             slot.held.buffers.push(slot.numbers);
             store.free(&mut slot.held);
             // SAFETY: the card is done with every frame.
@@ -473,7 +537,9 @@ impl Drop for Renderer {
         // SAFETY: as above; nothing made here is used after this.
         unsafe {
             let device = &gpu.device;
-            device.destroy_pipeline(self.primary.pipeline, None);
+            for pipeline in [self.primary.pipeline, self.makers.vertices, self.makers.triangles] {
+                device.destroy_pipeline(pipeline, None);
+            }
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);

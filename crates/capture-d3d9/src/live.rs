@@ -1,11 +1,15 @@
 //! Specter at work in a game: where in the game's frame its picture goes, and the thread that gets scenes ready.
 
-use crate::{dxvk, trace, vtable};
+use crate::catch::{Call, Catcher, Haul, Seen, Textures};
+use crate::com::{self, ADD_REF, Com, Guid, QUERY_INTERFACE, SURFACE_GET_DESC, Unary};
+use crate::sky::Sky;
+use crate::{dxvk, trace};
 use ash::vk;
-use specter_core::game::Game;
+use specter_core::game::{Drawing, Game};
+use specter_core::known::Known;
 use specter_core::say;
 use specter_core::view;
-use specter_render::{Gpu, QueueLock, Renderer, Shot, Target, View};
+use specter_render::{Captured, Gpu, QueueLock, Renderer, Shot, Target, View};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -14,11 +18,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 // Places in the function tables of Direct3D 9's objects, as Microsoft's d3d9.h orders them
-const QUERY_INTERFACE: usize = 0;
-const ADD_REF: usize = 1;
-const RELEASE: usize = 2;
-const SURFACE_GET_CONTAINER: usize = 11;
-const SURFACE_GET_DESC: usize = 12;
 const DEVICE_GET_BACK_BUFFER: usize = 18;
 const DEVICE_CREATE_RENDER_TARGET: usize = 28;
 
@@ -30,56 +29,18 @@ const RELEASE_SUBMISSION_QUEUE: usize = 8;
 
 const A8R8G8B8: u32 = 21;
 
-#[repr(C)]
-struct Guid(u32, u16, u16, [u8; 8]);
-const TEXTURE: Guid =
-    Guid(0x85c31227, 0x3de5, 0x4f00, [0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5]);
 const INTEROP_DEVICE: Guid =
     Guid(0x2eaa4b89, 0x0107, 0x4bdb, [0x87, 0xf7, 0x0f, 0x54, 0x1c, 0x49, 0x3c, 0xe0]);
-
-type Unary<T> = unsafe extern "system" fn(*mut c_void) -> T;
-type Ask = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
-
-/// A COM object, held only as long as whoever made this says.
-#[derive(Clone, Copy)]
-struct Com(*mut c_void);
-// SAFETY: DXVK's objects may be used from any thread; what is called on them here guards itself.
-unsafe impl Send for Com {}
-// SAFETY: as above.
-unsafe impl Sync for Com {}
-
-impl Com {
-    /// # Safety
-    /// The object is live, and `F` is the signature of the function in that slot.
-    unsafe fn function<F: Copy>(self, slot: usize) -> F {
-        // SAFETY: by the caller's word; `F` is a function pointer, as large as any other.
-        unsafe { std::mem::transmute_copy(&vtable::slot(self.0, slot)) }
-    }
-
-    /// # Safety
-    /// The object is live, and this reference to it is the caller's to give back.
-    unsafe fn release(self) -> u32 {
-        // SAFETY: by the caller's word.
-        unsafe { self.function::<Unary<u32>>(RELEASE)(self.0) }
-    }
-
-    /// Another face of the object, with a reference of its own.
-    ///
-    /// # Safety
-    /// The object is live, and the function in that slot asks for an interface.
-    unsafe fn ask(self, slot: usize, face: &Guid) -> Option<Com> {
-        let mut found = std::ptr::null_mut();
-        // SAFETY: by the caller's word.
-        let result = unsafe { self.function::<Ask>(slot)(self.0, face, &mut found) };
-        (result >= 0 && !found.is_null()).then_some(Com(found))
-    }
-}
 
 /// What the game's thread, DXVK's and the loading one share.
 struct Shared {
     renderer: Mutex<Option<Renderer>>,
     /// The scene on the card is the one the game is in.
     ready: AtomicBool,
+    /// What is in it, for telling it from all else the game draws.
+    known: Mutex<Option<Arc<Known>>>,
+    /// Nothing is known about the game, so there is no scene but what it draws.
+    stranger: bool,
 }
 
 impl Shared {
@@ -88,28 +49,44 @@ impl Shared {
     }
 }
 
+/// Which part of a surface goes to which part of another, all of it without one.
+#[derive(Clone, Copy, Default)]
+pub struct Stretch {
+    pub from: Option<[i32; 4]>,
+    pub to: Option<[i32; 4]>,
+    pub filter: u32,
+}
+
 /// What Specter follows of one Direct3D 9 device.
 pub struct Live {
     device: Com,
     interop: Com,
     game: Option<Arc<dyn Game>>,
-    /// The constants that take the world to the picture start here.
-    matrix_at: usize,
-    matrix: [[f32; 4]; 4],
+    catcher: Catcher,
+    sky: Sky,
+    known: Option<Arc<Known>>,
+    /// This frame is one Specter draws.
+    on: bool,
     /// The back buffer, by address only, and its size.
     back: usize,
     size: (u32, u32),
     /// What is drawn to now, by address only.
     target: usize,
-    /// All of it, and all of its depth.
+    /// Everywhere in it.
     whole: bool,
-    /// Which channels are written.
-    mask: u32,
-    bound: [usize; 16],
+    /// Before everything that is drawn at the usual depths.
+    in_front: bool,
+    /// And the texture it is, or itself.
+    target_whole: usize,
+    textures: Textures,
     /// Textures holding a copy of this frame's picture, or something made from one.
     copies: Vec<usize>,
+    /// Surfaces this frame's picture was copied to straight from the back buffer, and how.
+    straight: Vec<(usize, Stretch)>,
     /// The world was drawn with this, and Specter's picture of it is not down yet.
     world: Option<[[f32; 4]; 4]>,
+    /// The picture is down; what follows is drawn over it.
+    down: bool,
     surface: Option<Com>,
     frame: u64,
     place: Option<String>,
@@ -124,17 +101,39 @@ struct Job {
     shared: Arc<Shared>,
     shot: Shot,
     target: (u32, u32),
+    haul: Haul,
 }
 
 /// DXVK's command thread is at the place in the game's frame where the picture goes.
-unsafe extern "system" fn record(image: vk::Image, job: *mut c_void) -> vk::CommandBuffer {
-    // SAFETY: `job` is the box handed to DXVK with this function, which it calls once.
-    let job = unsafe { Box::from_raw(job.cast::<Job>()) };
+unsafe extern "system" fn record(
+    image: vk::Image,
+    captured: *const Captured,
+    count: u32,
+    job: *mut c_void,
+) -> vk::CommandBuffer {
+    // SAFETY: `job` is the box handed to DXVK with this function, which it calls once, and there are `count` captured.
+    let (job, captured) = unsafe {
+        let captured = match count {
+            0 => &[][..],
+            _ => std::slice::from_raw_parts(captured, count as usize),
+        };
+        (Box::from_raw(job.cast::<Job>()), captured)
+    };
     let drawn = catch_unwind(AssertUnwindSafe(|| {
         let target = Target { image, width: job.target.0, height: job.target.1 };
+        let seen = job.haul.drawn(&job.shot.camera, captured).unwrap_or_else(|| {
+            say!("{} draws were caught and {count} captured", job.haul.len());
+            Seen::nothing()
+        });
         job.shared.with(|renderer| {
             // The place may have changed since the game's thread looked
-            renderer.has_scene().then(|| renderer.record(&job.shot, Some(target)))
+            let some = renderer.has_scene() || job.shared.stranger;
+            let seen = specter_render::Game {
+                drawn: &seen.drawn,
+                lasting: seen.lasting.as_deref(),
+                sky: seen.sky,
+            };
+            some.then(|| renderer.record(&job.shot, seen, Some(target)))
         })
     }));
     match drawn {
@@ -183,7 +182,12 @@ impl Live {
             lock,
         };
         let game = adapter();
-        let shared = Arc::new(Shared { renderer: Mutex::new(None), ready: AtomicBool::new(false) });
+        let shared = Arc::new(Shared {
+            renderer: Mutex::new(None),
+            ready: AtomicBool::new(false),
+            known: Mutex::new(None),
+            stranger: game.is_none(),
+        });
         let (wishes, wished) = channel();
         let loader = {
             let (shared, game) = (shared.clone(), game.clone());
@@ -197,17 +201,22 @@ impl Live {
         let mut live = Live {
             device,
             interop,
-            matrix_at: game.as_ref().map_or(0, |game| game.world_to_picture()),
+            catcher: Catcher::new(device, game.as_deref().map(|game| game.constants())),
+            sky: Sky::new(device),
+            known: None,
+            on: false,
             game,
-            matrix: [[0.0; 4]; 4],
             back: 0,
             size: (0, 0),
             target: 0,
             whole: true,
-            mask: 15,
-            bound: [0; 16],
+            in_front: false,
+            target_whole: 0,
+            textures: Textures::default(),
             copies: Vec::new(),
+            straight: Vec::new(),
             world: None,
+            down: false,
             surface: None,
             frame: 0,
             place: None,
@@ -229,7 +238,7 @@ impl Live {
 
     /// The references Specter itself keeps the device alive with.
     pub fn references(&self) -> u32 {
-        1 + u32::from(self.surface.is_some())
+        1 + u32::from(self.surface.is_some()) + self.sky.references() + self.catcher.references()
     }
 
     /// The device is about to be reset: nothing in its own memory may be left.
@@ -237,6 +246,18 @@ impl Live {
         if let Some(surface) = self.surface.take() {
             // SAFETY: the surface was made here, and its one reference kept.
             unsafe { surface.release() };
+        }
+        self.sky.release();
+        self.finish();
+        self.catcher.release();
+    }
+
+    /// Waits until everything asked of the card so far is done.
+    fn finish(&self) {
+        // SAFETY: the device is live, and this face of it lives in it.
+        unsafe { self.interop.function::<Unary<()>>(FLUSH_RENDERING_COMMANDS)(self.interop.0) };
+        if let Some(Err(error)) = self.shared.with(|renderer| renderer.finish()) {
+            say!("{error}");
         }
     }
 
@@ -261,10 +282,12 @@ impl Live {
         self.back = back as usize;
         self.target = self.back;
         self.whole = true;
-        self.mask = 15;
-        self.bound = [0; 16];
+        self.in_front = false;
         self.world = None;
         self.copies.clear();
+        self.straight.clear();
+        self.textures = Textures::default();
+        self.catcher.reset();
     }
 
     /// Vertex shader constants change.
@@ -272,11 +295,42 @@ impl Live {
     /// # Safety
     /// `values` is the address of `count` times four numbers.
     pub unsafe fn constants(&mut self, first: u32, values: *const [f32; 4], count: u32) {
-        let (first, at) = (first as usize, self.matrix_at);
-        for row in first.max(at)..(first + count as usize).min(at + 4) {
-            // SAFETY: the row is one of those given.
-            self.matrix[row - at] = unsafe { *values.add(row - first) };
-        }
+        // SAFETY: by the caller's word.
+        unsafe { self.catcher.constants(first, values, count) };
+    }
+
+    /// Pixel shader constants change.
+    ///
+    /// # Safety
+    /// `values` is the address of `count` times four numbers.
+    pub unsafe fn pixel_constants(&mut self, first: u32, values: *const [f32; 4], count: u32) {
+        // SAFETY: by the caller's word.
+        unsafe { self.catcher.pixel_constants(first, values, count) };
+    }
+
+    /// The game made a shader.
+    ///
+    /// # Safety
+    /// `code` is the address of a whole shader.
+    pub unsafe fn made_shader(&mut self, shader: *mut c_void, code: *const u32) {
+        // SAFETY: by the caller's word.
+        unsafe { self.catcher.made_shader(shader as usize, code) };
+    }
+
+    pub fn vertex_shader(&mut self, shader: *mut c_void) {
+        self.catcher.vertex_shader(shader as usize);
+    }
+
+    pub fn pixel_shader(&mut self, shader: *mut c_void) {
+        self.catcher.pixel_shader(shader as usize);
+    }
+
+    pub fn stream(&mut self, number: u32, buffer: *mut c_void, offset: u32, stride: u32) {
+        self.catcher.stream(number, buffer, offset, stride);
+    }
+
+    pub fn indices(&mut self, buffer: *mut c_void) {
+        self.catcher.indices(buffer);
     }
 
     pub fn render_target(&mut self, index: u32, surface: *mut c_void) {
@@ -284,38 +338,42 @@ impl Live {
             self.target = surface as usize;
             // Direct3D 9 opens the viewport to the whole of a new target
             self.whole = true;
+            self.in_front = false;
+            if self.target != self.back && self.target != 0 {
+                self.target_whole = Self::whole_of(self.target);
+                self.textures.painted.insert(self.target_whole);
+            }
         }
     }
 
     pub fn viewport(&mut self, area: [u32; 4], depth: [f32; 2]) {
-        self.whole = area == [0, 0, self.size.0, self.size.1] && depth[1] - depth[0] > 0.5;
+        self.whole = area == [0, 0, self.size.0, self.size.1];
+        self.in_front = depth[1] - depth[0] <= 0.5;
     }
 
     pub fn render_state(&mut self, state: u32, value: u32) {
-        const COLOR_WRITE_ENABLE: u32 = 168;
-        if state == COLOR_WRITE_ENABLE {
-            self.mask = value;
-        }
+        self.catcher.state(state, value);
     }
 
     pub fn texture(&mut self, stage: u32, texture: *mut c_void) {
-        if let Some(bound) = self.bound.get_mut(stage as usize) {
+        if let Some(bound) = self.textures.bound.get_mut(stage as usize) {
             *bound = texture as usize;
         }
     }
 
-    /// What a surface is part of: its texture, or itself.
-    fn whole_of(surface: usize) -> usize {
-        // SAFETY: the surface is one the game handed to Direct3D just now; the texture's address alone is kept.
-        unsafe {
-            match Com(surface as *mut c_void).ask(SURFACE_GET_CONTAINER, &TEXTURE) {
-                Some(texture) => {
-                    texture.release();
-                    texture.0 as usize
-                }
-                None => surface,
-            }
+    pub fn sampler_state(&mut self, sampler: u32, state: u32, value: u32) {
+        // ADDRESSU 1, ADDRESSV 2
+        if let Some(addresses) = self.textures.addresses.get_mut(sampler as usize)
+            && let Some(address) = addresses.get_mut((state as usize).wrapping_sub(1))
+        {
+            *address = value;
         }
+    }
+
+    /// What a surface the game just handed over is part of: its texture, or itself.
+    fn whole_of(surface: usize) -> usize {
+        // SAFETY: the surface is one the game handed to Direct3D just now.
+        unsafe { com::whole_of(surface) }
     }
 
     fn copied(&self, texture: usize) -> bool {
@@ -329,36 +387,134 @@ impl Live {
         }
     }
 
-    pub fn copy(&mut self, from: *mut c_void, to: *mut c_void) {
+    /// The game copies part of one surface to part of another.
+    pub fn copy(&mut self, from: *mut c_void, to: *mut c_void, how: Stretch) {
         let (from, to) = (from as usize, to as usize);
         if from == 0 || to == 0 || to == self.back {
             return;
         }
-        if from == self.back || (!self.copies.is_empty() && self.copied(Self::whole_of(from))) {
+        if from == self.back {
+            self.straight.retain(|(made, _)| *made != to);
+            self.straight.push((to, how));
+            self.mark(to);
+        } else if !self.copies.is_empty() && self.copied(Self::whole_of(from)) {
             self.mark(to);
         }
     }
 
-    /// The game is about to draw something.
-    pub fn draw(&mut self) {
-        if self.mask & 7 == 0 || self.back == 0 {
+    /// The game is about to read a surface back into its own memory, to save the picture or look at it.
+    pub fn read(&mut self, from: *mut c_void) {
+        if self.down || self.back == 0 {
             return;
         }
-        let from_copy = !self.copies.is_empty() && self.bound.iter().any(|at| self.copied(*at));
+        if from as usize == self.back {
+            self.put_down();
+        } else if let Some((to, how)) =
+            self.straight.iter().find(|(to, _)| *to == from as usize).copied()
+        {
+            // It copied the picture there before Specter's was in it
+            self.put_down();
+            if self.down {
+                // SAFETY: the same copy the game made this frame, between the same live surfaces.
+                unsafe { self.stretch(self.back, to, how) };
+            }
+        }
+    }
+
+    /// # Safety
+    /// Both are live surfaces of the device's, and the copy is one Direct3D 9 allows.
+    unsafe fn stretch(&self, from: usize, to: usize, how: Stretch) -> i32 {
+        const STRETCH_RECT: usize = 34;
+        type StretchRect = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const [i32; 4],
+            *mut c_void,
+            *const [i32; 4],
+            u32,
+        ) -> i32;
+        let part = |area: &Option<[i32; 4]>| area.as_ref().map_or(std::ptr::null(), |area| area);
+        // SAFETY: by the caller's word. Called from here, it is let through unseen.
+        unsafe {
+            self.device.function::<StretchRect>(STRETCH_RECT)(
+                self.device.0,
+                from as *mut c_void,
+                part(&how.from),
+                to as *mut c_void,
+                part(&how.to),
+                how.filter,
+            )
+        }
+    }
+
+    /// The game is about to draw something. Without a call, it is from memory of its own. True where the draw is for
+    /// nothing: Specter's picture will hide it.
+    pub fn draw(&mut self, call: Option<Call>) -> bool {
+        // (what has no colours is drawn to ask how much of it can be seen, and the game waits for the answer)
+        if !self.catcher.colors() || self.back == 0 {
+            return false;
+        }
+        let mut bound = self.textures.bound.iter();
+        let from_copy = !self.copies.is_empty() && bound.any(|at| self.copied(*at));
         if self.target != self.back {
             if from_copy {
                 self.mark(self.target);
             }
-            return;
-        }
-        let [.., w] = self.matrix;
-        if w[..3] != [0.0; 3] {
-            if self.whole {
-                self.world = Some(self.matrix);
+            if self.on {
+                self.textures.seen(self.target_whole, &self.catcher.matrix());
             }
-        } else if self.world.is_some() && !from_copy {
-            // The first flat thing after the world that is not made of the picture itself: the game's panels begin
-            self.put_down();
+            return false;
+        }
+        let matrix = self.catcher.matrix();
+        if matrix[3][..3] == [0.0; 3] {
+            if !from_copy && !self.down {
+                // The first flat thing after the world that is not made of the picture itself: the game's panels begin
+                self.put_down();
+            }
+            return false;
+        }
+        if !self.whole || self.down {
+            return false;
+        }
+        if !self.in_front {
+            self.world = Some(matrix);
+        }
+        if let Some(call) = call
+            && !from_copy
+            && self.on
+        {
+            if self.catcher.behind() && !self.in_front {
+                self.draw_sky(&call, &matrix);
+                return self.on;
+            }
+            let drawing = self.game.as_ref().map_or(Drawing::Usual, |game| game.drawing());
+            if drawing == Drawing::Lasting {
+                self.catcher.renew();
+            }
+            let known = self.known.as_deref();
+            match self.catcher.catch(&call, known, &self.textures, self.in_front, drawing) {
+                Ok(true) => trace::note(|| format!("caught {drawing:?}")),
+                Ok(false) => trace::note(|| format!("left out {drawing:?}")),
+                Err(what) => {
+                    say!("{what}");
+                    (self.broken, self.on) = (true, false);
+                }
+            }
+        }
+        self.on
+    }
+
+    fn draw_sky(&mut self, call: &Call, matrix: &[[f32; 4]; 4]) {
+        let levels = self.game.as_ref().map_or(&[][..], |game| game.constants().levels);
+        let constants = self.catcher.vertex_constants();
+        // SAFETY: this is one of the game's draws, and goes to the live back buffer.
+        let drawn = unsafe { self.sky.draw(call, self.target, constants, matrix, levels) };
+        match drawn {
+            Ok(()) => trace::note(|| "the sky".into()),
+            Err(what) => {
+                say!("no sky: {what}");
+                (self.broken, self.on) = (true, false);
+            }
         }
     }
 
@@ -370,18 +526,34 @@ impl Live {
             self.put_down();
         }
         self.world = None;
+        self.down = false;
         self.copies.clear();
+        self.straight.clear();
+        self.catcher.next();
+        self.sky.next();
+        self.textures.next();
         if self.frame.is_multiple_of(LOOK_EVERY)
             && let Some(game) = &self.game
         {
             let place = game.place();
             if place != self.place {
                 self.shared.ready.store(false, Relaxed);
+                self.sky.forget();
                 if let Some(wishes) = &self.wishes {
                     let _ = wishes.send(place.clone());
                 }
                 self.place = place;
             }
+        }
+        self.on = !self.broken && self.shared.ready.load(Relaxed);
+        if let Some(game) = &self.game {
+            game.follow(self.on);
+        }
+        // (the loading thread sets this before it says the scene is ready)
+        if self.on
+            && let Ok(known) = self.shared.known.lock()
+        {
+            self.known.clone_from(&known);
         }
         if self.frame % TELL_EVERY == TELL_EVERY - 1
             && self.shared.ready.load(Relaxed)
@@ -394,21 +566,30 @@ impl Live {
 
     /// Puts Specter's picture over the game's, if the world was drawn since the last time.
     fn put_down(&mut self) {
-        let Some(matrix) = self.world.take() else { return };
-        if self.broken || !self.shared.ready.load(Relaxed) {
+        let seen = self.game.as_ref().filter(|_| self.on).and_then(|game| game.view());
+        // (what was drawn last may have been the surroundings, with a camera of their own)
+        let Some(matrix) = seen.or(self.world) else { return };
+        self.down = true;
+        if !self.on {
             return;
         }
         let Some(camera) = view::camera(&matrix) else { return };
         let (width, height) = self.size;
         let shot = Shot { camera, width, height, view: View::Color };
-        trace::note(|| format!("Specter's picture, from {camera:?}"));
-        if let Err(what) = self.draw_over(shot) {
+        if let Some(sky) = self.sky.texture()
+            && let Err(what) = self.catcher.catch_sky(sky)
+        {
+            say!("{what}");
+        }
+        let haul = self.catcher.haul();
+        trace::note(|| format!("Specter's picture, with {} caught, from {camera:?}", haul.len()));
+        if let Err(what) = self.draw_over(shot, haul) {
             say!("Specter's picture cannot be put into the game's: {what}");
             self.broken = true;
         }
     }
 
-    fn draw_over(&mut self, shot: Shot) -> Result<(), String> {
+    fn draw_over(&mut self, shot: Shot, haul: Haul) -> Result<(), String> {
         type CreateRenderTarget = unsafe extern "system" fn(
             *mut c_void,
             u32,
@@ -423,17 +604,13 @@ impl Live {
         type Record = unsafe extern "system" fn(
             *mut c_void,
             *mut c_void,
-            unsafe extern "system" fn(vk::Image, *mut c_void) -> vk::CommandBuffer,
+            unsafe extern "system" fn(
+                vk::Image,
+                *const Captured,
+                u32,
+                *mut c_void,
+            ) -> vk::CommandBuffer,
             *mut c_void,
-        ) -> i32;
-        const STRETCH_RECT: usize = 34;
-        type StretchRect = unsafe extern "system" fn(
-            *mut c_void,
-            *mut c_void,
-            *const c_void,
-            *mut c_void,
-            *const c_void,
-            u32,
         ) -> i32;
         let (device, (width, height)) = (self.device, self.size);
         let check = |result: i32, what: &str| {
@@ -456,7 +633,7 @@ impl Live {
                     *self.surface.insert(Com(made))
                 }
             };
-            let job = Job { shared: self.shared.clone(), shot, target: (width, height) };
+            let job = Job { shared: self.shared.clone(), shot, target: (width, height), haul };
             let job = Box::into_raw(Box::new(job));
             let result = std::mem::transmute::<*const c_void, Record>(hand_in)(
                 device.0,
@@ -468,15 +645,7 @@ impl Live {
                 drop(Box::from_raw(job));
             }
             check(result, "DXVK takes no commands")?;
-            let none = std::ptr::null();
-            let result = device.function::<StretchRect>(STRETCH_RECT)(
-                device.0,
-                surface.0,
-                none,
-                self.back as *mut c_void,
-                none,
-                0,
-            );
+            let result = self.stretch(surface.0 as usize, self.back, Stretch::default());
             check(result, "no copy")
         }
     }
@@ -484,6 +653,9 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
+        if let Some(game) = &self.game {
+            game.follow(false);
+        }
         self.wishes = None;
         // SAFETY: the device is still live: the game's last reference is gone, but not yet Specter's own.
         unsafe { self.interop.function::<Unary<()>>(FLUSH_RENDERING_COMMANDS)(self.interop.0) };
@@ -521,6 +693,9 @@ fn load(
     let store = renderer.store();
     *shared.renderer.lock().map_err(|_| "the renderer broke")? = Some(renderer);
     say!("renderer ready in {:.2} s", start.elapsed().as_secs_f32());
+    if game.is_none() {
+        shared.ready.store(true, Relaxed);
+    }
     while let Ok(mut wish) = wished.recv() {
         // Only the last one counts
         while let Ok(later) = wished.try_recv() {
@@ -537,9 +712,11 @@ fn load(
             }
         };
         let read = start.elapsed().as_secs_f32();
+        let known = Arc::new(Known::of(&scene));
         match store.load(&scene) {
             Ok(still) => {
                 shared.with(|renderer| renderer.show(Some(still)));
+                *shared.known.lock().map_err(|_| "the known scene broke")? = Some(known);
                 shared.ready.store(true, Relaxed);
                 let all = start.elapsed().as_secs_f32();
                 say!("{}: {place} ready in {all:.2} s, {read:.2} of them reading", game.name());

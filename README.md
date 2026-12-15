@@ -8,9 +8,9 @@ scene. Garry's Mod comes first. The engine knows nothing about any one game, so 
 
 | Step | What | State |
 |---|---|---|
-| 1 | Specter's `d3d9.dll` runs the game on Vulkan with ray tracing switched on | in progress |
-| 2 | The game's scene in the ray tracer: map, props, characters, lights | |
-| 3 | Wavelength path tracing with DLSS Ray Reconstruction | |
+| 1 | Specter's `d3d9.dll` runs the game on Vulkan with ray tracing switched on | done |
+| 2 | The game's scene in the ray tracer: map, props, characters, effects, mirrors, water | done |
+| 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | next |
 | 4 | Materials and surface depth from plain game textures | |
 | 5 | Refraction, colour splitting, caustics, thin films, water, fog | |
 | 6 | Traced sound | |
@@ -23,6 +23,10 @@ scene. Garry's Mod comes first. The engine knows nothing about any one game, so 
 ```
 game -> Specter's d3d9.dll -> DXVK (Direct3D 9 on Vulkan) -> Specter's Vulkan seam -> graphics card
 ```
+
+What the game draws is read from its own shader code, not from names: which constants place things in the world, which
+colour them, and which texture lies over which. Where Specter knows a game, as it does Garry's Mod, it also takes the
+map from the game's files, so that what is out of view still throws light and shadow.
 
 No game file is changed. Specter's DLLs sit next to the game's program and are found before the system's.
 
@@ -49,6 +53,11 @@ quickest check that a build works.
 
 `target/release/still <game folder> gm_construct tools/testbed/gm_construct.json <out folder>` draws places of a map
 through Specter's ray tracer, also without the game.
+
+`tools/testbed/tour.py <name>` runs a separate copy of Garry's Mod in `testbed/` through the same places, and keeps
+pictures and frame times in `runs/<name>`. With `SPECTER_GAME=none` Specter plays the stranger there: it uses nothing it
+knows of Garry's Mod, which is how other games will look to it. The goal is 150 frames a second at 1366x768 on a GeForce
+RTX 5060 Ti, without frame generation.
 
 ## Layout
 
