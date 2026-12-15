@@ -47,6 +47,9 @@ cargo build --release
 `target/release/d3d9_probe <d3d9.dll> <out.bmp>` draws a few frames through any `d3d9.dll` without a game, which is the
 quickest check that a build works.
 
+`target/release/still <game folder> gm_construct tools/testbed/gm_construct.json <out folder>` draws places of a map
+through Specter's ray tracer, also without the game.
+
 ## Layout
 
 | Path | Holds |
@@ -54,6 +57,8 @@ quickest check that a build works.
 | `crates/specter-core` | What every part shares |
 | `crates/specter-vk` | The Vulkan seam: adds ray tracing to the game's device |
 | `crates/capture-d3d9` | The `d3d9.dll` a Direct3D 9 game loads |
+| `crates/specter-render`, `shaders` | The Vulkan renderer and its Slang kernels |
+| `crates/game-gmod` | Garry's Mod's archives, maps, textures, materials and models |
 | `crates/specter-testbed` | Tests that need a graphics card but no game |
 | `third_party/dxvk`, `patches/dxvk` | DXVK, unmodified, and Specter's patches to it |
 | `tools` | Build and test scripts |

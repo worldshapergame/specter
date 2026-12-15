@@ -1,0 +1,33 @@
+//! Specter's renderer. It works on a Vulkan device someone else made: the game's, or a test's own.
+
+mod geometry;
+mod gpu;
+mod kernel;
+mod renderer;
+mod textures;
+
+pub use gpu::{Device, Gpu, QueueLock};
+pub use renderer::{Renderer, View};
+
+/// Why something on the graphics card could not be done.
+#[derive(Debug)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Error {}
+impl From<ash::vk::Result> for Error {
+    fn from(result: ash::vk::Result) -> Self {
+        Error(format!("Vulkan: {result}"))
+    }
+}
+impl From<gpu_allocator::AllocationError> for Error {
+    fn from(error: gpu_allocator::AllocationError) -> Self {
+        Error(format!("graphics memory: {error}"))
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

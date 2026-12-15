@@ -7,6 +7,14 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[dependencies]
+ash = { workspace = true }
+game-gmod = { workspace = true }
+png = "0.18"
+specter-core = { workspace = true }
+specter-render = { workspace = true }
+specter-vk = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",

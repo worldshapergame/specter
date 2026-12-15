@@ -13,6 +13,8 @@ ash = "0.38"
 windows-sys = "0.61"
 specter-core = { path = "crates/specter-core" }
 specter-vk = { path = "crates/specter-vk" }
+specter-render = { path = "crates/specter-render" }
+game-gmod = { path = "crates/game-gmod" }
 
 [profile.release]
 debug = 1

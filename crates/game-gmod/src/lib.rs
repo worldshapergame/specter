@@ -9,6 +9,7 @@ pub mod mdl;
 pub mod vmt;
 pub mod vpk;
 pub mod vtf;
+pub mod world;
 mod zip;
 
 pub use bytes::{Error, Result};

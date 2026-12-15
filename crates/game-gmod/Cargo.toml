@@ -9,3 +9,4 @@ repository.workspace = true
 [dependencies]
 lzma-rs = "0.3"
 memmap2 = "0.9"
+specter-core = { workspace = true }

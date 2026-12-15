@@ -1,0 +1,249 @@
+//! A map turned into Specter's scene.
+
+use crate::bsp::{self, Map};
+use crate::files::Files;
+use crate::vmt::{self, Vmt};
+use crate::vtf::{self, Format};
+use crate::{Result, mdl};
+use specter_core::scene::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Source's unit is an inch by the engine's own scale for its players and doors.
+pub const UNITS_PER_METER: f32 = 39.37;
+
+/// The engine's turn from pitch, yaw and roll in degrees, then a scale and a place.
+pub fn transform(angles: [f32; 3], scale: f32, origin: [f32; 3]) -> Transform {
+    let [(sp, cp), (sy, cy), (sr, cr)] = angles.map(|angle| angle.to_radians().sin_cos());
+    let turn = [
+        [cp * cy, sr * sp * cy - cr * sy, cr * sp * cy + sr * sy],
+        [cp * sy, sr * sp * sy + cr * cy, cr * sp * sy - sr * cy],
+        [-sp, sr * cp, cr * cp],
+    ];
+    std::array::from_fn(|row| {
+        let [x, y, z] = turn[row].map(|value| value * scale);
+        [x, y, z, origin[row]]
+    })
+}
+
+/// The view from a place, looking along pitch and yaw, as wide as the engine makes it: `fov` is meant for a 4:3 screen
+/// and wider ones see more.
+pub fn camera(position: [f32; 3], angles: [f32; 3], fov: f32, width: u32, height: u32) -> Camera {
+    let turn = transform(angles, 1.0, [0.0; 3]);
+    let column = |i: usize| [turn[0][i], turn[1][i], turn[2][i]];
+    let down = (fov.to_radians() / 2.0).tan() * 3.0 / 4.0;
+    Camera {
+        position,
+        forward: column(0),
+        right: column(1).map(|value| -value),
+        up: column(2),
+        tangent: [down * width as f32 / height as f32, down],
+    }
+}
+
+struct Builder<'a> {
+    files: &'a Files,
+    scene: Scene,
+    textures: HashMap<(String, bool), Option<u32>>,
+    materials: HashMap<String, u32>,
+}
+
+impl Builder<'_> {
+    fn texture(&mut self, name: &str, color: bool) -> Option<u32> {
+        if let Some(known) = self.textures.get(&(name.to_owned(), color)) {
+            return *known;
+        }
+        let name = name.strip_suffix(".vtf").unwrap_or(name);
+        let read = self.files.read(&format!("materials/{name}.vtf"));
+        let read = read.and_then(|file| vtf::read(&file).ok()).filter(|read| read.faces == 1);
+        let place = read.map(|read| {
+            self.scene.textures.push(Texture {
+                name: name.to_owned(),
+                width: read.width as u32,
+                height: read.height as u32,
+                pixels: match read.format {
+                    Format::Bc1 => Pixels::Bc1,
+                    Format::Bc2 => Pixels::Bc2,
+                    Format::Bc3 => Pixels::Bc3,
+                    Format::Rgba8 => Pixels::Rgba8,
+                    Format::Rgba16F => Pixels::Rgba16F,
+                },
+                color,
+                mips: Arc::new(read.mips),
+            });
+            self.scene.textures.len() as u32 - 1
+        });
+        self.textures.insert((name.to_owned(), color), place);
+        place
+    }
+
+    fn material(&mut self, name: &str) -> u32 {
+        if let Some(&known) = self.materials.get(name) {
+            return known;
+        }
+        let vmt = vmt::read(self.files, name).unwrap_or_else(|| Vmt {
+            color: [1.0; 3],
+            alpha: 1.0,
+            ..Vmt::default()
+        });
+        let material = Material {
+            name: name.to_owned(),
+            base: vmt.base.as_deref().and_then(|name| self.texture(name, true)),
+            base2: vmt.base2.as_deref().and_then(|name| self.texture(name, true)),
+            blend: match vmt.blend {
+                vmt::Blend::None => Blend::None,
+                vmt::Blend::Cutout(least) => Blend::Cutout(least),
+                vmt::Blend::Alpha => Blend::Alpha,
+                vmt::Blend::Add => Blend::Add,
+            },
+            two_sided: vmt.two_sided,
+            tint: vmt.color,
+            alpha: vmt.alpha,
+            opening: false,
+            unlit: vmt.unlit,
+        };
+        self.scene.materials.push(material);
+        let place = self.scene.materials.len() as u32 - 1;
+        self.materials.insert(name.to_owned(), place);
+        place
+    }
+
+    /// Adds a mesh made of pieces with one material each.
+    fn mesh<'p>(
+        &mut self,
+        name: String,
+        pieces: impl Iterator<Item = (u32, &'p [bsp::Vertex], &'p [u32])>,
+    ) -> Option<u32> {
+        let mut mesh = Mesh { name, ..Mesh::default() };
+        for (material, vertices, indices) in pieces {
+            let base = mesh.vertices.len() as u32;
+            mesh.parts.push(Part {
+                material,
+                first_index: mesh.indices.len() as u32,
+                indices: indices.len() as u32,
+            });
+            mesh.vertices.extend(vertices.iter().map(|v| Vertex {
+                position: v.position,
+                normal: v.normal,
+                uv: v.uv,
+                second: v.second,
+            }));
+            mesh.indices.extend(indices.iter().map(|index| index + base));
+        }
+        if mesh.indices.is_empty() {
+            return None;
+        }
+        self.scene.meshes.push(mesh);
+        Some(self.scene.meshes.len() as u32 - 1)
+    }
+
+    fn surfaces(&mut self, map: &Map, name: &str, parts: &[bsp::Part]) -> Option<u32> {
+        let materials: Vec<u32> =
+            parts.iter().map(|part| self.material(&map.materials[part.material])).collect();
+        let pieces = parts.iter().zip(materials);
+        self.mesh(
+            name.to_owned(),
+            pieces.map(|(part, material)| (material, &part.vertices[..], &part.indices[..])),
+        )
+    }
+
+    fn put(&mut self, mesh: Option<u32>, transform: Transform, layer: Layer) {
+        if let Some(mesh) = mesh {
+            self.scene.instances.push(Instance { mesh, transform, layer });
+        }
+    }
+}
+
+/// The map as it stands before anything moves. `files` gets the map's own files put in front.
+pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
+    let Some(file) = files.read(&format!("maps/{name}.bsp")) else {
+        return crate::bytes::fail(format!("no map {name}"));
+    };
+    let mut map = bsp::read(&file)?;
+    files.set_map(std::mem::take(&mut map.files));
+    let mut builder = Builder {
+        files,
+        scene: Scene { units_per_meter: UNITS_PER_METER, ..Scene::default() },
+        textures: HashMap::new(),
+        materials: HashMap::new(),
+    };
+
+    let world = builder.surfaces(&map, "world", &map.world);
+    builder.put(world, IN_PLACE, Layer::World);
+
+    builder.scene.materials.push(Material {
+        name: "opening".into(),
+        tint: [1.0; 3],
+        alpha: 1.0,
+        opening: true,
+        ..Material::default()
+    });
+    let opening = builder.scene.materials.len() as u32 - 1;
+    let pieces = map.openings.iter().map(|part| (opening, &part.vertices[..], &part.indices[..]));
+    let openings = builder.mesh("openings".into(), pieces);
+    builder.put(openings, IN_PLACE, Layer::World);
+
+    // The sky room, enlarged around its camera so that the camera stands where the world's origin is
+    let (grow, middle) = map.sky_room.map_or((1.0, [0.0; 3]), |room| (room.scale, room.origin));
+    let sky_room = builder.surfaces(&map, "sky room", &map.sky_parts);
+    let enlarged = transform([0.0; 3], grow, middle.map(|value| -value * grow));
+    builder.put(sky_room, enlarged, Layer::Far);
+
+    for entity in &map.entities {
+        let number = bsp::value(entity, "model").and_then(|model| model.strip_prefix('*'));
+        let Some(number) = number.and_then(|number| number.parse::<usize>().ok()) else { continue };
+        let Some(parts) = map.brushes.get(number).filter(|_| number > 0) else { continue };
+        let mesh = builder.surfaces(&map, &format!("*{number}"), parts);
+        let origin = bsp::vector(entity, "origin").unwrap_or_default();
+        let angles = bsp::vector(entity, "angles").unwrap_or_default();
+        builder.put(mesh, transform(angles, 1.0, origin), Layer::World);
+    }
+
+    let mut models = HashMap::new();
+    let mut meshes = HashMap::new();
+    for prop in &map.props {
+        let model = models
+            .entry(prop.model.as_str())
+            .or_insert_with(|| mdl::read(builder.files, &prop.model).unwrap_or_default());
+        let mesh = *meshes.entry((prop.model.as_str(), prop.skin)).or_insert_with(|| {
+            let skin = model.skins.get(prop.skin).or(model.skins.first())?;
+            let materials: Vec<u32> = model
+                .meshes
+                .iter()
+                .map(|mesh| builder.material(skin.get(mesh.material).map_or("", |name| name)))
+                .collect();
+            let pieces = model.meshes.iter().zip(materials);
+            builder.mesh(
+                prop.model.clone(),
+                pieces.map(|(mesh, material)| (material, &mesh.vertices[..], &mesh.indices[..])),
+            )
+        });
+        if prop.in_sky {
+            let origin = std::array::from_fn(|i| (prop.origin[i] - middle[i]) * grow);
+            builder.put(mesh, transform(prop.angles, prop.scale * grow, origin), Layer::Far);
+        } else {
+            builder.put(mesh, transform(prop.angles, prop.scale, prop.origin), Layer::World);
+        }
+    }
+    Ok((builder.scene, map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn looking_around() {
+        let ahead = camera([0.0; 3], [0.0; 3], 90.0, 1024, 768);
+        assert!(near(ahead.forward, [1.0, 0.0, 0.0]) && near(ahead.right, [0.0, -1.0, 0.0]));
+        assert!((ahead.tangent[0] - 1.0).abs() < 1e-6);
+        let left = camera([0.0; 3], [0.0, 90.0, 0.0], 90.0, 1366, 768);
+        assert!(near(left.forward, [0.0, 1.0, 0.0]));
+        let down = camera([0.0; 3], [90.0, 0.0, 0.0], 90.0, 1366, 768);
+        assert!(near(down.forward, [0.0, 0.0, -1.0]) && near(down.up, [1.0, 0.0, 0.0]));
+    }
+}

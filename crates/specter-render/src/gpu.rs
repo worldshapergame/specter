@@ -1,0 +1,342 @@
+//! The graphics card: memory, buffers, images and one-off work.
+
+use crate::{Error, Result};
+use ash::{khr, vk};
+use gpu_allocator::MemoryLocation;
+use gpu_allocator::vulkan::{
+    Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
+};
+use std::sync::Mutex;
+
+/// What the renderer needs to know of the device it works on.
+pub struct Device {
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub family: u32,
+    pub lock: QueueLock,
+}
+
+/// Keeps everyone else off the queue while work is handed in. A test's own device needs nothing here.
+pub struct QueueLock {
+    pub take: Box<dyn Fn() + Send + Sync>,
+    pub give: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Default for QueueLock {
+    fn default() -> Self {
+        QueueLock { take: Box::new(|| {}), give: Box::new(|| {}) }
+    }
+}
+
+pub struct Gpu {
+    pub device: ash::Device,
+    pub acceleration: khr::acceleration_structure::Device,
+    pub family: u32,
+    /// Where the memory behind an acceleration structure's building must begin.
+    pub scratch_alignment: u64,
+    /// Nanoseconds to a tick of the card's clock.
+    pub tick: f32,
+    queue: vk::Queue,
+    lock: QueueLock,
+    allocator: Mutex<Allocator>,
+    pool: Mutex<vk::CommandPool>,
+}
+
+pub struct Buffer {
+    pub raw: vk::Buffer,
+    pub size: u64,
+    pub address: u64,
+    allocation: Option<Allocation>,
+}
+
+impl Buffer {
+    /// The buffer's bytes, if the CPU can reach them.
+    pub fn bytes(&mut self) -> Option<&mut [u8]> {
+        self.allocation.as_mut()?.mapped_slice_mut()
+    }
+}
+
+pub struct Image {
+    pub raw: vk::Image,
+    pub view: vk::ImageView,
+    pub extent: vk::Extent2D,
+    allocation: Option<Allocation>,
+}
+
+impl Gpu {
+    pub fn new(with: Device) -> Result<Self> {
+        let Device { instance, physical, device, queue, family, lock } = with;
+        // SAFETY: the handles are live by the maker's word, and made with the features Specter asks for.
+        unsafe {
+            let mut structure = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut structure);
+            instance.get_physical_device_properties2(physical, &mut properties);
+            let tick = properties.properties.limits.timestamp_period;
+            let scratch_alignment =
+                u64::from(structure.min_acceleration_structure_scratch_offset_alignment);
+            let allocator = Allocator::new(&AllocatorCreateDesc {
+                instance: instance.clone(),
+                device: device.clone(),
+                physical_device: physical,
+                debug_settings: Default::default(),
+                buffer_device_address: true,
+                allocation_sizes: Default::default(),
+            })?;
+            let pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                None,
+            )?;
+            Ok(Gpu {
+                acceleration: khr::acceleration_structure::Device::new(&instance, &device),
+                device,
+                family,
+                scratch_alignment: scratch_alignment.max(1),
+                tick,
+                queue,
+                lock,
+                allocator: Mutex::new(allocator),
+                pool: Mutex::new(pool),
+            })
+        }
+    }
+
+    fn allocator(&self) -> Result<std::sync::MutexGuard<'_, Allocator>> {
+        self.allocator.lock().map_err(|_| Error("the memory manager broke earlier".into()))
+    }
+
+    pub fn buffer(
+        &self,
+        name: &str,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        location: MemoryLocation,
+    ) -> Result<Buffer> {
+        let size = size.max(16);
+        let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        // SAFETY: a plain buffer; its memory is bound right after it is made.
+        unsafe {
+            let raw = self
+                .device
+                .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
+            let bound = self.allocator()?.allocate(&AllocationCreateDesc {
+                name,
+                requirements: self.device.get_buffer_memory_requirements(raw),
+                location,
+                linear: true,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            });
+            let allocation = match bound {
+                Ok(allocation) => allocation,
+                Err(error) => {
+                    self.device.destroy_buffer(raw, None);
+                    return Err(error.into());
+                }
+            };
+            self.device.bind_buffer_memory(raw, allocation.memory(), allocation.offset())?;
+            let address = self
+                .device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw));
+            Ok(Buffer { raw, size, address, allocation: Some(allocation) })
+        }
+    }
+
+    /// A buffer the CPU writes, holding `data`.
+    pub fn staging(&self, name: &str, data: &[u8]) -> Result<Buffer> {
+        let mut buffer = self.buffer(
+            name,
+            data.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        match buffer.bytes().and_then(|to| to.get_mut(..data.len())) {
+            Some(to) => to.copy_from_slice(data),
+            None => return Err(Error("memory the CPU cannot reach".into())),
+        }
+        Ok(buffer)
+    }
+
+    /// A buffer in the card's memory, filled once.
+    pub fn filled(&self, name: &str, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Buffer> {
+        let staging = self.staging(name, data)?;
+        let usage = usage | vk::BufferUsageFlags::TRANSFER_DST;
+        let buffer = self.buffer(name, data.len() as u64, usage, MemoryLocation::GpuOnly)?;
+        self.once(|commands| {
+            let copy = vk::BufferCopy::default().size(data.len() as u64);
+            // SAFETY: both buffers are at least as large as the copy and live until `once` returns.
+            unsafe { self.device.cmd_copy_buffer(commands, staging.raw, buffer.raw, &[copy]) };
+        })?;
+        self.free(staging);
+        Ok(buffer)
+    }
+
+    pub fn free(&self, mut buffer: Buffer) {
+        // SAFETY: the caller is done with it on the card.
+        unsafe { self.device.destroy_buffer(buffer.raw, None) };
+        if let (Some(allocation), Ok(mut allocator)) = (buffer.allocation.take(), self.allocator())
+        {
+            let _ = allocator.free(allocation);
+        }
+    }
+
+    pub fn image(
+        &self,
+        name: &str,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        mips: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Image> {
+        // SAFETY: a plain two-dimensional image; its memory is bound before the view is made.
+        unsafe {
+            let raw = self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(extent.into())
+                    .mip_levels(mips)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .usage(usage),
+                None,
+            )?;
+            let bound = self.allocator()?.allocate(&AllocationCreateDesc {
+                name,
+                requirements: self.device.get_image_memory_requirements(raw),
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            });
+            let allocation = match bound {
+                Ok(allocation) => allocation,
+                Err(error) => {
+                    self.device.destroy_image(raw, None);
+                    return Err(error.into());
+                }
+            };
+            self.device.bind_image_memory(raw, allocation.memory(), allocation.offset())?;
+            let view = self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(raw)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(whole(mips)),
+                None,
+            )?;
+            Ok(Image { raw, view, extent, allocation: Some(allocation) })
+        }
+    }
+
+    pub fn free_image(&self, mut image: Image) {
+        // SAFETY: the caller is done with it on the card.
+        unsafe {
+            self.device.destroy_image_view(image.view, None);
+            self.device.destroy_image(image.raw, None);
+        }
+        if let (Some(allocation), Ok(mut allocator)) = (image.allocation.take(), self.allocator()) {
+            let _ = allocator.free(allocation);
+        }
+    }
+
+    /// Records work, hands it in and waits for it.
+    pub fn once(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        let pool = self.pool.lock().map_err(|_| Error("recording broke earlier".into()))?;
+        // SAFETY: the pool is this thread's while the lock is held, and nothing is freed before the fence says done.
+        unsafe {
+            let info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(*pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let commands = self.device.allocate_command_buffers(&info)?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device.begin_command_buffer(commands[0], &begin)?;
+            record(commands[0]);
+            self.device.end_command_buffer(commands[0])?;
+            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let submitted =
+                self.submit(&vk::SubmitInfo::default().command_buffers(&commands), fence);
+            let waited = match submitted {
+                Ok(()) => {
+                    self.device.wait_for_fences(&[fence], true, u64::MAX).map_err(Error::from)
+                }
+                Err(error) => Err(error),
+            };
+            self.device.destroy_fence(fence, None);
+            self.device.free_command_buffers(*pool, &commands);
+            waited
+        }
+    }
+
+    pub fn submit(&self, work: &vk::SubmitInfo, fence: vk::Fence) -> Result<()> {
+        (self.lock.take)();
+        // SAFETY: the queue is ours alone between the two calls around this one.
+        let result =
+            unsafe { self.device.queue_submit(self.queue, std::slice::from_ref(work), fence) };
+        (self.lock.give)();
+        Ok(result?)
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        if let Ok(pool) = self.pool.lock() {
+            // SAFETY: nothing recorded from it is still running; `once` waits for its work.
+            unsafe { self.device.destroy_command_pool(*pool, None) };
+        }
+    }
+}
+
+/// All levels of a colour image.
+pub fn whole(mips: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(mips)
+        .layer_count(1)
+}
+
+/// Waits for everything before to be written before anything after begins: one barrier that is always right.
+pub fn full_barrier(device: &ash::Device, commands: vk::CommandBuffer) {
+    let barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+    // SAFETY: the caller records `commands` now.
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            commands,
+            &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier)),
+        );
+    }
+}
+
+/// Moves an image from one use to another.
+pub fn transition(
+    device: &ash::Device,
+    commands: vk::CommandBuffer,
+    image: vk::Image,
+    mips: u32,
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+) {
+    let barrier = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(from)
+        .new_layout(to)
+        .image(image)
+        .subresource_range(whole(mips));
+    // SAFETY: the caller records `commands` now and owns the image.
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            commands,
+            &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&barrier)),
+        );
+    }
+}

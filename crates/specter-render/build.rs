@@ -1,0 +1,66 @@
+//! Compiles shaders/*.slang that have an entry point (`[shader("compute")]`) to SPIR-V with slangc, found through
+//! SLANGC, the Vulkan SDK or the path.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn slangc() -> PathBuf {
+    let name = if cfg!(windows) { "slangc.exe" } else { "slangc" };
+    if let Some(path) = std::env::var_os("SLANGC") {
+        return path.into();
+    }
+    let sdk = std::env::var_os("VULKAN_SDK").map(PathBuf::from);
+    let candidates =
+        sdk.iter().flat_map(|sdk| [sdk.join("Bin").join(name), sdk.join("bin").join(name)]);
+    candidates.into_iter().find(|path| path.exists()).unwrap_or_else(|| name.into())
+}
+
+fn main() {
+    let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-env-changed=SLANGC");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&shaders)
+        .expect("the shaders folder")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ending| ending == "slang"))
+        .collect();
+    files.sort();
+    for file in files {
+        println!("cargo:rerun-if-changed={}", file.display());
+        let text = std::fs::read_to_string(&file).expect("a shader");
+        if !text.contains("[shader(\"compute\")]") {
+            continue;
+        }
+        let spirv = out.join(file.file_stem().unwrap()).with_extension("spv");
+        let mut command = Command::new(slangc());
+        command
+            .arg(&file)
+            .args(["-target", "spirv", "-profile", "spirv_1_5", "-entry", "main"])
+            .args([
+                "-stage",
+                "compute",
+                "-O2",
+                "-fvk-use-scalar-layout",
+                "-fvk-use-entrypoint-name",
+            ])
+            .args(["-matrix-layout-row-major", "-I"])
+            .arg(&shaders)
+            .arg("-o")
+            .arg(&spirv);
+        match command.output() {
+            Ok(result) if result.status.success() => {}
+            Ok(result) => panic!(
+                "{}:\n{}{}",
+                file.display(),
+                String::from_utf8_lossy(&result.stderr),
+                String::from_utf8_lossy(&result.stdout)
+            ),
+            Err(error) => {
+                panic!("slangc does not start ({error}): install the Vulkan SDK or set SLANGC")
+            }
+        }
+    }
+}

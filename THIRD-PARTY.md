@@ -4,6 +4,9 @@
 |---|---|---|
 | [DXVK](https://github.com/doitsujin/dxvk) 3.2.1 | Direct3D 9 on Vulkan; built from source with the patches in `patches/dxvk` | zlib/libpng |
 | [ash](https://github.com/ash-rs/ash) | Vulkan from Rust | MIT or Apache-2.0 |
+| [gpu-allocator](https://github.com/Traverse-Research/gpu-allocator) | Graphics memory | MIT or Apache-2.0 |
+| [bytemuck](https://github.com/Lokathor/bytemuck), [memmap2](https://github.com/RazrFalcon/memmap2-rs), [lzma-rs](https://github.com/gendx/lzma-rs), [png](https://github.com/image-rs/image-png) | Reading and writing files | MIT, some also Apache-2.0 or Zlib |
+| [Slang](https://github.com/shader-slang/slang) | Compiles the kernels; only at build time | Apache-2.0 with LLVM exception |
 | [windows-rs](https://github.com/microsoft/windows-rs) | Windows from Rust | MIT or Apache-2.0 |
 
 DXVK's own licence and those of what it includes are in `third_party/dxvk`.
