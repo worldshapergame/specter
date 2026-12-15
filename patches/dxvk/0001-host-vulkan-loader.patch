@@ -1,0 +1,41 @@
+diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
+index 96ae240f..8fa5b345 100644
+--- a/src/d3d9/d3d9.def
++++ b/src/d3d9/d3d9.def
+@@ -28,3 +28,5 @@ EXPORTS
+   
+   Direct3DCreate9On12 @20
+   Direct3DCreate9On12Ex @21
++
++  specter_set_vulkan_loader @40
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index a9d8ffb9..d6d83920 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -7,6 +7,13 @@
+ #include "../util/util_string.h"
+ #include "../util/util_win32_compat.h"
+ 
++static PFN_vkGetInstanceProcAddr g_specterLoaderProc = nullptr;
++
++// Specter: call before the first Direct3DCreate9. Every Vulkan function DXVK uses then comes from this one.
++extern "C" __declspec(dllexport) void __stdcall specter_set_vulkan_loader(PFN_vkGetInstanceProcAddr proc) {
++  g_specterLoaderProc = proc;
++}
++
+ namespace dxvk::vk {
+ 
+   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
+@@ -45,6 +52,12 @@ namespace dxvk::vk {
+   }
+ 
+   LibraryLoader::LibraryLoader() {
++    // Specter: the host DLL may stand between DXVK and the Vulkan loader
++    if (g_specterLoaderProc) {
++      m_getInstanceProcAddr = g_specterLoaderProc;
++      return;
++    }
++
+     std::tie(m_library, m_getInstanceProcAddr) = loadVulkanLibrary();
+   }
+ 

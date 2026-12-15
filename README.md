@@ -1,0 +1,64 @@
+# Specter
+
+Specter replaces the light and sound of 3D games with a physical simulation, in real time: light traced by wavelength
+instead of red, green and blue, materials recognised from how they look and behave, and sound traced through the same
+scene. Garry's Mod comes first. The engine knows nothing about any one game, so others can follow.
+
+**State: being built. There is nothing to install yet.**
+
+| Step | What | State |
+|---|---|---|
+| 1 | Specter's `d3d9.dll` runs the game on Vulkan with ray tracing switched on | in progress |
+| 2 | The game's scene in the ray tracer: map, props, characters, lights | |
+| 3 | Wavelength path tracing with DLSS Ray Reconstruction | |
+| 4 | Materials and surface depth from plain game textures | |
+| 5 | Refraction, colour splitting, caustics, thin films, water, fog | |
+| 6 | Traced sound | |
+| 7 | Frame generation, AMD cards, Linux | |
+| 8 | Launcher and first release | |
+| 9 | Other games: Direct3D 11, then 12, Vulkan and OpenGL | |
+
+## How it gets into a game
+
+```
+game -> Specter's d3d9.dll -> DXVK (Direct3D 9 on Vulkan) -> Specter's Vulkan seam -> graphics card
+```
+
+No game file is changed. Specter's DLLs sit next to the game's program and are found before the system's.
+
+**Multiplayer:** Specter is for singleplayer and for playing with friends. It puts its own code in the game, so it is
+meant to be used with Garry's Mod started with `-insecure`, which keeps it off servers that use VAC. It does not hide
+from anti-cheat, and will not.
+
+## Building
+
+Windows, with Rust, Python, Git, the Vulkan SDK and a 64-bit MinGW-w64 GCC on the path:
+
+```sh
+git clone --recursive https://github.com/worldshapergame/specter
+cd specter
+pip install meson ninja
+bash tools/build_dxvk.sh
+cargo build --release
+```
+
+`target/release/d3d9.dll` and `build/dxvk/specter_dxvk.dll` belong side by side.
+
+`target/release/d3d9_probe <d3d9.dll> <out.bmp>` draws a few frames through any `d3d9.dll` without a game, which is the
+quickest check that a build works.
+
+## Layout
+
+| Path | Holds |
+|---|---|
+| `crates/specter-core` | What every part shares |
+| `crates/specter-vk` | The Vulkan seam: adds ray tracing to the game's device |
+| `crates/capture-d3d9` | The `d3d9.dll` a Direct3D 9 game loads |
+| `crates/specter-testbed` | Tests that need a graphics card but no game |
+| `third_party/dxvk`, `patches/dxvk` | DXVK, unmodified, and Specter's patches to it |
+| `tools` | Build and test scripts |
+
+## Licence
+
+Specter is [MIT](LICENSE). What it builds on is listed in [THIRD-PARTY.md](THIRD-PARTY.md). Specter is not affiliated
+with Valve, Facepunch Studios, NVIDIA or AMD.

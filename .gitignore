@@ -1,0 +1,9 @@
+/target/
+/build/
+/testbed/
+/dist/
+/.sdks/
+/runs/
+*.log
+*.pdb
+__pycache__/

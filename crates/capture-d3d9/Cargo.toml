@@ -1,0 +1,21 @@
+[package]
+name = "capture-d3d9"
+description = "Specter's d3d9.dll: stands between a Direct3D 9 game and DXVK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "d3d9"
+crate-type = ["cdylib"]
+
+[dependencies]
+specter-core = { workspace = true }
+specter-vk = { workspace = true }
+ash = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+] }

@@ -1,0 +1,11 @@
+[package]
+name = "specter-vk"
+description = "Specter's place between a game's Vulkan calls and the Vulkan loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ash = { workspace = true }
+specter-core = { workspace = true }
