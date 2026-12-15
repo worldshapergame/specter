@@ -98,6 +98,72 @@ struct Lamp
     int picture;
     float3 up;
     uint throws;    // not 0: it throws that picture
+    float bright;   // how bright an eye finds its strength
+};
+
+// A place on a patch of the scene, where its light is looked at.
+struct Spot
+{
+    float3 place;
+    uint flat;
+    uint normal;
+    uint far;
+};
+
+// What is being learnt of a patch's light.
+struct Known
+{
+    Bands rest;  // what falls there but straight from sun and known lamps
+    float sun;   // how often the sun got there
+    float suns;  // of so many times
+    float count; // how often it was looked at
+    float split; // how sure it is that a wall goes through it
+    float3 anchor; // where that is judged from
+    float direct;
+};
+
+// And what came of it, for all who meet it.
+struct Gist
+{
+    Bands all;  // the light that falls there
+    uint2 rest; // that of it which is neither straight from the sun nor from a lamp it knows
+    uint flags;
+    float sun;  // how often the sun gets there
+};
+
+static const uint GIST_READY = 1;
+static const uint GIST_MIXED = 2; // shadows end on it
+static const uint GIST_SPLIT = 4; // a wall goes through it: it is not known which side it speaks of
+
+struct Cells
+{
+    uint* keys;   // 0: nothing is kept there
+    uint* used;   // the frame it was last asked for in
+    uint* met;    // and the one light went over it in
+    Spot* spots;
+    Known* known;
+    Gist* gists;
+    uint* lamps;  // for each some lamps it knows: their numbers from 1, and how often each gets there in the upper half
+    uint* tests;  // what was learnt of those since: how often it was looked for, and in the lower half how often it was there
+    float2* tallies; // and all that until then
+    uint* list;   // the ones to look at in this frame
+};
+
+// How much work there is for a pass that finds out only then.
+struct Count
+{
+    uint3 groups;
+    uint items;
+
+    // Where the next one goes.
+    static uint add(Count* count)
+    {
+        uint at;
+        InterlockedAdd(count.items, 1, at);
+        if (at % 64 == 0)
+            InterlockedAdd(count.groups.x, 1);
+        return at;
+    }
 };
 
 // What light falls on in a pixel of the traced picture.
@@ -107,13 +173,14 @@ struct Seen
     uint flat;
     uint2 color; // how much of the light that falls there comes to the eye, of each wavelength; all 0: nothing does
     uint normal;
-    uint layer;  // LAYER_ it belongs to
+    uint layer;  // LAYER_ it belongs to, and over that what is said where it is used
 };
 
 // What the card keeps from frame to frame, for itself.
 struct State
 {
     float skyMean; // the brightness of what the picture of the sky sends down
+    uint2 used;    // how many patches were asked for, in frames of even and of odd number
 };
 
 struct Frame
@@ -143,6 +210,10 @@ struct Frame
     float3 sunTowards;
     float sunRadius;
     Bands skyPlain; // the sky's light, where there is no picture of it
+    Cells cells;
+    Count* counts;  // of the patches to look at, then of the places light is still to be found for
+    Seen* later;    // those: with the pixel each is for over its layer
+    uint lampsFixed; // the lamps from there on come, go and move
 };
 
 // The scene says where the world ends in sky: light comes from nowhere else.

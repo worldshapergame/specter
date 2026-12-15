@@ -28,6 +28,8 @@ pub struct GpuLamp {
     up: [f32; 3],
     /// It throws one.
     throws: u32,
+    /// How bright an eye finds its strength.
+    bright: f32,
 }
 
 impl GpuLamp {
@@ -39,6 +41,7 @@ impl GpuLamp {
             strength: spectral::light(lamp.strength),
             far: lamp.far.into(),
             holder: lamp.holder,
+            bright: spectral::brightness(lamp.strength),
             ..GpuLamp::zeroed()
         };
         match lamp.beam {
@@ -56,7 +59,7 @@ impl GpuLamp {
                 all =
                     GpuLamp { along, right: over(right), up: over(up), picture, throws: 1, ..all };
                 if picture < 0 {
-                    all.strength = [0.0; 8];
+                    all = all.dimmed(0.0);
                 }
             }
         }
@@ -65,6 +68,7 @@ impl GpuLamp {
 
     pub fn dimmed(mut self, by: f32) -> Self {
         self.strength = self.strength.map(|band| band * by);
+        self.bright *= by;
         self
     }
 }

@@ -1,5 +1,6 @@
 //! The passes that draw a frame, and the frames on their way to the screen.
 
+use crate::cells::{self, Cells};
 use crate::clean::{Cleaner, resource};
 use crate::clock::{Clock, Times};
 use crate::geometry::{Placed, Top};
@@ -13,7 +14,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::scene::{Beam, Camera, Lamp};
-use specter_core::spectral::Bands;
+use specter_core::spectral::{Bands, brightness};
 use specter_vendor::reconstruction::Inputs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,6 +86,12 @@ struct Frame {
     sun_towards: [f32; 3],
     sun_radius: f32,
     sky_plain: Bands,
+    cells: cells::Lists,
+    counts: u64,
+    later: u64,
+    /// The lamps from there on come, go and move.
+    lamps_fixed: u32,
+    spare: u32,
 }
 
 /// For `Frame::flags`.
@@ -96,10 +103,6 @@ const SEEN: u64 = 32;
 const SUM: u64 = 16;
 /// `State` there, with room to grow.
 const STATE: u64 = 256;
-
-fn brightness([red, green, blue]: [f32; 3]) -> f32 {
-    0.2126 * red + 0.7152 * green + 0.0722 * blue
-}
 
 /// A number below 1 that no earlier one is close to, for each number from 1: Halton's.
 fn spread_out(mut number: u32, base: u32) -> f32 {
@@ -177,6 +180,8 @@ struct Traced {
     fresh: bool,
     /// What light falls on in each pixel.
     seen: Buffer,
+    /// And where it comes from, if that is not known.
+    later: Buffer,
     /// For the slow way, what it has come to so far.
     sum: Option<Buffer>,
 }
@@ -184,7 +189,7 @@ struct Traced {
 impl Traced {
     fn retire(self, held: &mut Held) {
         held.images.extend(self.images);
-        held.buffers.push(self.seen);
+        held.buffers.extend([self.seen, self.later]);
         held.buffers.extend(self.sum);
     }
 }
@@ -215,9 +220,14 @@ pub struct Renderer {
     pool: vk::DescriptorPool,
     sky: Kernel,
     primary: Kernel,
+    bounce: Kernel,
+    keep: Kernel,
+    learn: Kernel,
+    later: Kernel,
     light: Kernel,
     truth: Kernel,
     finish: Kernel,
+    cells: Cells,
     /// What the card keeps for itself from frame to frame.
     state: Buffer,
     /// How many pictures the slow way has added up, and how the last one was taken.
@@ -301,6 +311,14 @@ impl Renderer {
             let sky = Kernel::new(device, layout, sky)?;
             let primary = include_bytes!(concat!(env!("OUT_DIR"), "/primary.spv"));
             let primary = Kernel::new(device, layout, primary)?;
+            let bounce = include_bytes!(concat!(env!("OUT_DIR"), "/bounce.spv"));
+            let bounce = Kernel::new(device, layout, bounce)?;
+            let keep = include_bytes!(concat!(env!("OUT_DIR"), "/keep.spv"));
+            let keep = Kernel::new(device, layout, keep)?;
+            let learn = include_bytes!(concat!(env!("OUT_DIR"), "/learn.spv"));
+            let learn = Kernel::new(device, layout, learn)?;
+            let later = include_bytes!(concat!(env!("OUT_DIR"), "/later.spv"));
+            let later = Kernel::new(device, layout, later)?;
             let light = include_bytes!(concat!(env!("OUT_DIR"), "/light.spv"));
             let light = Kernel::new(device, layout, light)?;
             let truth = include_bytes!(concat!(env!("OUT_DIR"), "/truth.spv"));
@@ -353,9 +371,14 @@ impl Renderer {
                 pool,
                 sky,
                 primary,
+                bounce,
+                keep,
+                learn,
+                later,
                 light,
                 truth,
                 finish,
+                cells: Cells::new(gpu)?,
                 state,
                 summed: (0, None),
                 summed_lamps: Vec::new(),
@@ -393,6 +416,7 @@ impl Renderer {
             old.retire(&mut self.leaving);
         }
         self.before = None;
+        self.cells.forget();
         self.summed = (0, None);
         // What stays does so in its own place only
         self.lasting.retire(&mut self.leaving);
@@ -479,7 +503,7 @@ impl Renderer {
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let buffer =
                 |name, size| gpu.buffer(name, pixels * size, storage, MemoryLocation::GpuOnly);
-            let seen = buffer("seen", SEEN)?;
+            let [seen, later] = [buffer("seen", SEEN)?, buffer("later", SEEN)?];
             let slow = self.options.light == Light::Truth;
             let sum = slow.then(|| buffer("sum", SUM)).transpose()?;
             let mut images = Vec::new();
@@ -493,7 +517,7 @@ impl Renderer {
                 }
             }
             if let Ok(images) = images.try_into() {
-                self.traced = Some(Traced { images, fresh: true, seen, sum });
+                self.traced = Some(Traced { images, fresh: true, seen, later, sum });
             }
         }
         // (without a cleaner there is still something to name in its place, as small as can be)
@@ -647,6 +671,11 @@ impl Renderer {
                 sun_towards: sun.map_or([0.0, 0.0, 1.0], |(sun, _)| sun.towards),
                 sun_radius: sun.map_or(0.0, |(sun, _)| sun.radius),
                 sky_plain: sky_light.map_or([0.0; 8], |(_, bands)| *bands),
+                cells: self.cells.lists(),
+                counts: self.cells.counts.address,
+                later: images.later.address,
+                lamps_fixed: of_map.len() as u32,
+                spare: 0,
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -689,15 +718,28 @@ impl Renderer {
             }
             let sets = [slot.set, store.texture_set];
             let address = slot.numbers.address.to_le_bytes();
-            let run = |kernel: &Kernel, [width, height]: [u32; 2]| {
+            let ready = |kernel: &Kernel| {
                 let compute = vk::PipelineBindPoint::COMPUTE;
                 device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &sets, &[]);
                 let stages = vk::ShaderStageFlags::COMPUTE;
                 device.cmd_push_constants(commands, self.layout, stages, 0, &address);
                 device.cmd_bind_pipeline(commands, compute, kernel.pipeline);
+            };
+            let run = |kernel: &Kernel, [width, height]: [u32; 2]| {
+                ready(kernel);
                 device.cmd_dispatch(commands, width.div_ceil(8), height.div_ceil(8), 1);
                 gpu::full_barrier(device, commands);
             };
+            let counts = self.cells.counts.raw;
+            let run_counted = |kernel: &Kernel, count: u64| {
+                ready(kernel);
+                device.cmd_dispatch_indirect(commands, counts, count);
+                gpu::full_barrier(device, commands);
+            };
+            self.cells.begin(gpu, commands);
+            // (how many patches were asked for in this frame: after `skyMean`)
+            device.cmd_fill_buffer(commands, self.state.raw, 4 + 4 * u64::from(number & 1), 4, 0);
+            gpu::full_barrier(device, commands);
             if sky.is_some() {
                 run(&self.sky, [1, 1]);
             }
@@ -708,6 +750,16 @@ impl Renderer {
                 run(&self.primary, traced);
                 slot.clock.part(gpu, commands, "first");
                 if shot.view == View::Color {
+                    run(&self.bounce, traced);
+                    slot.clock.part(gpu, commands, "bounce");
+                    ready(&self.keep);
+                    device.cmd_dispatch(commands, cells::GROUPS, 1, 1);
+                    gpu::full_barrier(device, commands);
+                    slot.clock.part(gpu, commands, "keep");
+                    run_counted(&self.learn, cells::LEARN);
+                    slot.clock.part(gpu, commands, "learn");
+                    run_counted(&self.later, cells::LATER);
+                    slot.clock.part(gpu, commands, "later");
                     run(&self.light, traced);
                     slot.clock.part(gpu, commands, "light");
                 }
@@ -925,10 +977,23 @@ impl Drop for Renderer {
         }
         gpu.free(std::mem::take(&mut self.finished));
         gpu.free(std::mem::take(&mut self.state));
+        for buffer in self.cells.retire() {
+            gpu.free(buffer);
+        }
         // SAFETY: as above; nothing made here is used after this.
         unsafe {
             let device = &gpu.device;
-            let kernels = [&self.sky, &self.primary, &self.light, &self.truth, &self.finish];
+            let kernels = [
+                &self.sky,
+                &self.primary,
+                &self.bounce,
+                &self.keep,
+                &self.learn,
+                &self.later,
+                &self.light,
+                &self.truth,
+                &self.finish,
+            ];
             let kernels = kernels.map(|kernel| kernel.pipeline);
             for pipeline in kernels.into_iter().chain([self.makers.vertices, self.makers.triangles])
             {

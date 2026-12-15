@@ -97,7 +97,7 @@ struct Sight
             {
                 if (half > 0)
                     fade(1e9);
-                return hit.any || layer == LAYER_HELD || (frame->flags & FRAME_CLOSED) == 0;
+                return hit.any || (layer & LAYER_WORLD) == 0 || (frame->flags & FRAME_CLOSED) == 0;
             }
             Surface s = hit.surface;
             nearest = hit.distance * 1.000001 + 1e-4;

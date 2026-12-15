@@ -59,6 +59,24 @@ Hit trace(float3 from, float3 along, float nearest, uint layers, float spread)
     return hit;
 }
 
+// How much gets through what a shadow ray may have met, and what has no holes for light stops it.
+float lets(Surface s, Material m)
+{
+    if ((m.flags & MATERIAL_MEDIUM) != 0)
+        return 1;
+    // (what is only there to shine does not stop light)
+    if ((m.flags & MATERIAL_ADD) != 0)
+        return 1;
+    Shown shown = shownAt(m, s, 0.05 * s.texelSpread);
+    if ((m.flags & MATERIAL_CUTOUT) != 0)
+        return shown.alpha >= m.cutout ? 0 : 1;
+    if ((m.flags & MATERIAL_MULTIPLY) != 0)
+        return min(m.cutout * dot(shown.color + shown.glow, float3(0.2126, 0.7152, 0.0722)), 1);
+    if ((m.flags & MATERIAL_ALPHA) != 0)
+        return 1 - saturate(shown.alpha);
+    return 0;
+}
+
 // How much light gets from one place to another: walls stop it from either side, see-through surfaces let some by.
 float passage(float3 from, float3 along, float distance, uint layers)
 {
@@ -76,43 +94,45 @@ float passage(float3 from, float3 along, float distance, uint layers)
             continue;
         Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
             query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
-        Material m = frame->materials[s.material];
-        if ((m.flags & MATERIAL_MEDIUM) != 0)
-            continue;
-        // (what is only there to shine does not stop light)
-        if ((m.flags & MATERIAL_ADD) != 0)
-            continue;
-        Shown shown = shownAt(m, s, 0.05 * s.texelSpread);
-        if ((m.flags & MATERIAL_CUTOUT) != 0)
-            through *= shown.alpha >= m.cutout ? 0 : 1;
-        else if ((m.flags & MATERIAL_MULTIPLY) != 0)
-            through *= min(m.cutout * dot(shown.color + shown.glow, float3(0.2126, 0.7152, 0.0722)), 1);
-        else if ((m.flags & MATERIAL_ALPHA) != 0)
-            through *= 1 - saturate(shown.alpha);
-        else
-            through = 0;
+        through *= lets(s, frame->materials[s.material]);
         if (through < 0.003)
             query.CommitNonOpaqueTriangleHit();
     }
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0 : through;
 }
 
-// Whether the sky is there behind everything. Where the game says where its world ends, nowhere else; so no light gets in
-// where the map's maker left a wall out.
-bool opens(float3 from, float3 along)
+// How much light gets to a place in the world from behind the sky. Where the game says where its world ends, that is
+// where a ray meets such an end before anything else, and nowhere else; so no light gets in where the map's maker left a
+// wall out.
+float passageOfSky(float3 from, float3 along, uint layers)
 {
     if ((frame->flags & FRAME_CLOSED) == 0)
-        return true;
+        return passage(from, along, 1e7, layers);
     RayDesc ray;
     ray.Origin = from;
     ray.Direction = along;
     ray.TMin = 0;
     ray.TMax = 1e7;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, LAYER_OPENING, ray);
-    query.Proceed();
-    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    RayQuery<RAY_FLAG_NONE> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, layers | LAYER_OPENING, ray);
+    float through = 1;
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+            continue;
+        Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
+            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
+        through *= lets(s, frame->materials[s.material]);
+        if (through < 0.003)
+            query.Abort();
+    }
+    bool opens = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT
+        && query.CommittedInstanceContributionToHitGroupIndex() == OPENS && query.CommittedTriangleFrontFace();
+    return opens && through >= 0.003 ? through : 0;
 }
+
+// What the renderer says of an instance that is an end of the world.
+static const uint OPENS = 1;
 
 // A place far enough out of a surface that a ray from there does not meet it again.
 float3 outOf(float3 place, float3 flat)
@@ -149,6 +169,16 @@ struct Lit
     }
 };
 
+Lit litAt(Seen seen)
+{
+    Lit lit;
+    lit.place = seen.place;
+    lit.flat = unpackDirection(seen.flat);
+    lit.normal = unpackDirection(seen.normal);
+    lit.far = (seen.layer & LAYER_FAR) != 0;
+    return lit;
+}
+
 // The sun's light on a surface.
 Bands sunOn(Lit lit, inout Random random)
 {
@@ -158,9 +188,7 @@ Bands sunOn(Lit lit, inout Random random)
     if (frame->sun.most() <= 0 || upright <= 0 || dot(along, lit.flat) <= 0)
         return Bands(0);
     float3 from = lit.start();
-    float through = passage(from, along, 1e7, lit.layers());
-    if (through <= 0 || (!lit.far && !opens(from, along)))
-        return Bands(0);
+    float through = lit.far ? passage(from, along, 1e7, LAYER_FAR) : passageOfSky(from, along, lit.layers());
     return frame->sun * (through * upright);
 }
 

@@ -368,7 +368,11 @@ impl Placed {
                 transform: vk::TransformMatrixKHR { matrix },
                 // (its number is its place in the list, filled in there)
                 instance_custom_index_and_mask: vk::Packed24_8::new(0, mask),
-                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, 0),
+                // (a number the kernels read for free: whether this is where the world ends in sky)
+                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+                    (mask == self::mask(Layer::Opening)).into(),
+                    0,
+                ),
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
                     device_handle: structure,
                 },

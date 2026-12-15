@@ -8,6 +8,7 @@
 //! `<name>.light`: width and height, then three numbers for each pixel. tools/testbed/same_light.py compares such files.
 
 use game_gmod::{files::Files, world};
+use specter_core::spectral::brightness;
 use specter_render::{Gpu, Options, Renderer, Shot, View};
 use std::path::Path;
 use std::time::Instant;
@@ -88,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sum = std::env::var_os("SPECTER_SUM").is_some();
     for stop in stops(&std::fs::read_to_string(list)?) {
         let mut picture = Vec::new();
-        let (mut wide, mut added, mut light) = (0, 0.0, Vec::new());
+        let (mut wide, mut added, mut light, mut squares) = (0, 0.0, Vec::new(), Vec::new());
         for left in (0..frames.max(1)).rev() {
             let [down, across, roll] = stop.angles;
             let angles = [down, across - degrees * left as f32, roll];
@@ -102,8 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (width, one) = renderer.light()?;
                 (wide, added) = (width, added + 1.0);
                 light.resize(one.len(), [0.0; 3]);
-                for (all, one) in light.iter_mut().zip(one) {
+                squares.resize(one.len(), 0.0);
+                for ((all, square), one) in light.iter_mut().zip(&mut squares).zip(one) {
                     *all = std::array::from_fn(|i| all[i] + one[i]);
+                    *square += brightness([one[0], one[1], one[2]]).powi(2);
                 }
             }
         }
@@ -114,6 +117,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let path = Path::new(out).join(format!("{}.png", stop.name));
         specter_testbed::save_png(&path, width, height, &picture)?;
         if sum {
+            // How far a pixel of one picture is off, on average, beside how bright it is
+            let off = light.iter().zip(&squares).map(|(all, square)| {
+                let mean = brightness(all.map(|all| all / added));
+                (square / added - mean * mean).max(0.0).sqrt() / mean.max(1e-4)
+            });
+            println!("    noise {:.3}", off.sum::<f32>() / light.len().max(1) as f32);
             let size = [wide, light.len() as u32 / wide.max(1)];
             let mut file = size.map(u32::to_le_bytes).as_flattened().to_vec();
             let numbers = light.as_flattened().iter().map(|value| value / added);

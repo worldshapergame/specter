@@ -17,6 +17,11 @@ pub const TO_COLOR: [Bands; 3] = [
     [0.11377, 0.34914, 0.55272, 0.11049, -0.08432, -0.03156, -0.00955, -0.00069],
 ];
 
+/// How bright an eye finds light of this red, green and blue.
+pub fn brightness([red, green, blue]: [f32; 3]) -> f32 {
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
+}
+
 pub fn color(light: &Bands) -> [f32; 3] {
     TO_COLOR.map(|share| share.iter().zip(light).map(|(a, b)| a * b).sum())
 }
