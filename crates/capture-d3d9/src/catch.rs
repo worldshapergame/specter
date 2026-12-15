@@ -1,13 +1,17 @@
 //! Takes from the game's draws what is not in the still scene: whatever moves, and whatever nobody knew of.
 
 use crate::com::{ADD_REF, Com, Unary};
-use crate::shader::{Alpha, Code, Look, Matrices, Meaning, Paint, Share, layer, look};
+use crate::rest::{Rest, Resting, Rows};
+use crate::shader::{
+    Alpha, Code, Look, Made, Matrices, Meaning, Paint, Share, layer, look, scales,
+};
 use crate::{dxvk, trace};
 use specter_core::game::{Constants, Drawing};
 use specter_core::known::{Corner, Known};
+use specter_core::say;
 use specter_core::scene::{Blend, Camera, Gloss, Layer, Transform};
 use specter_core::view;
-use specter_render::{Captured, Drawn, FOLDED, Finish, Shape, Shown};
+use specter_render::{Captured, Drawn, FOLDED, Finish, Kept, Shape, Shown};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
@@ -108,11 +112,17 @@ pub struct Caught {
     /// As in [`Drawn`].
     names: [u64; 2],
     place: [f32; 3],
+    /// What it is kept under from now on; 0: it is not.
+    keep: u32,
 }
 
 /// What DXVK captured, as the renderer takes it.
 pub struct Seen {
     pub drawn: Vec<Drawn>,
+    /// What is kept from now on, each with its number.
+    pub keep: Vec<(u32, Drawn)>,
+    /// What is seen of that which is kept.
+    pub kept: Vec<Kept>,
     /// What stays, if that is not the same as before.
     pub lasting: Option<Vec<Drawn>>,
     pub sky: Option<Shown>,
@@ -120,7 +130,8 @@ pub struct Seen {
 
 impl Seen {
     pub fn nothing() -> Self {
-        Seen { drawn: Vec::new(), lasting: Some(Vec::new()), sky: None }
+        let (drawn, keep, kept) = (Vec::new(), Vec::new(), Vec::new());
+        Seen { drawn, keep, kept, lasting: Some(Vec::new()), sky: None }
     }
 }
 
@@ -130,6 +141,10 @@ pub struct Haul {
     /// Each with whether what it saw was given as the eye sees it already.
     cameras: Vec<(Camera, bool)>,
     caught: Vec<Caught>,
+    /// What is seen of that which is kept already, each with its camera.
+    kept: Vec<(u32, usize)>,
+    /// What is not kept any more.
+    pub gone: Vec<u32>,
     /// One more texture comes after them all: the sky.
     sky: bool,
     folded_normals: bool,
@@ -142,6 +157,11 @@ impl Haul {
         self.caught.len()
     }
 
+    /// How many things it has besides those, which are kept.
+    pub fn resting(&self) -> usize {
+        self.kept.len()
+    }
+
     /// Puts what DXVK captured together with what was known of it. `None`: they do not belong together.
     pub fn drawn(&self, world: &Camera, captured: &[Captured]) -> Option<Seen> {
         // The surroundings have a camera of their own, somewhere else
@@ -149,7 +169,7 @@ impl Haul {
             camera.position.iter().zip(world.position).all(|(a, b)| (a - b).abs() < 0.5)
         };
         (captured.len() == self.caught.len() + usize::from(self.sky)).then(|| {
-            let (mut now, mut lasting) = (Vec::new(), Vec::new());
+            let (mut now, mut keep, mut lasting) = (Vec::new(), Vec::new(), Vec::new());
             let mut last = *world;
             // What is in the eye's own space is seen from wherever the eye was just before
             let cameras: Vec<Camera> = self
@@ -190,12 +210,24 @@ impl Haul {
                 };
                 match caught.drawing {
                     Drawing::Lasting => lasting.push(drawn),
+                    _ if caught.keep != 0 => keep.push((caught.keep, drawn)),
                     _ => now.push(drawn),
                 }
             }
+            let kept = self.kept.iter().map(|&(number, camera)| {
+                let camera = cameras[camera];
+                let layer = if same(&camera) { Layer::World } else { Layer::Far };
+                Kept { number, camera, layer }
+            });
             let sky = captured.last().filter(|_| self.sky);
             Seen {
                 drawn: now,
+                kept: keep
+                    .iter()
+                    .map(|(number, drawn)| Kept::of(*number, drawn))
+                    .chain(kept)
+                    .collect(),
+                keep,
                 lasting: self.renewed.then_some(lasting),
                 sky: sky.map(|sky| (sky.textures[0], sky.layouts[0])),
             }
@@ -251,6 +283,7 @@ const PIXEL_CONSTANTS: usize = 224;
 
 /// The place on a texture is the first of its kind, and so is the colour: what `D3DDECLUSAGE` calls them.
 const PLACE: Meaning = (5, 0);
+const NORMAL: Meaning = (3, 0);
 const PAINT: Meaning = (10, 0);
 
 /// FNV-1a, over whole numbers.
@@ -265,6 +298,8 @@ fn number((usage, index): Meaning) -> u32 {
 
 /// One of the game's shaders.
 struct Shader {
+    /// No two have the same, and no one after another at the same address.
+    number: u64,
     code: Code,
     /// Which of a vertex shader's outputs are the colours of its vertices.
     paints: Vec<Paint>,
@@ -273,7 +308,46 @@ struct Shader {
 }
 
 /// What another pass over a draw has in common with it: vertices, indices, camera, the rest of the call, and its place.
-type Same = (usize, usize, usize, [u32; 5], [u32; 12]);
+type Same = (usize, usize, usize, [u32; 4], u64, [u32; 12]);
+
+/// The parts of pixel shader constants that make the whole picture brighter or darker, by number and part: what the game's
+/// own exposure is in, which says nothing of the things in the picture.
+#[derive(Default)]
+struct Levels {
+    found: Vec<(usize, usize)>,
+    /// The numbers of the shaders looked at for them.
+    asked: HashSet<u64>,
+    /// How many of those show a texture, and in how many each part does that.
+    textured: usize,
+    seen: HashMap<(usize, usize), usize>,
+}
+
+impl Levels {
+    /// One more shader, and what makes all it shows brighter. Gives those that turn out to be the game's exposure.
+    fn ask(&mut self, shader: u64, scales: Option<Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
+        // Something about one kind of thing is not in half of all shaders
+        const SHADERS: usize = 8;
+        // But games have the same exposure in another form for what is drawn otherwise, beside the first
+        const BESIDE: usize = 3;
+        let Some(scales) = scales.filter(|_| self.asked.insert(shader)) else { return Vec::new() };
+        self.textured += 1;
+        for part in scales {
+            *self.seen.entry(part).or_default() += 1;
+        }
+        let most = |count: usize| self.textured >= SHADERS && count * 2 >= self.textured;
+        let fresh = self.seen.iter().filter(|(part, _)| !self.found.contains(part));
+        let mut found: Vec<_> = fresh
+            .filter(|((number, _), count)| {
+                let mut beside = self.found.iter().map(|(number, _)| number);
+                most(**count) || **count >= BESIDE && beside.any(|one| one == number)
+            })
+            .map(|(part, _)| *part)
+            .collect();
+        found.sort_unstable();
+        self.found.extend(&found);
+        found
+    }
+}
 
 /// What two shaders make of a surface, and of a second texture over the first, where there is one.
 type Looks = (Option<Look>, Option<Look>);
@@ -291,6 +365,7 @@ pub struct Catcher {
     pixel_shader: usize,
     /// What the two make of a texture, with the constants the second one reads as they are now.
     looks: HashMap<(usize, usize, u64), Looks>,
+    levels: Levels,
     /// Whether a shader's colours are made of those of the texture at a stage.
     shown: HashMap<(usize, usize), bool>,
     /// The first of the four constants that take the world to the picture.
@@ -312,7 +387,145 @@ pub struct Catcher {
     leaving: Vec<(u32, Vec<Com>)>,
     /// What the renderer still shows of what stays is of no use any more.
     stale: bool,
+    resting: Resting,
+    /// What says where a vertex shader puts its vertices and what it gives them, for what is asked of it.
+    needs: HashMap<(usize, Outputs), Vec<Needs>>,
+    /// Those constants for the draw that is looked at.
+    parts: Vec<(Range<usize>, bool)>,
+    /// So many vertices may still be read in this frame.
+    to_read: u32,
+    made: u64,
 }
+
+/// Matches `SpecterAsked` in DXVK.
+#[repr(C)]
+struct Asked {
+    inputs: *const u16,
+    budget: *mut u32,
+    input_count: u32,
+    first_vertex: u32,
+    vertices: u32,
+    usage: u32,
+    index: u32,
+    reach: u32,
+}
+
+/// Matches `SpecterNamed` in DXVK.
+#[repr(C)]
+#[derive(Default)]
+struct Named {
+    number: u64,
+    lowest: u32,
+    highest: u32,
+}
+
+/// What some of a vertex shader's outputs are made from.
+struct Needs {
+    /// For as long as these components of constants are 0, or are not.
+    none: Vec<(usize, usize, bool)>,
+    /// `None`: there is no telling.
+    needed: Option<Needed>,
+}
+
+struct Needed {
+    /// Constants, and whether the last of each four is a way in the world.
+    parts: Vec<(Range<usize>, bool)>,
+    /// Those that begin a row, one of which is picked for each vertex.
+    picked: Vec<Range<usize>>,
+    /// What picks them, and how many constants further on each time.
+    reach: Option<(Meaning, usize)>,
+    /// What of a vertex goes into it.
+    inputs: Vec<u16>,
+    /// The first of four that take places of the model's own straight to the picture.
+    combined: Option<usize>,
+}
+
+/// What of a vertex shader's outputs is looked at, each with its parts: the place on the texture, the colour, and how
+/// much of it is there.
+type Outputs = [(u32, Range<usize>); 3];
+
+impl Needs {
+    fn of(
+        shader: &Shader,
+        outputs: Outputs,
+        picture_at: usize,
+        none: impl Fn(usize, usize) -> bool,
+    ) -> Needs {
+        let outputs = outputs.into_iter().filter(|(output, _)| *output != u32::MAX);
+        let outputs: Vec<(Meaning, Range<usize>)> =
+            outputs.map(|(output, part)| (((output >> 8) as u8, output as u8), part)).collect();
+        let mut asked = Vec::new();
+        let made = shader.code.made(&outputs, |row, component| {
+            let none = none(row, component);
+            asked.push((row, component, none));
+            none
+        });
+        let needed = made.and_then(|Made { by, onwards, inputs }| {
+            let picture = |at: usize| at..at + 4;
+            let combined = shader.matrices.filter(|matrices| !matrices.from_world);
+            let combined = combined.map(|matrices| matrices.picture);
+            // Where things have nothing but that, nothing says which of it is the thing and which is the eye
+            if combined == Some(picture_at) {
+                return None;
+            }
+            let model = shader.matrices.and_then(|matrices| matrices.model);
+            let runs = |rows: &mut dyn Iterator<Item = usize>| {
+                let mut runs: Vec<(Range<usize>, bool)> = Vec::new();
+                for row in rows {
+                    let ways = model.is_some_and(|model| (model..model + 3).contains(&row));
+                    match runs.last_mut().filter(|(run, of)| run.end == row && *of == ways) {
+                        Some((run, _)) => run.end += 1,
+                        None => runs.push((row..row + 1, ways)),
+                    }
+                }
+                runs
+            };
+            let mut plain = by.iter().copied().filter(|row| {
+                let seen = combined.is_some_and(|at| picture(at).contains(row));
+                !onwards.contains(row) && !picture(picture_at).contains(row) && !seen
+            });
+            let picked = runs(&mut onwards.iter().copied());
+            Some(Needed {
+                parts: runs(&mut plain),
+                picked: picked.into_iter().map(|(rows, _)| rows).collect(),
+                reach: shader.code.stride().filter(|_| !onwards.is_empty()),
+                // (the renderer takes the way a surface faces from the vertices too)
+                inputs: inputs.into_iter().chain([NORMAL]).map(|one| number(one) as u16).collect(),
+                combined,
+            })
+        });
+        Needs { none: asked, needed }
+    }
+}
+
+/// Where a model stands, from what takes its own places to the picture, `both`, and what takes those of the world there.
+fn standing(both: [[f32; 4]; 4], picture: [[f32; 4]; 4]) -> Option<[[f32; 4]; 3]> {
+    // How far away something is in numbers for the depth says nearly the same as its last row does
+    let rows = [0, 1, 3];
+    let seen: [[f64; 3]; 3] = rows.map(|row| std::array::from_fn(|i| picture[row][i].into()));
+    let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        std::array::from_fn(|i| a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3])
+    };
+    let across = [cross(seen[1], seen[2]), cross(seen[2], seen[0]), cross(seen[0], seen[1])];
+    let size: f64 = (0..3).map(|i| seen[0][i] * across[0][i]).sum();
+    let given: [[f64; 4]; 3] = rows.map(|row| {
+        std::array::from_fn(|i| {
+            let all = f64::from(both[row][i]);
+            if i == 3 { all - f64::from(picture[row][3]) } else { all }
+        })
+    });
+    let place: [[f32; 4]; 3] = std::array::from_fn(|row| {
+        std::array::from_fn(|i| {
+            let sum: f64 = (0..3).map(|k| across[k][row] * given[k][i]).sum();
+            (sum / size) as f32
+        })
+    });
+    place.iter().flatten().all(|number| number.is_finite()).then_some(place)
+}
+
+/// For so many frames the card may go on using what is of no more use.
+const FRAMES_ON_THEIR_WAY: u32 = 8;
+
 /// The place everything has that is not moved.
 const UNMOVED: Transform = specter_core::scene::IN_PLACE;
 
@@ -326,6 +539,10 @@ impl Catcher {
             vertex_shader: 0,
             pixel_shader: 0,
             looks: HashMap::new(),
+            levels: Levels {
+                found: game.map_or(Vec::new(), |game| game.levels.to_vec()),
+                ..Levels::default()
+            },
             shown: HashMap::new(),
             picture_at: game.map_or(0, |game| game.picture),
             model_at: game.map(|game| game.model),
@@ -339,6 +556,11 @@ impl Catcher {
             lasting: Vec::new(),
             leaving: Vec::new(),
             stale: false,
+            resting: Resting::default(),
+            needs: HashMap::new(),
+            parts: Vec::new(),
+            to_read: 0,
+            made: 0,
         };
         catcher.reset();
         catcher
@@ -383,10 +605,14 @@ impl Catcher {
         // SAFETY: no more than the caller says there are.
         let values = unsafe { std::slice::from_raw_parts(values, count) };
         self.pixel_constants[first..first + count].copy_from_slice(values);
-        // These say nothing of the things drawn
-        for (number, part) in self.game.map_or(&[][..], |game| game.levels) {
+        for (number, part) in &self.levels.found {
             self.pixel_constants[*number][*part] = 1.0;
         }
+    }
+
+    /// What is taken as 1 among the pixel shader's constants, for it is nothing but the game's exposure.
+    pub fn levels(&self) -> &[(usize, usize)] {
+        &self.levels.found
     }
 
     /// # Safety
@@ -398,6 +624,9 @@ impl Catcher {
         // An address may be given out again
         self.looks.retain(|(vertex, pixel, _), _| *vertex != shader && *pixel != shader);
         self.shown.retain(|(pixel, _), _| *pixel != shader);
+        self.needs.retain(|(vertex, _), _| *vertex != shader);
+        self.made += 1;
+        let number = self.made;
         let mut length = 1;
         // SAFETY: a shader goes on until its end mark; a comment, which may hold anything, says how long it is.
         let tokens = unsafe {
@@ -411,7 +640,7 @@ impl Catcher {
         match Code::read(tokens) {
             Some(code) => {
                 let (paints, matrices) = (code.paints(), code.matrices());
-                self.shaders.insert(shader, Shader { code, paints, matrices });
+                self.shaders.insert(shader, Shader { number, code, paints, matrices });
             }
             None => drop(self.shaders.remove(&shader)),
         }
@@ -494,6 +723,19 @@ impl Catcher {
         }
         let paints = self.shaders.get(&self.vertex_shader).map_or(&[][..], |it| &it.paints);
         let constants = &self.pixel_constants[..];
+        if self.game.is_none() && !self.levels.asked.contains(&pixel.number) {
+            let found = self.levels.ask(pixel.number, scales(&pixel.code, constants, paints));
+            if !found.is_empty() {
+                for (number, part) in found {
+                    say!(
+                        "the game's own exposure is in part {part} of pixel shader constant {number}"
+                    );
+                    self.pixel_constants[number][part] = 1.0;
+                }
+                self.looks.clear();
+                return self.look();
+            }
+        }
         let found = look(&pixel.code, constants, paints);
         let over = found.as_ref().and_then(|under| layer(&pixel.code, constants, paints, under));
         let found = (found, over);
@@ -547,7 +789,6 @@ impl Catcher {
 
     /// What stays is drawn anew from here on.
     pub fn renew(&mut self) {
-        const FRAMES_ON_THEIR_WAY: u32 = 8;
         if !std::mem::replace(&mut self.haul.renewed, true) {
             self.leaving.push((FRAMES_ON_THEIR_WAY, std::mem::take(&mut self.lasting)));
         }
@@ -556,6 +797,11 @@ impl Catcher {
     /// A frame is over.
     pub fn next(&mut self) {
         self.forget();
+        self.to_read = 1 << 16;
+        let left = self.resting.next();
+        if !left.is_empty() {
+            self.leaving.push((FRAMES_ON_THEIR_WAY, left));
+        }
         self.leaving.retain_mut(|(frames, textures)| {
             *frames -= 1;
             if *frames == 0 {
@@ -568,8 +814,16 @@ impl Catcher {
         });
     }
 
+    /// Nothing is kept from frame to frame any more: the game is somewhere else, or the renderer lost it.
+    pub fn start_over(&mut self) {
+        self.resting.clear();
+    }
+
     /// Lets go of the textures of what stays. The card must be done with every frame.
     pub fn release(&mut self) {
+        self.resting.clear();
+        let resting = self.resting.next();
+        self.leaving.push((1, resting));
         let leaving = self.leaving.drain(..).flat_map(|(_, textures)| textures);
         for texture in leaving.chain(self.lasting.drain(..)) {
             // SAFETY: each has a reference that was taken when it was caught.
@@ -581,7 +835,8 @@ impl Catcher {
     /// How many textures are kept alive here: each of them keeps the device alive in turn.
     pub fn references(&self) -> u32 {
         let leaving = self.leaving.iter().flat_map(|(_, textures)| textures);
-        leaving.chain(&self.lasting).map(|texture| texture.0).collect::<HashSet<_>>().len() as u32
+        let textures = leaving.chain(&self.lasting).map(|texture| texture.0 as usize);
+        textures.chain(self.resting.textures()).collect::<HashSet<_>>().len() as u32
     }
 
     /// The game draws `call` next, into its picture of the world: takes it along if it is something new. `in_front`
@@ -617,7 +872,7 @@ impl Catcher {
             base: call.base,
             first_index: call.first_index,
             indices: if indexed { corners } else { 0 },
-            linear: 1,
+            linear: 0b11,
             place: number(PLACE),
             paint: u32::MAX,
             paint_alpha: u32::MAX,
@@ -629,6 +884,18 @@ impl Catcher {
         };
         if known.is_some_and(|known| self.known(known, &place, &wanted)) {
             return Ok(false);
+        }
+        // Games name many more vertices than a draw has corners, and write the same indices somewhere else each time
+        let mut indices = call.first_index.into();
+        let mut named_all = !indexed;
+        if let Some(named) = self.named(&wanted) {
+            let last = wanted.first_vertex + wanted.vertices;
+            if named.lowest >= wanted.first_vertex && named.highest < last {
+                wanted.first_vertex = named.lowest;
+                wanted.vertices = named.highest - named.lowest + 1;
+            }
+            indices = named.number;
+            named_all = true;
         }
         let (look, over) = self.look();
         let stage = look.as_ref().map_or(Some(0), |look| look.texture);
@@ -649,6 +916,16 @@ impl Catcher {
         };
         wanted.paint = paint.map_or(u32::MAX, number);
         wanted.paint_alpha = paint_alpha.map_or(u32::MAX, number);
+        // The second of two textures that go over into each other, if its share has room where the alpha would be
+        let shader = self.shaders.get(&self.pixel_shader).filter(|_| look.is_some());
+        let mix = shader.and_then(|shader| shader.code.mix()).filter(|mix| {
+            let solid = matches!(blend, Blend::None | Blend::Cutout(_));
+            bound(Some(mix.texture)) != 0 && (solid || paint_alpha.is_none())
+        });
+        if let Some(mix) = mix {
+            wanted.textures[1] = bound(Some(mix.texture)) as *mut c_void;
+            wanted.paint_alpha = number(mix.by);
+        }
         // Shadows a game paints itself: the light here casts its own
         if textures.painted.contains(&texture) && matches!(blend, Blend::Multiply(_)) {
             return Ok(false);
@@ -664,7 +941,8 @@ impl Catcher {
             self.vertices.0,
             self.indices,
             self.haul.cameras.len(),
-            [self.vertices.1, call.base as u32, call.lowest, call.first_index, corners],
+            [self.vertices.1, call.base as u32, call.lowest, corners],
+            indices,
             std::array::from_fn(|i| place[i / 4][i % 4].to_bits()),
         );
         if let Some(before) = self.seen.get(&key) {
@@ -676,8 +954,6 @@ impl Catcher {
             return Ok(false);
         }
         let first = self.haul.len();
-        self.capture(&wanted)?;
-        self.keep(texture, drawing);
         let clamped = |stage: Option<usize>| {
             const CLAMP: u32 = 3;
             const BORDER: u32 = 4;
@@ -686,6 +962,7 @@ impl Catcher {
         };
         let mut finish = self.finish(look.as_ref());
         finish.clamped = clamped(stage);
+        finish.second = mix.map(|mix| mix.part as u8);
         let shines = look.as_ref().map_or(0.0, |look| look.mirrored);
         finish.gloss = match blend {
             Blend::None | Blend::Cutout(_) if finish.lit() => Gloss::solid(shines),
@@ -715,18 +992,31 @@ impl Catcher {
             on_top,
             glare: !tested && matches!(blend, Blend::Add | Blend::AddByAlpha),
             drawing,
-            names: self.names(call, corners, texture),
+            names: self.names(call, indices, corners, texture),
             place: std::array::from_fn(|row| place[row][3]),
+            keep: 0,
         };
         trace::note(|| format!("as {blend:?}, {finish:?}, painted by {paint:?}, {paint_alpha:?}"));
-        self.haul.caught.push(caught);
+        let mut shown = wanted.textures.iter();
+        let may_rest = named_all && shown.all(|at| !textures.painted.contains(&(*at as usize)));
+        match if may_rest { self.rest(call, indices, &wanted, &caught) } else { Rest::Moves } {
+            Rest::Kept(number) => self.haul.kept.push((number, caught.camera)),
+            rest => {
+                self.capture(&wanted)?;
+                for shown in wanted.textures {
+                    self.keep(shown as usize, drawing);
+                }
+                let keep = if let Rest::Keep(number) = rest { number } else { 0 };
+                self.haul.caught.push(Caught { keep, ..caught });
+            }
+        }
         if let Some(over) = over.filter(|over| bound(over.texture) != 0) {
-            wanted.textures[0] = bound(over.texture) as *mut c_void;
+            wanted.textures = [bound(over.texture) as *mut c_void, std::ptr::null_mut()];
             wanted.place = number(over.place.unwrap_or(PLACE));
             self.capture(&wanted)?;
             self.keep(bound(over.texture), drawing);
             let finish = Finish { clamped: clamped(over.texture), ..self.finish(Some(&over)) };
-            let names = self.names(call, corners, bound(over.texture));
+            let names = self.names(call, indices, corners, bound(over.texture));
             let second = Caught { blend: Blend::Alpha, on_top: true, finish, names, ..caught };
             self.haul.caught.push(second);
         }
@@ -734,15 +1024,127 @@ impl Catcher {
         Ok(true)
     }
 
+    /// Which vertices the indices of a draw name, where it has any.
+    fn named(&self, wanted: &Wanted) -> Option<Named> {
+        type Indices = unsafe extern "system" fn(*mut c_void, u32, u32, *mut Named) -> i32;
+        if wanted.indices == 0 {
+            return None;
+        }
+        let indices = dxvk::function("specter_indices\0")?;
+        let mut named = Named::default();
+        // SAFETY: the device is live in its own calls, and the function has this signature.
+        let read = unsafe {
+            let indices = std::mem::transmute::<*const c_void, Indices>(indices);
+            indices(self.device.0, wanted.first_index, wanted.indices, &mut named)
+        };
+        (read != 0).then_some(named)
+    }
+
+    /// Whether a draw is the same as it was for some time: that its vertices come out where they did, and look as they did.
+    fn rest(&mut self, call: &Call, indices: u64, wanted: &Wanted, caught: &Caught) -> Rest {
+        type Sources = unsafe extern "system" fn(*mut c_void, *mut Asked) -> u64;
+        let Caught { blend, finish, on_top, glare, behind, in_front, drawing, .. } = caught;
+        let in_eye = self.haul.cameras.get(caught.camera).is_none_or(|(_, in_eye)| *in_eye);
+        if *on_top || *glare || *behind || *in_front || in_eye || *drawing != Drawing::Usual {
+            return Rest::Moves;
+        }
+        // The game draws into what it shows, or looks for the viewer in it
+        if finish.mirror {
+            return Rest::Moves;
+        }
+        let Some(shader) = self.shaders.get(&self.vertex_shader) else { return Rest::Moves };
+        let part = finish.second.map_or(3, usize::from);
+        let outputs =
+            [(wanted.place, 0..2), (wanted.paint, 0..3), (wanted.paint_alpha, part..part + 1)];
+        let needs = self.needs.entry((self.vertex_shader, outputs.clone())).or_default();
+        let constants = &self.constants[..];
+        let none = |row: usize, i: usize| constants.get(row).is_some_and(|row| row[i] == 0.0);
+        let fits = |one: &Needs| one.none.iter().all(|(row, i, was)| none(*row, *i) == *was);
+        let at = needs.iter().position(fits).unwrap_or_else(|| {
+            // (where those that decide change all the time)
+            const MOST: usize = 16;
+            if needs.len() >= MOST {
+                needs.clear();
+            }
+            needs.push(Needs::of(shader, outputs, self.picture_at, none));
+            needs.len() - 1
+        });
+        let Some(needed) = &needs[at].needed else { return Rest::Moves };
+        let place = match needed.combined {
+            Some(at) => {
+                let four = |at: usize| constants.get(at..at + 4).and_then(|it| it.try_into().ok());
+                let found = four(at).zip(four(self.picture_at));
+                let Some(place) = found.and_then(|(both, picture)| standing(both, picture)) else {
+                    return Rest::Moves;
+                };
+                Some(place)
+            }
+            None => None,
+        };
+        let Some(sources) = dxvk::function("specter_sources\0") else { return Rest::Moves };
+        let ((usage, index), stride) = needed.reach.unwrap_or(((u8::MAX, 0), 0));
+        let mut asked = Asked {
+            inputs: needed.inputs.as_ptr(),
+            budget: &mut self.to_read,
+            input_count: needed.inputs.len() as u32,
+            first_vertex: call.base.wrapping_add_unsigned(wanted.first_vertex) as u32,
+            vertices: wanted.vertices,
+            usage: usage.into(),
+            index: index.into(),
+            reach: 0,
+        };
+        // SAFETY: the device is live in its own calls, the function has this signature, and all that is asked with lives.
+        let sources = unsafe {
+            let sources = std::mem::transmute::<*const c_void, Sources>(sources);
+            sources(self.device.0, &mut asked)
+        };
+        if sources == 0 {
+            return Rest::Moves;
+        }
+        let reach = match asked.reach {
+            _ if needed.reach.is_none() => CONSTANTS,
+            u32::MAX => CONSTANTS,
+            reach => reach as usize * stride,
+        };
+        self.parts.clear();
+        self.parts.extend_from_slice(&needed.parts);
+        let picked = needed.picked.iter().map(|rows| rows.start..(rows.end + reach).min(CONSTANTS));
+        self.parts.extend(picked.map(|rows| (rows, true)));
+        let (blend, how) = match *blend {
+            Blend::None => (0, 0.0),
+            Blend::Cutout(least) => (1, least),
+            Blend::Alpha => (2, 0.0),
+            Blend::Premultiplied => (3, 0.0),
+            Blend::AddByAlpha => (4, 0.0),
+            Blend::Add => (5, 0.0),
+            Blend::Multiply(by) => (6, by),
+        };
+        let what = [
+            sources,
+            shader.number,
+            wanted.textures[0] as u64,
+            wanted.textures[1] as u64,
+            u64::from(call.kind) << 32 | u64::from(call.count),
+            u64::from(call.base as u32) << 32 | u64::from(wanted.first_vertex),
+            indices,
+            u64::from(wanted.place) << 32 | u64::from(wanted.paint),
+            u64::from(wanted.paint_alpha) << 32 | u64::from(self.states[state::CULL]),
+            (blend as u64) << 32 | u64::from(f32::to_bits(how)),
+        ];
+        let hash = hash(what.into_iter().chain(finish.numbers().map(u64::from)));
+        let rows = Rows { constants, parts: &self.parts, place };
+        let textures = wanted.textures.map(|texture| texture as usize);
+        self.resting.meet(hash, &rows, wanted.vertices, textures)
+    }
+
     /// What a draw is known by in the next frame. Vertices the game makes anew for each frame are somewhere else then, so
     /// there is a second name without their place.
-    fn names(&self, call: &Call, corners: u32, texture: usize) -> [u64; 2] {
+    fn names(&self, call: &Call, indices: u64, corners: u32, texture: usize) -> [u64; 2] {
         let (buffer, offset, stride) = self.vertices;
         let what = [texture as u64, self.vertex_shader as u64, u64::from(corners)];
         let lies =
             [buffer as u64, self.indices as u64, u64::from(offset) << 32 | u64::from(stride)];
-        let begins =
-            [u64::from(call.base as u32) << 32 | u64::from(call.lowest), call.first_index.into()];
+        let begins = [u64::from(call.base as u32) << 32 | u64::from(call.lowest), indices];
         let loose = hash(what);
         [hash(lies.into_iter().chain(begins).chain([loose])), loose]
     }
@@ -789,7 +1191,10 @@ impl Catcher {
             let plain = light(plain.map(|n| n.max(0.0)));
             (plain, std::array::from_fn(|i| full[i] - plain[i]))
         };
-        let (tint, tint_by_alpha) = both(look.tint);
+        let (mut tint, mut tint_by_alpha) = both(look.tint);
+        // No surface gives back more light than it gets. What is beyond that is how the game writes down its light
+        let most = (0..3).map(|i| tint[i].max(tint[i] + tint_by_alpha[i])).fold(1.0, f32::max);
+        (tint, tint_by_alpha) = (tint.map(|n| n / most), tint_by_alpha.map(|n| n / most));
         let (glow, glow_by_alpha) = both(look.glow);
         Finish {
             tint,
@@ -827,6 +1232,7 @@ impl Catcher {
         self.seen.clear();
         self.haul.folded_normals = self.game.is_some_and(|game| game.folded_normals);
         self.haul.renewed |= std::mem::take(&mut self.stale);
+        self.haul.gone = self.resting.gone();
         std::mem::take(&mut self.haul)
     }
 
@@ -836,6 +1242,9 @@ impl Catcher {
         let haul = self.haul();
         // What was to be shown from now on never came to the renderer
         self.stale = haul.renewed;
+        let keep = haul.caught.iter().map(|caught| caught.keep).filter(|number| *number != 0);
+        self.resting.undo(&keep.collect::<Vec<_>>());
+        self.resting.not_told(haul.gone.clone());
         if haul.len() == 0 && !haul.sky {
             return;
         }
@@ -848,5 +1257,40 @@ impl Catcher {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_a_model_stands() {
+        let times = |a: [[f32; 4]; 4], b: [[f32; 4]; 4]| -> [[f32; 4]; 4] {
+            std::array::from_fn(|row| {
+                std::array::from_fn(|i| (0..4).map(|k| a[row][k] * b[k][i]).sum::<f32>())
+            })
+        };
+        // (as a game had it)
+        let picture = [
+            [-0.314_543_55, -0.544_724_9, 0.0, 2451.2],
+            [-0.201_391_61, 0.116_290_67, 1.094_362_7, 2145.1],
+            [0.847_167_85, -0.489_184_98, 0.207_883_7, -1966.4],
+            [0.847_078_26, -0.489_133_27, 0.207_861_72, -1963.2],
+        ];
+        let model = [
+            [0.6, -0.8, 0.0, 2926.0],
+            [0.8, 0.6, 0.0, -795.0],
+            [0.0, 0.0, 1.0, -1338.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let found = standing(times(picture, model), picture).expect("a plain place");
+        for (row, (found, model)) in found.iter().zip(model).enumerate() {
+            for i in 0..4 {
+                let most = if i == 3 { 0.01 } else { 2e-6 };
+                assert!((found[i] - model[i]).abs() < most, "{row} {i}: {} {}", found[i], model[i]);
+            }
+        }
+        assert_eq!(standing([[0.0; 4]; 4], [[0.0; 4]; 4]), None);
     }
 }

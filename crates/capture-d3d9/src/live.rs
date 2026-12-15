@@ -39,6 +39,8 @@ struct Shared {
     renderer: Mutex<Option<Renderer>>,
     /// The scene on the card is the one the game is in.
     ready: AtomicBool,
+    /// What the renderer should have kept from earlier frames it does not have.
+    lost: AtomicBool,
     /// What is in it, for telling it from all else the game draws.
     known: Mutex<Option<Arc<Known>>>,
     /// Nothing is known about the game, so there is no scene but what it draws.
@@ -98,6 +100,8 @@ pub struct Live {
     frame: u64,
     /// After how many frames the log says what they took.
     tell_every: u64,
+    /// How many things the last picture had that were drawn anew, and how many that are kept.
+    drew: (usize, usize),
     place: Option<String>,
     shared: Arc<Shared>,
     wishes: Option<Sender<Option<String>>>,
@@ -141,14 +145,24 @@ unsafe extern "system" fn record(
             let some = renderer.has_scene() || job.shared.stranger;
             let seen = specter_render::Game {
                 drawn: &seen.drawn,
+                keep: &seen.keep,
+                kept: &seen.kept,
+                gone: &job.haul.gone,
                 lasting: seen.lasting.as_deref(),
                 sky: seen.sky,
                 lamps: &job.lamps,
                 flickers: &job.flickers,
             };
-            some.then(|| renderer.record(&job.shot, seen, Some(target)))
+            let recorded = some.then(|| renderer.record(&job.shot, seen, Some(target)));
+            if renderer.lost() {
+                job.shared.lost.store(true, Relaxed);
+            }
+            recorded
         })
     }));
+    if !matches!(drawn, Ok(Some(Some(Ok(_))))) {
+        job.shared.lost.store(true, Relaxed);
+    }
     match drawn {
         Ok(Some(Some(Ok(commands)))) => return commands,
         Ok(Some(Some(Err(error)))) => say!("no picture: {error}"),
@@ -200,6 +214,7 @@ impl Live {
         let shared = Arc::new(Shared {
             renderer: Mutex::new(None),
             ready: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             known: Mutex::new(None),
             stranger: game.is_none(),
         });
@@ -238,6 +253,7 @@ impl Live {
             surface: None,
             frame: 0,
             tell_every: if std::env::var_os("SPECTER_TIMES").is_some() { 64 } else { 2048 },
+            drew: (0, 0),
             place: None,
             shared,
             wishes: Some(wishes),
@@ -371,8 +387,10 @@ impl Live {
         self.in_front = depth[1] - depth[0] <= 0.5;
     }
 
-    pub fn render_state(&mut self, state: u32, value: u32) {
+    /// True where it is nothing to Direct3D.
+    pub fn render_state(&mut self, state: u32, value: u32) -> bool {
         self.catcher.state(state, value);
+        self.game.as_ref().is_some_and(|game| game.notes(state, value))
     }
 
     pub fn texture(&mut self, stage: u32, texture: *mut c_void) {
@@ -561,7 +579,7 @@ impl Live {
     }
 
     fn draw_sky(&mut self, call: &Call, matrix: &[[f32; 4]; 4]) {
-        let levels = self.game.as_ref().map_or(&[][..], |game| game.constants().levels);
+        let levels = self.catcher.levels();
         let constants = self.catcher.vertex_constants();
         // SAFETY: this is one of the game's draws, and goes to the live back buffer.
         let drawn = unsafe { self.sky.draw(call, self.target, constants, matrix, levels) };
@@ -588,6 +606,9 @@ impl Live {
         self.copies.clear();
         self.straight.clear();
         self.catcher.next();
+        if self.shared.lost.swap(false, Relaxed) {
+            self.catcher.start_over();
+        }
         self.sky.next();
         self.textures.next();
         if self.frame.is_multiple_of(LOOK_EVERY)
@@ -597,6 +618,7 @@ impl Live {
             if place != self.place {
                 self.shared.ready.store(false, Relaxed);
                 self.sky.forget();
+                self.catcher.start_over();
                 if let Some(wishes) = &self.wishes {
                     let _ = wishes.send(place.clone());
                 }
@@ -621,7 +643,9 @@ impl Live {
             let all: f32 = parts.iter().map(|(_, time)| time).sum();
             let parts: Vec<_> =
                 parts.iter().map(|(name, time)| format!("{name} {time:.3}")).collect();
+            let (moving, kept) = self.drew;
             say!("on the card: {all:.3} ms over {frames} frames: {}", parts.join(", "));
+            say!("things in the last picture: {moving} drawn anew, {kept} kept");
         }
         self.frame += 1;
     }
@@ -644,6 +668,7 @@ impl Live {
             say!("{what}");
         }
         let haul = self.catcher.haul();
+        self.drew = (haul.len(), haul.resting());
         trace::note(|| format!("Specter's picture, with {} caught, from {camera:?}", haul.len()));
         if let Err(what) = self.draw_over(shot, haul) {
             say!("Specter's picture cannot be put into the game's: {what}");
@@ -697,8 +722,7 @@ impl Live {
             };
             let (mut lamps, mut flickers) = (Vec::new(), Vec::new());
             if let Some(game) = &self.game {
-                game.lamps(&mut lamps);
-                game.flickers(&mut flickers);
+                game.lamps(&mut lamps, &mut flickers);
             }
             let meter = self.known.as_ref().map_or(1.0, |known| known.units_per_meter);
             self.carried.mark(&shot.camera, meter, &mut lamps);
@@ -723,9 +747,7 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        if let Some(game) = &self.game {
-            game.follow(false);
-        }
+        // The adapter is told nothing: a device mostly goes last of all, when there is no game left to set anything in
         self.wishes = None;
         // SAFETY: the device is still live: the game's last reference is gone, but not yet Specter's own.
         unsafe { self.interop.function::<Unary<()>>(FLUSH_RENDERING_COMMANDS)(self.interop.0) };

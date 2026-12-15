@@ -85,12 +85,148 @@ impl Drawn {
         let some = glow.iter().zip(glow_by_alpha).any(|(a, b)| *a > 0.0 || a + b > 0.0);
         some && !matches!(self.blend, Blend::Multiply(_))
     }
+
+    /// How many triangles there are to it; none where it could not be captured.
+    pub(crate) fn triangles(&self) -> u32 {
+        let captured = &self.captured;
+        if captured.outputs == 0 || captured.vertices == 0 {
+            return 0;
+        }
+        self.shape.triangles(match captured.indices {
+            0 => captured.vertices,
+            _ => captured.index_count,
+        })
+    }
+
+    /// What the kernels are to read of it, seen by a camera from a place, and enlarged around that by as much.
+    pub(crate) fn moved(&self, (seen, eye, scale): (&Camera, [f32; 3], f32), to: &To) -> Moved {
+        let captured = &self.captured;
+        // Clockwise in the picture is counter-clockwise in a left-handed world's numbers
+        let flipped = self.clockwise.unwrap_or(true) != left_handed(&self.camera);
+        let plain = FLOATS.contains(&captured.position_type) && captured.normals != 0;
+        let mut flags = 0;
+        for (on, bit) in [
+            (flipped, FLIPPED),
+            (captured.painted & 1 != 0, PAINTED),
+            (captured.painted & 2 != 0 && self.finish.second.is_none(), PAINTED_ALPHA),
+            (self.finish.linear_paint, LINEAR),
+            (self.clockwise.is_none(), TWO_SIDED),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        if let Some(part) = self.finish.second {
+            // (as D3DCOLOR has them: blue lowest)
+            flags |= SECOND | [16, 8, 0, 24][usize::from(part & 3)] << SECOND_AT;
+        }
+        Moved {
+            eye,
+            vertices: captured.vertices,
+            forward: add([0.0; 3], seen.forward, scale),
+            triangles: self.triangles(),
+            right: add([0.0; 3], seen.right, seen.tangent[0] * scale),
+            index_size: if captured.indices == 0 { 0 } else { captured.index_size },
+            up: add([0.0; 3], seen.up, seen.tangent[1] * scale),
+            shape: self.shape as u32,
+            captured: captured.outputs,
+            indices: captured.indices,
+            positions: if plain { captured.positions } else { 0 },
+            normals: captured.normals,
+            position_stride: captured.position_stride,
+            normal_stride: captured.normal_stride,
+            normal_type: captured.normal_type,
+            lowest: captured.lowest,
+            to: to.vertices,
+            to_indices: to.indices,
+            first_vertex: to.first_vertex,
+            nearer: to.nearer,
+            flags,
+            spare: 0,
+            size: to.size,
+        }
+    }
+}
+
+/// Where the kernels put what they make of a draw.
+pub struct To {
+    /// Of all draws.
+    pub vertices: u64,
+    /// Its own.
+    pub indices: u64,
+    pub first_vertex: u32,
+    /// It is moved this far out of what it lies on.
+    pub nearer: f32,
+    /// Where how large it is gets added up.
+    pub size: u64,
+}
+
+/// How often its triangles are written.
+pub fn sides(draw: &Drawn) -> u32 {
+    if draw.clockwise.is_none() { 2 } else { 1 }
+}
+
+/// Records the making of the vertices and triangles of draws, whose records are at this address.
+pub fn dispatch(work: &Work, makers: &Makers, list: u64, records: &[Moved]) {
+    let device = &work.gpu.device;
+    for (pipeline, triangles) in [(makers.vertices, false), (makers.triangles, true)] {
+        // SAFETY: the kernels read what DXVK captured for this frame and write where the records say there is room.
+        unsafe {
+            let compute = vk::PipelineBindPoint::COMPUTE;
+            device.cmd_bind_pipeline(work.commands, compute, pipeline);
+            for (number, record) in records.iter().enumerate() {
+                let at = list + (number * size_of::<Moved>()) as u64;
+                device.cmd_push_constants(
+                    work.commands,
+                    makers.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &at.to_le_bytes(),
+                );
+                let count = if triangles { record.triangles } else { record.vertices };
+                device.cmd_dispatch(work.commands, count.div_ceil(64), 1, 1);
+            }
+        }
+        full_barrier(device, work.commands);
+    }
+}
+
+/// A draw as a structure takes it, from the lists of all vertices and indices by their addresses.
+pub fn geometry(
+    draw: &Drawn,
+    (vertices, indices): (u64, u64),
+    all_vertices: u32,
+) -> vk::AccelerationStructureGeometryKHR<'static> {
+    let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+        .vertex_format(vk::Format::R32G32B32_SFLOAT)
+        .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: vertices })
+        .vertex_stride(size_of::<GpuVertex>() as u64)
+        .max_vertex(all_vertices - 1)
+        .index_type(vk::IndexType::UINT32)
+        .index_data(vk::DeviceOrHostAddressConstKHR { device_address: indices });
+    vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+        .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
+        .flags(match draw.blend {
+            Blend::None => vk::GeometryFlagsKHR::OPAQUE,
+            _ => vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION,
+        })
+}
+
+/// And which of those are its own, after `first` triangles of others.
+pub fn range(record: &Moved, first: &mut u32) -> vk::AccelerationStructureBuildRangeInfoKHR {
+    let count = record.triangles * if record.flags & TWO_SIDED != 0 { 2 } else { 1 };
+    let range = vk::AccelerationStructureBuildRangeInfoKHR::default()
+        .primitive_count(count)
+        .primitive_offset(*first * 12);
+    *first += count;
+    range
 }
 
 /// What the kernels read of a draw: `Moved` in shaders/moving.slang.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Moved {
+pub struct Moved {
     eye: [f32; 3],
     vertices: u32,
     forward: [f32; 3],
@@ -166,6 +302,10 @@ const LINEAR: u32 = 4;
 const TWO_SIDED: u32 = 8;
 /// Its vertices' alpha counts.
 const PAINTED_ALPHA: u32 = 16;
+/// How much of its second texture shows is in what was captured as their alpha, from the bit on that is in the flags too,
+/// as a number after so many bits.
+const SECOND: u32 = 32;
+const SECOND_AT: u32 = 8;
 
 /// In place of [`Captured::normal_type`]: two bytes, as Source packs a normal into them.
 pub const FOLDED: u32 = 100;
@@ -329,20 +469,10 @@ impl Moving {
         self.shiners.clear();
         self.glares.clear();
         let mut before = std::mem::take(trail);
-        let triangles = |draw: &Drawn| {
-            let captured = &draw.captured;
-            draw.shape.triangles(match captured.indices {
-                0 => captured.vertices,
-                _ => captured.index_count,
-            })
-        };
         // Layer by layer, and in the game's order within each
         let mut draws: Vec<&Drawn> = drawn
             .iter()
-            .filter(|draw| {
-                let captured = &draw.captured;
-                captured.outputs != 0 && captured.vertices > 0 && triangles(draw) > 0
-            })
+            .filter(|draw| draw.triangles() > 0)
             .take(MOVING_MATERIALS as usize)
             .collect();
         draws.sort_by_key(|draw| structure_of(draw));
@@ -350,8 +480,7 @@ impl Moving {
             return Ok(Vec::new());
         }
         let all_vertices: u32 = draws.iter().map(|draw| draw.captured.vertices).sum();
-        let sides = |draw: &Drawn| if draw.clockwise.is_none() { 2 } else { 1 };
-        let all_triangles: u32 = draws.iter().map(|draw| triangles(draw) * sides(draw)).sum();
+        let all_triangles: u32 = draws.iter().map(|draw| draw.triangles() * sides(draw)).sum();
         let read = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
         let vertex_size = size_of::<GpuVertex>() as u64;
@@ -381,66 +510,32 @@ impl Moving {
                 Layer::Far => (around.camera.position, around.far_scale),
                 _ => (seen.position, 1.0),
             };
-            // Clockwise in the picture is counter-clockwise in a left-handed world's numbers
-            let flipped = draw.clockwise.unwrap_or(true) != left_handed(camera);
-            let plain = FLOATS.contains(&captured.position_type) && captured.normals != 0;
-            let count = triangles(draw);
-            let mut flags = 0;
-            for (on, bit) in [
-                (flipped, FLIPPED),
-                (captured.painted & 1 != 0, PAINTED),
-                (captured.painted & 2 != 0, PAINTED_ALPHA),
-                (draw.finish.linear_paint, LINEAR),
-                (draw.clockwise.is_none(), TWO_SIDED),
-            ] {
-                if on {
-                    flags |= bit;
-                }
-            }
-            records.push(Moved {
-                eye,
-                vertices: captured.vertices,
-                forward: add([0.0; 3], seen.forward, scale),
-                triangles: count,
-                right: add([0.0; 3], seen.right, seen.tangent[0] * scale),
-                index_size: if captured.indices == 0 { 0 } else { captured.index_size },
-                up: add([0.0; 3], seen.up, seen.tangent[1] * scale),
-                shape: draw.shape as u32,
-                captured: captured.outputs,
-                indices: captured.indices,
-                positions: if plain { captured.positions } else { 0 },
-                normals: captured.normals,
-                position_stride: captured.position_stride,
-                normal_stride: captured.normal_stride,
-                normal_type: captured.normal_type,
-                lowest: captured.lowest,
-                to: self.vertices.address,
-                to_indices: self.indices.address + u64::from(first_triangle) * 12,
-                first_vertex,
-                // Each a little nearer than the one before, so that none hides another by chance
-                nearer: if draw.on_top { 0.02 + 1e-4 * number as f32 } else { 0.0 },
-                flags,
-                spare: 0,
-                size: self.sizes.address + number as u64 * 4,
-            });
-            let view = captured.textures[0];
-            let texture = match view {
+            let count = draw.triangles();
+            records.push(draw.moved(
+                (seen, eye, scale),
+                &To {
+                    vertices: self.vertices.address,
+                    indices: self.indices.address + u64::from(first_triangle) * 12,
+                    first_vertex,
+                    // Each a little nearer than the one before, so that none hides another by chance
+                    nearer: if draw.on_top { 0.02 + 1e-4 * number as f32 } else { 0.0 },
+                    size: self.sizes.address + number as u64 * 4,
+                },
+            ));
+            let shown = [0, 1].map(|i| match captured.textures[i] {
                 view if view == vk::ImageView::null() => None,
                 view => numbers.get(&view).copied().or_else(|| {
                     let number = textures.len() as u32;
                     // (the last number is the sky's)
                     (number < MOVING_TEXTURES - 1).then(|| {
-                        textures.push((view, captured.layouts[0]));
+                        textures.push((view, captured.layouts[i]));
                         numbers.insert(view, number);
                         number
                     })
                 }),
-            };
-            materials.push(GpuMaterial::moving(
-                texture.map(|number| Store::moving_texture(slot, number)),
-                draw,
-                store.levels,
-            ));
+            });
+            let shown = shown.map(|one| one.map(|number| Store::moving_texture(slot, number)));
+            materials.push(GpuMaterial::moving(shown, draw, store.levels));
             let material = Store::moving_material(slot, number as u32);
             let shines = draw.shines() && !draw.glare;
             if shines && matches!(draw.layer, Layer::World | Layer::Held) {
@@ -488,34 +583,12 @@ impl Moving {
         let part_bytes: &[u8] = bytemuck::cast_slice(&parts);
         lists[parts_at..][..part_bytes.len()].copy_from_slice(part_bytes);
 
-        let groups = [
-            (makers.vertices, records.iter().map(|r| r.vertices).collect::<Vec<_>>()),
-            (makers.triangles, records.iter().map(|r| r.triangles).collect()),
-        ];
         // SAFETY: the list was made as long as that above, and nothing on the card is using it.
         unsafe {
             let size = draws.len() as u64 * 4;
             gpu.device.cmd_fill_buffer(work.commands, self.sizes.raw, 0, size, 0);
         }
-        for (pipeline, counts) in groups {
-            // SAFETY: the kernels read what DXVK captured for this frame and write within the room made above.
-            unsafe {
-                let compute = vk::PipelineBindPoint::COMPUTE;
-                gpu.device.cmd_bind_pipeline(work.commands, compute, pipeline);
-                for (number, count) in counts.into_iter().enumerate() {
-                    let record = self.lists.address + (number * size_of::<Moved>()) as u64;
-                    gpu.device.cmd_push_constants(
-                        work.commands,
-                        makers.layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        &record.to_le_bytes(),
-                    );
-                    gpu.device.cmd_dispatch(work.commands, count.div_ceil(64), 1, 1);
-                }
-            }
-            full_barrier(&gpu.device, work.commands);
-        }
+        dispatch(work, makers, self.lists.address, &records);
         self.build(work, &draws, &records, (all_vertices, before.vertices), parts_at as u64)
     }
 
@@ -530,39 +603,11 @@ impl Moving {
     ) -> Result<Vec<Placed>> {
         let gpu = work.gpu;
         let parts = self.lists.address + parts_at;
-        let geometry = |draw: &&Drawn| {
-            let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                .vertex_format(vk::Format::R32G32B32_SFLOAT)
-                .vertex_data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: self.vertices.address,
-                })
-                .vertex_stride(size_of::<GpuVertex>() as u64)
-                .max_vertex(all_vertices - 1)
-                .index_type(vk::IndexType::UINT32)
-                .index_data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: self.indices.address,
-                });
-            vk::AccelerationStructureGeometryKHR::default()
-                .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
-                .flags(match draw.blend {
-                    Blend::None => vk::GeometryFlagsKHR::OPAQUE,
-                    _ => vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION,
-                })
-        };
-        let geometries: Vec<_> = draws.iter().map(geometry).collect();
+        let addresses = (self.vertices.address, self.indices.address);
+        let geometries: Vec<_> =
+            draws.iter().map(|draw| geometry(draw, addresses, all_vertices)).collect();
         let mut first = 0;
-        let ranges: Vec<_> = records
-            .iter()
-            .map(|record| {
-                let count = record.triangles * if record.flags & TWO_SIDED != 0 { 2 } else { 1 };
-                let range = vk::AccelerationStructureBuildRangeInfoKHR::default()
-                    .primitive_count(count)
-                    .primitive_offset(first * 12);
-                first += count;
-                range
-            })
-            .collect();
+        let ranges: Vec<_> = records.iter().map(|record| range(record, &mut first)).collect();
         let mut placed = Vec::new();
         let (mut infos, mut scratch_size) = (Vec::new(), 0);
         for (number, kept) in self.structures.iter_mut().enumerate() {

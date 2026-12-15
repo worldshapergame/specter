@@ -10,7 +10,7 @@ scene. Garry's Mod comes first. The engine knows nothing about any one game, so 
 |---|---|---|
 | 1 | Specter's `d3d9.dll` runs the game on Vulkan with ray tracing switched on | done |
 | 2 | The game's scene in the ray tracer: map, props, characters, effects, mirrors, water | done |
-| 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | being built: light, mirrors and the eye work |
+| 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | done |
 | 4 | Materials and surface depth from plain game textures | |
 | 5 | Refraction, colour splitting, caustics, thin films, fog, and simulations of its own for water and other fluids, smoke and fire | |
 | 6 | Traced sound | |
@@ -71,6 +71,10 @@ slow reference, which keeps and guesses nothing; `tools/testbed/same_light.py` c
 pictures and frame times in `runs/<name>`. With `SPECTER_GAME=none` Specter plays the stranger there: it uses nothing it
 knows of Garry's Mod, which is how other games will look to it. The goal is 150 frames a second at 1366x768 on a GeForce
 RTX 5060 Ti, without frame generation.
+
+Garry's Mod can draw on a thread of its own, which is up to a third faster with Specter on places with much to draw.
+It is off in the game as it comes: start it with
+`+gmod_mcore_test 1 +mat_queue_mode 2 +cl_threaded_bone_setup 1`, or put that after `--` for `tour.py`.
 
 ## Layout
 

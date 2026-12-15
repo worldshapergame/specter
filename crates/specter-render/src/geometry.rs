@@ -334,6 +334,13 @@ pub struct Structure {
     pub buffer: Buffer,
 }
 
+/// One of many structures in one buffer, and where in the scratch memory it is built.
+pub struct Part {
+    pub raw: vk::AccelerationStructureKHR,
+    pub address: u64,
+    pub scratch: u64,
+}
+
 impl Structure {
     /// How large a structure of what `info` describes may get, and the scratch memory its building needs.
     fn sizes(
@@ -385,6 +392,45 @@ impl Structure {
     ) -> Result<(Self, u64)> {
         let (size, scratch) = Self::sizes(gpu, info, ranges);
         Ok((Self::empty(gpu, name, info.ty, size)?, scratch))
+    }
+
+    /// Empty structures for many things in one buffer, then the scratch memory for building them all at once.
+    pub fn together<const N: usize>(
+        gpu: &Gpu,
+        name: &str,
+        infos: &[vk::AccelerationStructureBuildGeometryInfoKHR],
+        ranges: &[[vk::AccelerationStructureBuildRangeInfoKHR; N]],
+    ) -> Result<(Buffer, Vec<Part>, Buffer)> {
+        // (what Vulkan asks of where a structure begins)
+        const APART: u64 = 256;
+        let (mut room, mut scratch) = (0, 0);
+        let mut places = Vec::with_capacity(infos.len());
+        for (info, ranges) in infos.iter().zip(ranges) {
+            let (size, needed) = Self::sizes(gpu, info, ranges);
+            places.push((room, size, scratch));
+            room += size.next_multiple_of(APART);
+            scratch += needed.next_multiple_of(gpu.scratch_alignment);
+        }
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
+        let buffer = gpu.buffer(name, room, usage, MemoryLocation::GpuOnly)?;
+        let (scratch, first) = gpu.scratch(scratch)?;
+        let mut parts = Vec::with_capacity(infos.len());
+        for (info, (offset, size, scratch)) in infos.iter().zip(places) {
+            let create = vk::AccelerationStructureCreateInfoKHR::default()
+                .buffer(buffer.raw)
+                .offset(offset)
+                .size(size)
+                .ty(info.ty);
+            // SAFETY: the buffer has room for all of them, and goes only after them.
+            let (raw, address) = unsafe {
+                let raw = gpu.acceleration.create_acceleration_structure(&create, None)?;
+                let info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                    .acceleration_structure(raw);
+                (raw, gpu.acceleration.get_acceleration_structure_device_address(&info))
+            };
+            parts.push(Part { raw, address, scratch: first + scratch });
+        }
+        Ok((buffer, parts, scratch))
     }
 
     /// Makes `kept` large enough for what `info` describes, with some to spare when it is not, and gives the scratch
@@ -473,6 +519,14 @@ impl Placed {
                 before: matrix,
             },
         }
+    }
+
+    /// The same, standing here now and there a frame ago, for the rays that see `mask`.
+    pub fn standing(mut self, now: &Transform, before: &Transform, mask: u8) -> Self {
+        self.place.transform.matrix.copy_from_slice(now.as_flattened());
+        self.place.instance_custom_index_and_mask = vk::Packed24_8::new(0, mask);
+        self.record.before.copy_from_slice(before.as_flattened());
+        self
     }
 
     /// Its vertices were in another list a frame ago, or none.

@@ -10,15 +10,37 @@ struct Guide
 {
     float weight; // how much of the pixel it is
     bool any;     // false: it is the sky
-    Hit hit;
     float3 color;
     float mirrors; // how much of evenly bright surroundings it gives back as from a mirror, and how rough that one is
     float rough;
-    float3x3 turn; // from the world to where it seems to be
-    float3 shift;
+    uint normal;
+    float away;    // how far from the eye it seems to be
+    float3 step;   // and how far it seems to have gone since the last frame
 };
 
-// What a ray has gathered, and how much of what lies further on still reaches the eye.
+// From the world to where what is seen in mirrors seems to be: any number of them only turn it, and leave it the right way
+// round or the wrong one.
+struct Turn
+{
+    float4 by = float4(0, 0, 0, 1); // a quaternion
+    float way = 1;
+
+    float3 of(float3 v)
+    {
+        return way * (v + 2 * cross(by.xyz, cross(by.xyz, v) + by.w * v));
+    }
+
+    // One more mirror, that lies like this. (It is half a turn around that, and all the other way round)
+    [mutating]
+    void mirror(float3 flat)
+    {
+        by = float4(by.w * flat + cross(by.xyz, flat), -dot(by.xyz, flat));
+        way = -way;
+    }
+};
+
+// What a ray has gathered, and how much of what lies further on still reaches the eye. All of this stays in the card's
+// registers on the way, and the fewer it needs the more rays go at once: so what can be packed or found again is.
 struct Sight
 {
     float3 from;
@@ -50,8 +72,8 @@ struct Sight
     float shineMost;
     float shineRough;
     // From the world to where what the ray meets now seems to be
-    float3x3 turn;
-    float3 shift;
+    Turn turn;
+    float gone; // how far it had come when it was turned back last
     Guide guide;
 
     [mutating]
@@ -62,12 +84,13 @@ struct Sight
             return;
         guide.weight = weight;
         guide.any = true;
-        guide.hit = hit;
         guide.color = shown * (1 - mirrors);
         guide.mirrors = mirrors;
         guide.rough = rough;
-        guide.turn = turn;
-        guide.shift = shift;
+        guide.normal = packDirection(turn.of(hit.surface.normal));
+        guide.away = gone + hit.distance;
+        Places places = hit.places();
+        guide.step = turn.of(places.now - places.before);
     }
 
     // A surface that gives back this much of the light that falls on it evenly, and `mirrors` as from many tiny mirrors
@@ -198,10 +221,8 @@ struct Sight
                 clear = clear * (1 / left);
                 from = outOf(here.place, s.flat);
                 along = reflect(along, s.flat);
-                // x - 2 n (n . (x - from)), and then as before
-                float3 n = mul(turn, s.flat);
-                shift += 2 * dot(from, s.flat) * n;
-                turn -= 2 * float3x3(n.x * s.flat, n.y * s.flat, n.z * s.flat);
+                turn.mirror(s.flat);
+                gone += hit.distance;
                 nearest = 0;
                 plane = {};
                 own = LAYER_OWN;
@@ -262,6 +283,14 @@ struct Sight
 
 static const float FAINT = 0.05;
 
+// For shaders/fresh.slang: how far what a pixel shows is, and was.
+void remember(uint number, float now, float before)
+{
+    uint all = frame->size.x * frame->size.y;
+    frame->depths[(frame->number & 1) * all + number] = now;
+    frame->depths[2 * all + number] = before;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -280,7 +309,7 @@ void main(uint3 id : SV_DispatchThreadID)
     sight.spread = frame->spread;
     sight.clear = Bands(1);
     sight.random = Random(pixel, frame->number, 0);
-    sight.turn = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
+    sight.turn = Turn();
     if (sight.look(LAYER_HELD) && sight.look(LAYER_WORLD | LAYER_OPENING) && sight.look(LAYER_FAR))
     {
         sight.found = sight.found + sight.clear
@@ -309,22 +338,24 @@ void main(uint3 id : SV_DispatchThreadID)
         diffuseGuide[pixel] = 0.5;
         specularGuide[pixel] = 0;
         normalGuide[pixel] = float4(-along, 1);
+        remember(number, 0, 0);
         depthGuide[pixel] = 0;
         float2 motion = frame->before.findAlong(along, size) - eye.findAlong(along, size);
         motionGuide[pixel] = motion;
         mirroredGuide[pixel] = motion;
         return;
     }
-    Places places = guide.hit.places();
-    float3 now = mul(guide.turn, places.now) + guide.shift;
-    float3 before = mul(guide.turn, places.before) + guide.shift;
+    float3 now = eye.position + along * guide.away;
+    float3 before = now - guide.step;
     diffuseGuide[pixel] = wide(guide.color);
     // (what one that is not the one shown most of mirrors, too)
     bool rather = sight.shineMost > guide.weight * guide.mirrors;
     specularGuide[pixel] = max(sight.shineMost, guide.mirrors);
-    normalGuide[pixel] = float4(mul(guide.turn, guide.hit.surface.normal), rather ? sight.shineRough : guide.rough);
+    normalGuide[pixel] = float4(unpackDirection(guide.normal), rather ? sight.shineRough : guide.rough);
     // 1 a unit away from the eye, 0 at no end
-    depthGuide[pixel] = 1 / max(dot(now - eye.position, eye.forward), 1);
+    float depth = 1 / max(dot(now - eye.position, eye.forward), 1);
+    depthGuide[pixel] = depth;
+    remember(number, depth, 1 / max(dot(before - frame->before.position, frame->before.forward), 1));
     float2 motion = frame->before.find(before, size) - eye.find(now, size);
     motionGuide[pixel] = motion;
     mirroredGuide[pixel] = motion;

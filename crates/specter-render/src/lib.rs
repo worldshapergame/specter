@@ -6,6 +6,7 @@ mod clock;
 mod geometry;
 mod glow;
 mod gpu;
+mod kept;
 mod kernel;
 mod light;
 mod moving;
@@ -15,6 +16,7 @@ mod store;
 mod textures;
 
 pub use gpu::{Device, Gpu, QueueLock};
+pub use kept::Kept;
 pub use moving::{Captured, Drawn, FOLDED, Shape};
 pub use options::{Light, Options};
 pub use renderer::{Game, Renderer, Shot, Target, View};

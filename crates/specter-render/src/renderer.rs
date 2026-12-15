@@ -6,6 +6,7 @@ use crate::clock::{Clock, Times};
 use crate::geometry::{Placed, Top};
 use crate::glow::{self, Glows};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
+use crate::kept::{Kept, Resting};
 use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
 use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
@@ -116,6 +117,9 @@ struct Frame {
     flame: f32,
     burns: u32,
     glares: u64,
+    depths: u64,
+    /// As `jitter` was a frame ago.
+    jitter_before: [f32; 2],
 }
 
 /// Where in `State` the number of things that glow is.
@@ -129,7 +133,9 @@ const CLOSED: u32 = 1;
 
 /// `Seen` in shaders/scene.slang: so many bytes for each pixel traced.
 const SEEN: u64 = 48;
-/// Those of them that are for later: each pixel may ask for two.
+/// How far it is from the eye, in this frame and the last, and where it was then.
+const DEPTHS: u64 = 3 * 4;
+/// Those of `SEEN` that are for later: each pixel may ask for two.
 const LATER: u64 = 2 * SEEN;
 /// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
 const METER: u64 = 4 * eye::STEPS as u64;
@@ -183,6 +189,12 @@ pub struct Shot {
 #[derive(Clone, Copy, Default)]
 pub struct Game<'a> {
     pub drawn: &'a [Drawn],
+    /// What has not changed for some time, and is kept from now on under the number beside it.
+    pub keep: &'a [(u32, Drawn)],
+    /// What is seen in this frame of all that is kept, those new ones too.
+    pub kept: &'a [Kept],
+    /// What is not kept any longer.
+    pub gone: &'a [u32],
     /// What else it drew, and is to be seen from now on, until the next time there is such a list.
     pub lasting: Option<&'a [Drawn]>,
     /// What it draws behind everything, all round: six pictures in one, as `skyAt` in shaders/scene.slang wants them.
@@ -233,6 +245,8 @@ struct Traced {
     later: Buffer,
     /// What mirrors in some pixels.
     shines: Buffer,
+    /// How far from the eye what each shows is, and was.
+    depths: Buffer,
     /// For the slow way, what it has come to so far.
     sum: Option<Buffer>,
 }
@@ -240,7 +254,7 @@ struct Traced {
 impl Traced {
     fn retire(self, held: &mut Held) {
         held.images.extend(self.images);
-        held.buffers.extend([self.seen, self.later, self.shines]);
+        held.buffers.extend([self.seen, self.later, self.shines, self.depths]);
         held.buffers.extend(self.sum);
     }
 }
@@ -261,6 +275,7 @@ const CLEAN: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// The last frame's, for the next one.
 struct Before {
     camera: Camera,
+    jitter: [f32; 2],
     when: Instant,
 }
 
@@ -273,6 +288,7 @@ pub struct Renderer {
     sky: Kernel,
     hand: Kernel,
     primary: Kernel,
+    fresh: Kernel,
     bounce: Kernel,
     keep: Kernel,
     learn: Kernel,
@@ -318,6 +334,9 @@ pub struct Renderer {
     /// What the game drew once, and stays.
     lasting: Moving,
     lasting_placed: Vec<Placed>,
+    resting: Resting,
+    /// The last frame was to show something that is not kept here.
+    lost: bool,
     /// Which part of the store's lists is the next one for that.
     turn: u32,
     trail: Trail,
@@ -388,6 +407,8 @@ impl Renderer {
             let hand = Kernel::new(device, layout, hand)?;
             let primary = include_bytes!(concat!(env!("OUT_DIR"), "/primary.spv"));
             let primary = Kernel::new(device, layout, primary)?;
+            let fresh = include_bytes!(concat!(env!("OUT_DIR"), "/fresh.spv"));
+            let fresh = Kernel::new(device, layout, fresh)?;
             let bounce = include_bytes!(concat!(env!("OUT_DIR"), "/bounce.spv"));
             let bounce = Kernel::new(device, layout, bounce)?;
             let keep = include_bytes!(concat!(env!("OUT_DIR"), "/keep.spv"));
@@ -452,8 +473,8 @@ impl Renderer {
             let mut finished = gpu.buffer("finished", 4, usage, MemoryLocation::GpuToCpu)?;
             finished.bytes().ok_or_else(|| Error("memory the CPU cannot reach".into()))?.fill(0);
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            let state = gpu.buffer("state", STATE, usage, MemoryLocation::GpuOnly)?;
             let both = usage | vk::BufferUsageFlags::TRANSFER_SRC;
+            let state = gpu.buffer("state", STATE, both, MemoryLocation::GpuOnly)?;
             let size = METER + 2 * SPOTTED;
             let meter_counts = gpu.buffer("meter", size, both, MemoryLocation::GpuOnly)?;
             gpu.once(|work| {
@@ -467,6 +488,7 @@ impl Renderer {
                 sky,
                 hand,
                 primary,
+                fresh,
                 bounce,
                 keep,
                 learn,
@@ -502,6 +524,8 @@ impl Renderer {
                 still: None,
                 lasting: Moving::default(),
                 lasting_placed: Vec::new(),
+                resting: Resting::default(),
+                lost: false,
                 turn: 0,
                 trail: Trail::default(),
                 before: None,
@@ -532,6 +556,12 @@ impl Renderer {
         // What stays does so in its own place only
         self.lasting.retire(&mut self.leaving);
         self.lasting_placed.clear();
+        self.resting.retire(&mut self.leaving);
+    }
+
+    /// Whether something was to be shown that is not kept here: then nothing that is said to be kept can be relied on.
+    pub fn lost(&mut self) -> bool {
+        std::mem::take(&mut self.lost)
     }
 
     pub fn has_scene(&self) -> bool {
@@ -640,7 +670,7 @@ impl Renderer {
             let buffer =
                 |name, size| gpu.buffer(name, pixels * size, storage, MemoryLocation::GpuOnly);
             let [seen, later] = [buffer("seen", SEEN)?, buffer("later", LATER)?];
-            let shines = buffer("shines", SEEN)?;
+            let [shines, depths] = [buffer("shines", SEEN)?, buffer("depths", DEPTHS)?];
             let slow = self.options.light == Light::Truth;
             let sum = slow.then(|| buffer("sum", SUM)).transpose()?;
             let mut images = Vec::new();
@@ -654,7 +684,8 @@ impl Renderer {
                 }
             }
             if let Ok(images) = images.try_into() {
-                self.traced = Some(Traced { images, fresh: true, seen, later, shines, sum });
+                self.traced =
+                    Some(Traced { images, fresh: true, seen, later, shines, depths, sum });
             }
         }
         // (without a cleaner there is still something to name in its place, as small as can be)
@@ -730,6 +761,8 @@ impl Renderer {
             return Err(Error("no picture".into()));
         };
         let now = Instant::now();
+        let moved = cleaned || self.options.jitter;
+        let jitter = if moved { jitter(number, self.options.scale) } else { [0.0; 2] };
         // SAFETY: the slot's last frame is finished, so nothing of it is in use but its vertices, by the frame after it,
         // which only goes before this one on the card; everything else recorded here lives until this frame is
         // finished too.
@@ -754,6 +787,11 @@ impl Renderer {
                 self.lasting_placed =
                     self.lasting.make(&mut work, &self.makers, part, drawn, &around, trail)?;
             }
+            self.resting.let_go(game.gone, work.held);
+            self.resting.make(&mut work, &self.makers, &store, game.keep)?;
+            let mut resting = Vec::new();
+            let all = self.resting.show(number, game.kept, &around, &mut moving, &mut resting);
+            self.lost |= !all;
             slot.clock.part(gpu, commands, "moving");
             moving.extend_from_slice(&self.lasting_placed);
             let sky = game.sky.map(|sky| store.name_sky(at as u32, sky)).transpose()?;
@@ -784,7 +822,8 @@ impl Renderer {
                 moving.push(lamp_now.dimmed(flicker(lamp.style)));
             }
             moving.retain(GpuLamp::shines);
-            let shiners = slot.moving.shiners().iter().chain(self.lasting.shiners()).copied();
+            let shiners = slot.moving.shiners().iter().chain(self.lasting.shiners());
+            let shiners = shiners.chain(&resting).copied();
             let shiners = self.glows.write(&mut work, &mut slot.shiners, shiners)?;
             let glares = slot.moving.glares().iter().chain(self.lasting.glares());
             let (glares, glare_count) = write_glares(&mut work, &mut slot.glares, glares)?;
@@ -807,8 +846,6 @@ impl Renderer {
 
             let camera = &shot.camera;
             let before = self.before.as_ref().filter(|_| !cut).map_or(camera, |last| &last.camera);
-            let moved = cleaned || self.options.jitter;
-            let jitter = if moved { jitter(number, self.options.scale) } else { [0.0; 2] };
             let mut frame = Frame {
                 eye: Eye::of(camera),
                 before: Eye::of(before),
@@ -860,6 +897,8 @@ impl Renderer {
                 flame,
                 burns: burns.into(),
                 glares,
+                depths: images.depths.address,
+                jitter_before: self.before.as_ref().map_or([0.0; 2], |last| last.jitter),
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -954,6 +993,10 @@ impl Renderer {
             } else {
                 run(&self.primary, traced);
                 slot.clock.part(gpu, commands, "first");
+                if cleaned {
+                    run(&self.fresh, traced);
+                    slot.clock.part(gpu, commands, "fresh");
+                }
                 if shot.view == View::Color {
                     run(&self.bounce, traced);
                     slot.clock.part(gpu, commands, "bounce");
@@ -1035,7 +1078,7 @@ impl Renderer {
         // Only now: a frame that failed on the way is never waited for
         slot.frame = number;
         self.frame = number;
-        self.before = Some(Before { camera: shot.camera, when: now });
+        self.before = Some(Before { camera: shot.camera, jitter, when: now });
         Ok(commands)
     }
 
@@ -1233,6 +1276,7 @@ impl Drop for Renderer {
                 &self.learn,
                 &self.shine,
                 &self.later,
+                &self.fresh,
                 &self.light,
                 &self.truth,
                 &self.glow,

@@ -17,7 +17,8 @@ void main(uint3 id : SV_DispatchThreadID)
     to.position = moved->eye + out;
     to.normal = 0;
     to.uv = from.uv;
-    to.second = 0;
+    to.second = (moved->flags & MOVED_SECOND) != 0
+        ? (from.alpha >> (moved->flags >> MOVED_SECOND_AT & 31) & 0xff) / 255.0 : 0;
     uint3 c = from.color >> uint3(16, 8, 0) & 0xff;
     if ((moved->flags & MOVED_LINEAR) != 0)
         c = uint3(toCurve(c.x), toCurve(c.y), toCurve(c.z));

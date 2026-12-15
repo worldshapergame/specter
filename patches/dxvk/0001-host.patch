@@ -1,8 +1,8 @@
 diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
-index 96ae240f..4cb9a074 100644
+index 96ae240f..7fa066b1 100644
 --- a/src/d3d9/d3d9.def
 +++ b/src/d3d9/d3d9.def
-@@ -28,3 +28,8 @@ EXPORTS
+@@ -28,3 +28,10 @@ EXPORTS
    
    Direct3DCreate9On12 @20
    Direct3DCreate9On12Ex @21
@@ -11,6 +11,79 @@ index 96ae240f..4cb9a074 100644
 +  specter_record @41
 +  specter_capture @42
 +  specter_sample @43
++  specter_sources @44
++  specter_indices @45
+diff --git a/src/d3d9/d3d9_common_buffer.cpp b/src/d3d9/d3d9_common_buffer.cpp
+index 36690ebb..17e26c8e 100644
+--- a/src/d3d9/d3d9_common_buffer.cpp
++++ b/src/d3d9/d3d9_common_buffer.cpp
+@@ -127,7 +127,9 @@ namespace dxvk {
+       memoryFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                   |  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 
++      // (Specter reads which vertices a draw uses from its indices)
+       if ((m_desc.Usage & D3DUSAGE_WRITEONLY) == 0
++        || m_desc.Type == D3DRTYPE_INDEXBUFFER
+         || DoPerDrawUpload()
+         || m_parent->CanOnlySWVP()
+         || m_parent->GetOptions()->cachedWriteOnlyBuffers) {
+diff --git a/src/d3d9/d3d9_common_buffer.h b/src/d3d9/d3d9_common_buffer.h
+index aab28cb6..b3e09be3 100644
+--- a/src/d3d9/d3d9_common_buffer.h
++++ b/src/d3d9/d3d9_common_buffer.h
+@@ -162,9 +162,23 @@ namespace dxvk {
+     /**
+     * \brief Sets whether or not the buffer was written to by the GPU
+     */
+-    inline void SetNeedsReadback(bool state) { m_needsReadback = state; }
++    inline void SetNeedsReadback(bool state) {
++      m_needsReadback = state;
+ 
+-    inline uint32_t IncrementLockCount() { return ++m_lockCount; }
++      // Specter: the card wrote into it
++      if (state)
++        m_content = NextContent();
++    }
++
++    /// Specter: no two buffers, and no buffer before and after the game had it open, give the same number
++    inline uint64_t GetContentNumber() const { return m_content; }
++
++    inline uint32_t IncrementLockCount(bool readOnly) {
++      if (!readOnly)
++        m_content = NextContent();
++
++      return ++m_lockCount;
++    }
+     inline uint32_t DecrementLockCount() {
+       if (m_lockCount == 0)
+         return 0;
+@@ -243,6 +257,13 @@ namespace dxvk {
+ 
+     uint32_t                    m_lockCount = 0;
+ 
++    uint64_t                    m_content = NextContent();
++
++    static uint64_t NextContent() {
++      static std::atomic<uint64_t> s_last = { 0u };
++      return ++s_last;
++    }
++
+     uint64_t                    m_seq = 0ull;
+ 
+   };
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 6de0072d..39c0cb87 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -5604,7 +5604,7 @@ namespace dxvk {
+       oldFlags &= ~D3DLOCK_READONLY;
+ 
+     pResource->SetMapFlags(Flags | oldFlags);
+-    pResource->IncrementLockCount();
++    pResource->IncrementLockCount(Flags & D3DLOCK_READONLY);
+ 
+     // We just mapped a buffer which may have come with an address space cost.
+     // Unmap textures if the amount of mapped texture memory is exceeding the threshold.
 diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
 index ce621835..3a49657a 100644
 --- a/src/d3d9/d3d9_device.h
@@ -28,10 +101,10 @@ index ce621835..3a49657a 100644
        if (m_d3dCompatibility.test(D3DCompatibility::D3D9Ex))
          return true;
 diff --git a/src/d3d9/d3d9_interop.cpp b/src/d3d9/d3d9_interop.cpp
-index 7594eb15..566aced6 100644
+index 7594eb15..507d6e53 100644
 --- a/src/d3d9/d3d9_interop.cpp
 +++ b/src/d3d9/d3d9_interop.cpp
-@@ -253,6 +253,291 @@ namespace dxvk {
+@@ -253,6 +253,517 @@ namespace dxvk {
      m_lock = D3D9DeviceLock();
    }
  
@@ -320,10 +393,236 @@ index 7594eb15..566aced6 100644
 +    return count;
 +  }
 +
++  template<typename Index>
++  static SpecterNamed SpecterReadIndices(
++    const Index*                    pIndices,
++          uint32_t                  count) {
++    SpecterNamed named = { };
++    named.number = 0xcbf29ce484222325ull;
++    named.lowest = ~0u;
++
++    for (uint32_t i = 0u; i < count; i++) {
++      uint32_t index = pIndices[i];
++      named.number  = (named.number ^ index) * 0x100000001b3ull;
++      named.lowest  = std::min(named.lowest, index);
++      named.highest = std::max(named.highest, index);
++    }
++
++    return named;
++  }
++
++  bool D3D9VkInteropDevice::SpecterIndices(
++          D3D9DeviceEx*         pDevice,
++          uint32_t              firstIndex,
++          uint32_t              indexCount,
++          SpecterNamed*         pNamed) {
++    D3D9DeviceLock lock = pDevice->LockDevice();
++    const auto& state = pDevice->m_state;
++
++    if (state.indices == nullptr || !indexCount)
++      return false;
++
++    auto buffer = state.indices->GetCommonBuffer();
++    auto memory = buffer->GetMappedSlice();
++
++    if (buffer->NeedsReadback() || memory == nullptr || memory->mapPtr() == nullptr)
++      return false;
++
++    uint32_t size = buffer->Desc()->Format == D3D9Format::INDEX32 ? 4u : 2u;
++
++    if ((uint64_t(firstIndex) + indexCount) * size > buffer->Desc()->Size)
++      return false;
++
++    auto read = [&] {
++      auto from = reinterpret_cast<const uint8_t*>(memory->mapPtr()) + uint64_t(firstIndex) * size;
++
++      return size == 4u
++        ? SpecterReadIndices(reinterpret_cast<const uint32_t*>(from), indexCount)
++        : SpecterReadIndices(reinterpret_cast<const uint16_t*>(from), indexCount);
++    };
++
++    // The game may change what it has open, or writes to piece by piece, without a word
++    if (buffer->GetLockCount() || buffer->GetMapMode() == D3D9_COMMON_BUFFER_MAP_MODE_DIRECT) {
++      *pNamed = read();
++      return true;
++    }
++
++    static std::unordered_map<uint64_t, SpecterNamed> s_found;
++
++    uint64_t key = 0xcbf29ce484222325ull;
++
++    for (uint64_t value : { buffer->GetContentNumber(), uint64_t(firstIndex) << 32u | indexCount })
++      key = (key ^ value) * 0x100000001b3ull;
++
++    auto found = s_found.find(key);
++
++    if (found == s_found.end()) {
++      if (s_found.size() > (1u << 16u))
++        s_found.clear();
++
++      found = s_found.insert({ key, read() }).first;
++    }
++
++    *pNamed = found->second;
++    return true;
++  }
++
++  template<typename Buffers>
++  static uint32_t SpecterReach(
++    const D3D9VertexElements&       elements,
++    const Buffers&                  buffers,
++    const SpecterAsked*             pAsked) {
++    for (const auto& element : elements) {
++      if (element.Usage != pAsked->reachUsage || element.UsageIndex != pAsked->reachIndex
++       || element.Stream >= caps::MaxStreams)
++        continue;
++
++      const auto& vbo = buffers[element.Stream];
++
++      if (vbo.vertexBuffer == nullptr)
++        return 0u;
++
++      uint32_t numbers = 4u;
++      uint32_t size    = 1u;
++
++      switch (element.Type) {
++        case D3DDECLTYPE_D3DCOLOR:
++        case D3DDECLTYPE_UBYTE4:
++        case D3DDECLTYPE_UBYTE4N:
++          break;
++        case D3DDECLTYPE_SHORT2:
++          numbers = 2u;
++          size    = 2u;
++          break;
++        case D3DDECLTYPE_SHORT4:
++          size    = 2u;
++          break;
++        default:
++          return ~0u;
++      }
++
++      // Only what is read from fast memory, and was not written by the card
++      auto buffer = vbo.vertexBuffer->GetCommonBuffer();
++      auto memory = buffer->GetMappedSlice();
++
++      if (buffer->GetMapMode() != D3D9_COMMON_BUFFER_MAP_MODE_BUFFER || buffer->NeedsReadback()
++       || memory == nullptr || memory->mapPtr() == nullptr)
++        return ~0u;
++
++      // What was found before, of each content of each buffer
++      static std::unordered_map<uint64_t, uint32_t> s_found;
++
++      uint64_t key = 0xcbf29ce484222325ull;
++
++      for (uint64_t value : { buffer->GetContentNumber(), uint64_t(vbo.offset) << 32u | vbo.stride,
++          uint64_t(element.Offset) << 32u | element.Type,
++          uint64_t(pAsked->firstVertex) << 32u | pAsked->vertexCount })
++        key = (key ^ value) * 0x100000001b3ull;
++
++      auto found = s_found.find(key);
++
++      if (found != s_found.end())
++        return found->second;
++
++      uint64_t start = uint64_t(vbo.offset) + uint64_t(pAsked->firstVertex) * vbo.stride + element.Offset;
++      uint64_t end   = start + uint64_t(pAsked->vertexCount - 1u) * vbo.stride + numbers * size;
++
++      if (!pAsked->vertexCount || end > buffer->Desc()->Size)
++        return ~0u;
++
++      // No more than so many in a while, or the game would stand still
++      constexpr uint64_t MostVertices = 1u << 16u;
++
++      if (pAsked->vertexCount > MostVertices || !pAsked->pBudget || *pAsked->pBudget < pAsked->vertexCount)
++        return ~0u;
++
++      *pAsked->pBudget -= pAsked->vertexCount;
++
++      auto     from  = reinterpret_cast<const uint8_t*>(memory->mapPtr()) + start;
++      uint32_t reach = 0u;
++
++      for (uint32_t i = 0u; i < pAsked->vertexCount; i++, from += vbo.stride) {
++        for (uint32_t n = 0u; n < numbers; n++) {
++          uint16_t value = from[n];
++
++          if (size == 2u)
++            std::memcpy(&value, from + 2u * n, sizeof(value));
++
++          reach = std::max<uint32_t>(reach, value);
++        }
++      }
++
++      if (s_found.size() > (1u << 16u))
++        s_found.clear();
++
++      s_found.insert({ key, reach });
++      return reach;
++    }
++
++    return 0u;
++  }
++
++  uint64_t D3D9VkInteropDevice::SpecterSources(
++          D3D9DeviceEx*         pDevice,
++          SpecterAsked*         pAsked) {
++    D3D9DeviceLock lock = pDevice->LockDevice();
++    const auto& state = pDevice->m_state;
++
++    if (state.vertexDecl == nullptr)
++      return 0u;
++
++    uint64_t number = 0xcbf29ce484222325ull;
++
++    auto add = [&number] (uint64_t value) {
++      number = (number ^ value) * 0x100000001b3ull;
++    };
++
++    auto addBuffer = [&add] (const D3D9CommonBuffer* buffer) {
++      add(buffer->GetContentNumber());
++      return !buffer->GetLockCount();
++    };
++
++    const auto& elements = state.vertexDecl->GetElements();
++    uint32_t streams = 0u;
++
++    for (const auto& element : elements) {
++      for (uint32_t i = 0u; i < pAsked->inputCount; i++) {
++        if (element.Usage != pAsked->pInputs[i] >> 8u || element.UsageIndex != (pAsked->pInputs[i] & 0xffu)
++         || element.Stream >= caps::MaxStreams)
++          continue;
++
++        streams |= 1u << element.Stream;
++
++        add(uint64_t(pAsked->pInputs[i]) << 48u | uint64_t(element.Type) << 40u
++          | uint64_t(element.Stream) << 32u | element.Offset);
++      }
++    }
++
++    for (; streams; streams &= streams - 1u) {
++      uint32_t stream = bit::tzcnt(streams);
++      const auto& vbo = state.vertexBuffers[stream];
++
++      if (vbo.vertexBuffer == nullptr)
++        continue;
++
++      if (!addBuffer(vbo.vertexBuffer->GetCommonBuffer()))
++        return 0u;
++
++      add(uint64_t(vbo.offset) << 32u | vbo.stride);
++      add(state.streamFreq[stream]);
++    }
++
++    pAsked->reach = pAsked->reachUsage != 0xffu
++      ? SpecterReach(elements, state.vertexBuffers, pAsked)
++      : 0u;
++
++    return number ? number : 1u;
++  }
++
    static Rc<DxvkPagedResource> GetDxvkResource(IDirect3DResource9 *pResource) {
      switch (pResource->GetType()) {
        case D3DRTYPE_SURFACE:       return static_cast<D3D9Surface*>     (pResource)->GetCommonTexture()->GetImage();
-@@ -398,3 +683,46 @@ namespace dxvk {
+@@ -398,3 +909,70 @@ namespace dxvk {
    }
  
  }
@@ -370,11 +669,35 @@ index 7594eb15..566aced6 100644
 +  return dxvk::D3D9VkInteropDevice::SpecterSample(
 +    static_cast<dxvk::D3D9DeviceEx*>(pDevice), *pCapture, count, pCorners);
 +}
++
++// Specter: see D3D9VkInteropDevice::SpecterIndices. \c pDevice is this DLL's own device.
++extern "C" __declspec(dllexport) BOOL __stdcall specter_indices(
++        IDirect3DDevice9*         pDevice,
++        uint32_t                  firstIndex,
++        uint32_t                  indexCount,
++        SpecterNamed*             pNamed) {
++  if (!pDevice || !pNamed)
++    return FALSE;
++
++  return dxvk::D3D9VkInteropDevice::SpecterIndices(
++    static_cast<dxvk::D3D9DeviceEx*>(pDevice), firstIndex, indexCount, pNamed);
++}
++
++// Specter: see D3D9VkInteropDevice::SpecterSources. \c pDevice is this DLL's own device.
++extern "C" __declspec(dllexport) uint64_t __stdcall specter_sources(
++        IDirect3DDevice9*         pDevice,
++        SpecterAsked*             pAsked) {
++  if (!pDevice || !pAsked)
++    return 0u;
++
++  return dxvk::D3D9VkInteropDevice::SpecterSources(
++    static_cast<dxvk::D3D9DeviceEx*>(pDevice), pAsked);
++}
 diff --git a/src/d3d9/d3d9_interop.h b/src/d3d9/d3d9_interop.h
-index 9909893f..eb9b2abd 100644
+index 9909893f..e71eb9cd 100644
 --- a/src/d3d9/d3d9_interop.h
 +++ b/src/d3d9/d3d9_interop.h
-@@ -6,6 +6,29 @@
+@@ -6,6 +6,48 @@
  
  #include "../util/sync/sync_scoped.h"
  
@@ -401,10 +724,29 @@ index 9909893f..eb9b2abd 100644
 +  float uv[2] = { };
 +};
 +
++/// Specter: what is asked about the vertices of the next draw, and the answer. Matches \c Asked in capture-d3d9.
++struct SpecterAsked {
++  const uint16_t*         pInputs = nullptr;  ///< What of them counts: its usage << 8 | its number
++  uint32_t*               pBudget = nullptr;  ///< So many vertices may still be read
++  uint32_t                inputCount = 0u;
++  uint32_t                firstVertex = 0u;
++  uint32_t                vertexCount = 0u;
++  uint32_t                reachUsage = 0xffu; ///< Whole numbers whose highest is asked for; 0xff: none
++  uint32_t                reachIndex = 0u;
++  uint32_t                reach = 0u;         ///< That; ~0u: there is no telling
++};
++
++/// Specter: which vertices some indices name. Matches \c Named in capture-d3d9.
++struct SpecterNamed {
++  uint64_t                number = 0u;  ///< The same for the same indices
++  uint32_t                lowest = 0u;
++  uint32_t                highest = 0u;
++};
++
  namespace dxvk {
  
    class D3D9InterfaceEx;
-@@ -87,6 +110,30 @@ namespace dxvk {
+@@ -87,6 +129,43 @@ namespace dxvk {
  
    public:
  
@@ -432,10 +774,23 @@ index 9909893f..eb9b2abd 100644
 +            uint32_t              count,
 +            SpecterCorner*        corners);
 +
++    /// Specter: reads the indices the next draw is made from. False: they are not where they can be read.
++    static bool SpecterIndices(
++            D3D9DeviceEx*         pDevice,
++            uint32_t              firstIndex,
++            uint32_t              indexCount,
++            SpecterNamed*         pNamed);
++
++    /// Specter: a number for the vertices the next draw is made from, the same for as long as the game leaves
++    /// them alone. 0: it has them open. Only what is asked for of a vertex counts.
++    static uint64_t SpecterSources(
++            D3D9DeviceEx*         pDevice,
++            SpecterAsked*         pAsked);
++
      D3D9VkInteropDevice(
              D3D9DeviceEx*         pInterface);
  
-@@ -144,6 +191,11 @@ namespace dxvk {
+@@ -144,6 +223,11 @@ namespace dxvk {
      D3D9DeviceEx*  m_device;
      D3D9DeviceLock m_lock;
  
@@ -513,6 +868,67 @@ index 154e1eed..0dbf515c 100644
  
  }
 \ No newline at end of file
+diff --git a/src/d3d9/d3d9_swvp_emu.cpp b/src/d3d9/d3d9_swvp_emu.cpp
+index 9b67e3ba..f6978089 100644
+--- a/src/d3d9/d3d9_swvp_emu.cpp
++++ b/src/d3d9/d3d9_swvp_emu.cpp
+@@ -1,3 +1,5 @@
++#include <map>
++
+ #include <sm3/sm3_io_map.h>
+ #include <sm3/sm3_types.h>
+ 
+@@ -58,6 +60,8 @@ namespace dxvk {
+       using namespace dxbc_spv;
+ 
+       // Set up entry point as a geometry shader that operates on points
++      m_inputs.clear();
++
+       auto function = builder.add(ir::Op::Function(ir::Type()));
+       builder.add(ir::Op::DebugName(function, "main"));
+ 
+@@ -194,6 +198,8 @@ namespace dxvk {
+     DxvkShaderHash            m_key;
+     D3D9CompactVertexElements m_elements;
+ 
++    std::map<uint32_t, dxbc_spv::ir::SsaDef> m_inputs;
++
+     dxbc_spv::ir::BasicType GetTypeForDecltype(D3DDECLTYPE ty) {
+       using namespace dxbc_spv;
+ 
+@@ -264,11 +270,16 @@ namespace dxvk {
+       bool isPosition = !semanticIndex &&
+         (semantic == sm3::SemanticUsage::ePosition || semantic == sm3::SemanticUsage::ePositionT);
+ 
+-      auto inputVar = builder.add(isPosition
+-        ? ir::Op::DclInputBuiltIn(inputType, entryPoint, ir::BuiltIn::ePosition)
+-        : ir::Op::DclInput(inputType, entryPoint, location, 0u));
++      // (an output may be asked for more than once, and has one location)
++      auto& inputVar = m_inputs[uint32_t(element.Usage) << 8u | semanticIndex];
+ 
+-      builder.add(ir::Op::Semantic(inputVar, semanticIndex, str::format(semantic).c_str()));
++      if (!inputVar) {
++        inputVar = builder.add(isPosition
++          ? ir::Op::DclInputBuiltIn(inputType, entryPoint, ir::BuiltIn::ePosition)
++          : ir::Op::DclInput(inputType, entryPoint, location, 0u));
++
++        builder.add(ir::Op::Semantic(inputVar, semanticIndex, str::format(semantic).c_str()));
++      }
+ 
+       std::array<ir::SsaDef, 4u> components = { };
+ 
+@@ -440,7 +451,10 @@ namespace dxvk {
+       return entry->second;
+ 
+     Sha1Hash hash = Sha1Hash::compute(elements.data(), elements.size() * sizeof(elements[0]));
+-    DxvkShaderHash key(VK_SHADER_STAGE_GEOMETRY_BIT, 0u, hash.digest(), hash.digestLength());
++    // (its name is all that tells it in the cache: not to be the same as what other builds have left there)
++    const std::array<uint8_t, 4u> build = { 1u, 0u, 0u, 0u };
++    DxvkShaderHash key(VK_SHADER_STAGE_GEOMETRY_BIT, 0u,
++      hash.digest(), hash.digestLength(), build.data(), build.size());
+ 
+     DxvkIrShaderCreateInfo createInfo = { };
+     createInfo.options = pDevice->GetShaderOptions();
 diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
 index 585d1c15..27c7ace4 100644
 --- a/src/dxvk/dxvk_cmdlist.h

@@ -10,6 +10,8 @@ mod lights;
 #[cfg(windows)]
 pub mod live;
 pub mod mdl;
+#[cfg(windows)]
+mod notes;
 pub mod vmt;
 pub mod vpk;
 pub mod vtf;

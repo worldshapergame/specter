@@ -3,6 +3,7 @@
 -- A stop with `film` saves so many pictures more, one frame after the other; with `to` the camera goes there meanwhile.
 -- A stop with `turn` turns so many degrees a frame, and one with `from` comes from there, to end as the others stand.
 -- A stop with `outside` is wherever the map shows most of its sky over open ground, the same in every run.
+-- A stop with `changes` does something to its things at given frames after settling: moves, turns, colours or takes away.
 -- A stop with `play` is seen through the player's own eyes, hands and panels included, and `press` holds keys down there.
 local PLAN = "specter/tour.json"
 if not file.Exists(PLAN, "DATA") then return end
@@ -10,8 +11,10 @@ local plan = util.JSONToTable(file.Read(PLAN, "DATA"))
 
 if SERVER then
     util.AddNetworkString("specter_stop")
+    util.AddNetworkString("specter_change")
 
     -- Things to look at, standing still so that every run shows the same
+    local placed = {}
     local function place(thing)
         local pos, ang = Vector(unpack(thing.pos)), Angle(thing.pitch or 0, thing.yaw or 0, 0)
         if thing.kind == "decal" then return util.Decal(thing.name, pos, Vector(unpack(thing.to))) end
@@ -35,6 +38,7 @@ if SERVER then
         end
         ent:Spawn()
         ent:Activate()
+        placed[#placed + 1] = ent
         if thing.kind == "prop" then
             -- Down to the ground, by its own lowest point
             local ground = util.TraceLine({ start = pos, endpos = pos - Vector(0, 0, 500), filter = ent }).HitPos
@@ -94,7 +98,19 @@ if SERVER then
         return where, way
     end
 
-    local placed = false
+    net.Receive("specter_change", function()
+        if not game.SinglePlayer() then return end
+        local change = plan.stops[net.ReadUInt(16)].changes[net.ReadUInt(16)]
+        local ent = placed[change.thing]
+        if not IsValid(ent) then return end
+        if change.move then ent:SetPos(ent:GetPos() + Vector(unpack(change.move))) end
+        if change.turn then ent:SetAngles(ent:GetAngles() + Angle(0, change.turn, 0)) end
+        if change.color then ent:SetColor(Color(unpack(change.color))) end
+        if change.model then ent:SetModel(change.model) end
+        if change.remove then ent:Remove() end
+    end)
+
+    local ready = false
     net.Receive("specter_stop", function(_, ply)
         if not game.SinglePlayer() then return end
         local s = plan.stops[net.ReadUInt(16)]
@@ -109,8 +125,8 @@ if SERVER then
         else
             pos, ang = Vector(unpack(s.pos)), Angle(s.ang[1], s.ang[2], 0)
         end
-        if not placed then
-            placed = true
+        if not ready then
+            ready = true
             for _, thing in ipairs(plan.things or {}) do place(thing) end
         end
         ply:SetMoveType(MOVETYPE_NOCLIP)
@@ -248,6 +264,14 @@ hook.Add("PostRender", "specter_tour", function()
     if stop == 0 then return end
     local now = SysTime()
     frame = frame + 1
+    for number, change in ipairs(plan.stops[stop].changes or {}) do
+        if frame == plan.settle + change.at then
+            net.Start("specter_change")
+            net.WriteUInt(stop, 16)
+            net.WriteUInt(number, 16)
+            net.SendToServer()
+        end
+    end
     if frame == plan.settle then
         times, ticks, away = {}, {}, false
     elseif frame > plan.settle and frame <= plan.settle + plan.frames then
@@ -285,5 +309,7 @@ end)
 hook.Add("InitPostEntity", "specter_tour", function()
     file.CreateDir("specter/out")
     for _, command in ipairs(plan.console or {}) do LocalPlayer():ConCommand(command) end
+    -- (NVIDIA's driver tries other versions of each new shader in the first seconds, and is slow then: `wait` is to be
+    -- longer than that where times count)
     timer.Simple(plan.wait or 5, function() go(1) end)
 end)

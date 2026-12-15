@@ -323,6 +323,10 @@ struct Frame
     float flame;    // how bright a flame is where the game shows it white
     uint burns;     // and whether it is as bright as one anywhere else
     Glare* glares;
+    // 1 over how far what each pixel shows is from the eye, or 0: of frames of even and of odd number; and then how far it
+    // was a frame ago
+    float* depths;
+    float2 jitterBefore; // as `jitter` was then
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what

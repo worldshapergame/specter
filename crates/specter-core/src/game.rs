@@ -40,7 +40,7 @@ pub trait Game: Send + Sync {
 
     /// From now on Specter draws the game's world, or no longer does. What is out of the eye's sight still throws shadows
     /// and is seen in mirrors, so a game that leaves such things out has to be brought to draw them meanwhile; and what
-    /// is in [`Game::scene`] it need not draw at all.
+    /// is in [`Game::scene`] it need not draw at all. Not said when the device goes: the game may be gone by then.
     fn follow(&self, on: bool);
 
     /// The matrix the world was last looked at with, for a frame in which the game drew nothing of it. Each is given once.
@@ -51,15 +51,18 @@ pub trait Game: Send + Sync {
         Drawing::Usual
     }
 
-    /// How bright the lamps are now that follow each of the game's flickers, 1 being their own strength.
-    fn flickers(&self, into: &mut Vec<f32>) {
-        let _ = into;
+    /// The game sets a render state. True if that is only what the adapter had to say to itself, which Direct3D is not to
+    /// get.
+    fn notes(&self, state: u32, value: u32) -> bool {
+        let _ = (state, value);
+        false
     }
 
     /// The lamps that come, go and move. One that stays from frame to frame keeps its place in the list; a place where
-    /// there is none now has no strength.
-    fn lamps(&self, into: &mut Vec<Lamp>) {
-        let _ = into;
+    /// there is none now has no strength. And how bright the lamps are now that follow each of the game's flickers, 1
+    /// being their own strength.
+    fn lamps(&self, lamps: &mut Vec<Lamp>, flickers: &mut Vec<f32>) {
+        let _ = (lamps, flickers);
     }
 
     /// Everything about a place that stands still. Slow: for a thread of its own.

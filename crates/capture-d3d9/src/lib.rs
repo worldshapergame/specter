@@ -8,6 +8,7 @@ mod com;
 mod device;
 mod dxvk;
 mod live;
+mod rest;
 mod shader;
 mod sky;
 mod trace;

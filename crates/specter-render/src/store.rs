@@ -57,6 +57,8 @@ pub struct Finish {
     pub even: bool,
     /// Its colours say nothing: it is all white.
     pub shape: bool,
+    /// Its second texture shows as much over the first as one part of its vertices' alpha says: this one.
+    pub second: Option<u8>,
     /// Across and down, the texture's edge goes on for ever instead of the texture starting again.
     pub clamped: [bool; 2],
     /// The colours of its vertices are light, not on the screen's curve.
@@ -72,6 +74,21 @@ impl Finish {
     pub fn lit(&self) -> bool {
         (0..3).any(|i| self.tint[i].max(self.tint[i] + self.tint_by_alpha[i]) > 0.0)
     }
+
+    /// All of it in plain numbers, to tell whether two are the same.
+    pub fn numbers(&self) -> impl Iterator<Item = u32> + use<> {
+        let Finish { tint, glow, tint_by_alpha, glow_by_alpha, alpha, gloss, .. } = *self;
+        let colors = [tint, glow, tint_by_alpha, glow_by_alpha].into_iter().flatten();
+        let polish = gloss.polish.map_or([u32::MAX; 3], |polish| {
+            [polish.texture, polish.by as u32, polish.rough.to_bits()]
+        });
+        let [u, v] = self.clamped;
+        let yes = [self.even, self.shape, u, v, self.linear_paint, self.mirror];
+        let yes = yes.into_iter().fold(0, |all, one| all << 1 | u32::from(one));
+        let yes = yes | self.second.map_or(0, |part| 1 + u32::from(part)) << 8;
+        let rest = [alpha, gloss.reflects, gloss.rough];
+        colors.chain(rest).map(f32::to_bits).chain(polish).chain([yes])
+    }
 }
 
 impl Default for Finish {
@@ -84,6 +101,7 @@ impl Default for Finish {
             alpha: 1.0,
             even: false,
             shape: false,
+            second: None,
             clamped: [false; 2],
             linear_paint: false,
             mirror: false,
@@ -152,7 +170,7 @@ fn strength(blend: Blend) -> f32 {
 
 impl GpuMaterial {
     /// Of something the game draws, with a texture of its own.
-    pub fn moving(texture: Option<u32>, draw: &Drawn, levels: Levels) -> Self {
+    pub fn moving([texture, second]: [Option<u32>; 2], draw: &Drawn, levels: Levels) -> Self {
         let Drawn { finish, blend, .. } = draw;
         let mut flags = blend_flags(*blend);
         for (on, bit) in [
@@ -175,7 +193,7 @@ impl GpuMaterial {
             glow: finish.glow,
             cutout: strength(*blend),
             base: texture.map_or(-1, |number| number as i32),
-            base2: -1,
+            base2: second.filter(|_| finish.second.is_some()).map_or(-1, |number| number as i32),
             flags,
             tint_by_alpha: finish.tint_by_alpha,
             glow_by_alpha: finish.glow_by_alpha,
@@ -368,11 +386,14 @@ impl Store {
 
     /// Gives an image its number in the list of textures.
     fn name_texture(&self, image: &Image) -> Result<u32> {
+        self.name_view(image.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+    }
+
+    /// The same for one that belongs to the game.
+    pub fn name_view(&self, view: vk::ImageView, layout: vk::ImageLayout) -> Result<u32> {
         let mut lists = self.lists()?;
         let number = lists.textures.take().ok_or_else(|| Error("too many textures".into()))?;
-        let infos = [vk::DescriptorImageInfo::default()
-            .image_view(image.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let infos = [vk::DescriptorImageInfo::default().image_view(view).image_layout(layout)];
         let write = vk::WriteDescriptorSet::default()
             .dst_set(self.texture_set)
             .dst_binding(0)
@@ -404,7 +425,7 @@ impl Store {
         number
     }
 
-    fn name_material(&self, material: GpuMaterial) -> Result<u32> {
+    pub fn name_material(&self, material: GpuMaterial) -> Result<u32> {
         let mut lists = self.lists()?;
         let number = lists.materials.take().ok_or_else(|| Error("too many materials".into()))?;
         let at = number as usize * size_of::<GpuMaterial>();

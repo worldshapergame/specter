@@ -3,6 +3,7 @@
 //! with is light that falls on it, or a texture of another kind.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// What a value between the two shaders is for: `D3DDECLUSAGE`, and its number.
 pub type Meaning = (u8, u8);
@@ -26,6 +27,9 @@ mod register {
     pub const OUTPUT: u32 = 6;
     pub const PIXEL_OUT: u32 = 8;
     pub const SAMPLER: u32 = 10;
+    /// Whole numbers, yes and no, and how often a loop went round: none of them are followed here.
+    pub const UNFOLLOWED: [u32; 3] = [7, 14, 15];
+    pub const PREDICATE: u32 = 19;
 }
 
 /// Instructions of Direct3D 9's shader code.
@@ -47,6 +51,8 @@ mod op {
     pub const FRC: u32 = 19;
     pub const M4X4: u32 = 20;
     pub const M3X3: u32 = 23;
+    pub const M4X3: u32 = 21;
+    pub const M3X4: u32 = 22;
     pub const M3X2: u32 = 24;
     pub const CALL: u32 = 25;
     pub const CALLNZ: u32 = 26;
@@ -84,6 +90,8 @@ struct Source {
     absolute: bool,
     /// Its modifier is none of the plain ones, or its register is picked while the shader runs.
     odd: bool,
+    /// The latter: it is this register or one after it.
+    onwards: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +116,58 @@ pub struct Matrices {
     pub model: Option<usize>,
 }
 
+/// The constants that something a shader gives out is made from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Made {
+    /// Their numbers, in order.
+    pub by: Vec<usize>,
+    /// Those of them that are only where a row of constants starts, one of which is picked for each vertex.
+    pub onwards: Vec<usize>,
+    /// What of a vertex goes into it.
+    pub inputs: Vec<Meaning>,
+}
+
+/// A set of constants, while a shader is followed.
+#[derive(Debug, Clone, Copy, Default)]
+struct Constants {
+    by: [u64; 4],
+    onwards: [u64; 4],
+    /// The registers of what comes from the vertex, too.
+    inputs: u32,
+    /// And something that is not followed.
+    other: bool,
+}
+
+impl Constants {
+    fn and(mut self, more: Constants) -> Constants {
+        for (a, b) in self.by.iter_mut().zip(more.by) {
+            *a |= b;
+        }
+        for (a, b) in self.onwards.iter_mut().zip(more.onwards) {
+            *a |= b;
+        }
+        self.inputs |= more.inputs;
+        self.other |= more.other;
+        self
+    }
+
+    fn one(number: usize, onwards: bool) -> Constants {
+        let mut set = Constants::default();
+        match set.by.get_mut(number / 64) {
+            Some(part) => *part = 1 << (number % 64),
+            None => set.other = true,
+        }
+        if onwards {
+            set.onwards = set.by;
+        }
+        set
+    }
+
+    fn numbers(set: &[u64; 4]) -> Vec<usize> {
+        (0..256).filter(|number| set[number / 64] >> (number % 64) & 1 != 0).collect()
+    }
+}
+
 /// A shader, taken apart.
 #[derive(Debug, Clone, Default)]
 pub struct Code {
@@ -124,6 +184,18 @@ pub struct Code {
     around: Vec<usize>,
     /// The constants it reads, apart from its own.
     reads: Vec<usize>,
+    mix: Option<Mix>,
+}
+
+/// One texture goes over into another by a number that each vertex has, as grass does into rock: only the first shows
+/// where that is 0, and only the second where it is 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mix {
+    /// Where the second one is bound.
+    pub texture: usize,
+    /// The value between the shaders that the number is in, and which of its parts it is.
+    pub by: Meaning,
+    pub part: usize,
 }
 
 fn source(token: u32, relative: bool) -> Source {
@@ -136,6 +208,7 @@ fn source(token: u32, relative: bool) -> Source {
         negative: matches!(modifier, 1 | 12),
         absolute: matches!(modifier, 11 | 12),
         odd: relative || !matches!(modifier, 0 | 1 | 11 | 12),
+        onwards: relative,
     }
 }
 
@@ -249,7 +322,13 @@ impl Code {
         reads.dedup();
         reads.retain(|number| !code.own.contains_key(number));
         code.reads = reads;
+        code.mix = mix(&code);
         Some(code)
+    }
+
+    /// The second of its textures, where one goes over into another.
+    pub fn mix(&self) -> Option<Mix> {
+        self.mix
     }
 
     /// The places it reads flat textures at.
@@ -306,6 +385,159 @@ impl Code {
             (true, register::ADDRESS) => Some((TEXCOORD, number as u8)),
             _ => self.inputs.get(&(kind, number)).copied(),
         }
+    }
+
+    /// The constants that a vertex shader makes its places in the picture from, and what else of `outputs` is named with
+    /// its components. `none` says whether a component of a constant is 0 now: what is multiplied by that does not count.
+    /// `None`: there is no telling.
+    pub fn made(
+        &self,
+        outputs: &[(Meaning, Range<usize>)],
+        mut none: impl FnMut(usize, usize) -> bool,
+    ) -> Option<Made> {
+        let mut registers: HashMap<(u32, usize), [Constants; 4]> = HashMap::new();
+        // What it depends on whether the steps are done that come now
+        let mut asked: Vec<Constants> = Vec::new();
+        for step in &self.steps {
+            let rows = match step.op {
+                op::M4X4 | op::M3X4 => 4,
+                op::M4X3 | op::M3X3 => 3,
+                op::M3X2 => 2,
+                _ => 1,
+            };
+            let of = |at: usize, source: &Source, i: usize| match source.kind {
+                register::CONSTANT => {
+                    let picked = registers
+                        .iter()
+                        .filter(|((kind, _), _)| source.onwards && *kind == register::ADDRESS);
+                    let picked = picked.flat_map(|(_, held)| held).copied();
+                    let rows = if at == 1 { rows } else { 1 };
+                    let rows = (source.number..source.number + rows)
+                        .filter(|number| source.onwards || !self.own.contains_key(number))
+                        .map(|number| Constants::one(number, source.onwards));
+                    picked.chain(rows).fold(Constants::default(), Constants::and)
+                }
+                kind if register::UNFOLLOWED.contains(&kind) => {
+                    Constants { other: true, ..Constants::default() }
+                }
+                kind => match registers.get(&(kind, source.number)) {
+                    None if kind == register::INPUT && source.number < 32 => {
+                        Constants { inputs: 1 << source.number, ..Constants::default() }
+                    }
+                    held => held.map_or(Constants::default(), |held| held[source.from[i]]),
+                },
+            };
+            let sources = || step.sources.iter().enumerate();
+            let all = || {
+                let each = sources().flat_map(|(at, source)| (0..4).map(move |i| (at, source, i)));
+                each.map(|(at, source, i)| of(at, source, i))
+                    .fold(Constants::default(), Constants::and)
+            };
+            match step.op {
+                op::IF | op::IFC | op::LOOP | op::REP => asked.push(all()),
+                op::ENDIF | op::ENDLOOP | op::ENDREP => drop(asked.pop()),
+                // Code out of line: there is no telling
+                op::CALL | op::CALLNZ => return None,
+                _ => {}
+            }
+            if step.kind == u32::MAX {
+                continue;
+            }
+            let read = matches!(step.op, op::TEX | op::TEXLDD | op::TEXLDL);
+            // A factor that is 0 leaves nothing of the other
+            let factor = |at: usize, i: usize| {
+                let source =
+                    step.sources.get(at).filter(|_| matches!(step.op, op::MUL | op::MAD))?;
+                let plain = source.kind == register::CONSTANT && !source.onwards && !source.odd;
+                plain.then(|| (at, source.number, source.from[i]))
+            };
+            let factors: [[Option<(usize, usize, usize)>; 2]; 4] =
+                std::array::from_fn(|i| [factor(0, i), factor(1, i)]);
+            let mut nothing = |(_, number, component): &(usize, usize, usize)| {
+                let own = self.own.get(number).map(|own| own[*component] == 0.0);
+                own.unwrap_or_else(|| none(*number, *component))
+            };
+            let empty: [Option<usize>; 4] = std::array::from_fn(|i| {
+                let mut factors = factors[i].into_iter().flatten().filter(|_| step.mask[i]);
+                factors.find(&mut nothing).map(|(at, ..)| at)
+            });
+            let what: [Constants; 4] = std::array::from_fn(|i| {
+                let what = match across(step.op) {
+                    true => all(),
+                    false => {
+                        let counts = |at: usize| at > 1 || empty[i].is_none_or(|none| at == none);
+                        let each = sources().filter(|(at, _)| counts(*at));
+                        let each = each.map(|(at, source)| of(at, source, i));
+                        each.fold(Constants::default(), Constants::and)
+                    }
+                };
+                let what = asked.iter().copied().fold(what, Constants::and);
+                Constants { other: what.other || read, ..what }
+            });
+            let perhaps =
+                !asked.is_empty() || step.sources.iter().any(|s| s.kind == register::PREDICATE);
+            let held = registers.entry((step.kind, step.number)).or_default();
+            for i in (0..4).filter(|i| step.mask[*i]) {
+                held[i] = if perhaps { held[i].and(what[i]) } else { what[i] };
+            }
+        }
+        const PLACE: Meaning = (0, 0);
+        let given = |meaning: &Meaning| {
+            let register = match (self.major, *meaning) {
+                (2, PLACE) => (register::POSITION_OUT, 0),
+                (2, (TEXCOORD, number)) => (register::OUTPUT, number.into()),
+                (2, (COLOR, number)) => (register::COLOR_OUT, number.into()),
+                (2, _) => return None,
+                _ => {
+                    let number = self.outputs.iter().find(|(_, to)| *to == meaning)?.0;
+                    (register::OUTPUT, *number)
+                }
+            };
+            registers.get(&register)
+        };
+        let mut made = given(&PLACE)?.iter().copied().fold(Constants::default(), Constants::and);
+        // (one that is not given out has no constants either)
+        for (held, components) in outputs.iter().map(|(meaning, some)| (given(meaning), some)) {
+            let held = held.and_then(|held| held.get(components.clone()));
+            made = held.into_iter().flatten().copied().fold(made, Constants::and);
+        }
+        let inputs = self.inputs.iter().filter(|((kind, number), _)| {
+            *kind == register::INPUT && *number < 32 && made.inputs >> number & 1 != 0
+        });
+        let mut inputs: Vec<Meaning> = inputs.map(|(_, meaning)| *meaning).collect();
+        inputs.sort_unstable();
+        let told = inputs.len() == made.inputs.count_ones() as usize;
+        (!self.pixel && !made.other && told).then(|| Made {
+            by: Constants::numbers(&made.by),
+            onwards: Constants::numbers(&made.onwards),
+            inputs,
+        })
+    }
+
+    /// How many constants further on each whole number in a vertex picks the next ones from, and which of what it has
+    /// these numbers are, where that is plain.
+    pub fn stride(&self) -> Option<(Meaning, usize)> {
+        const MOVA: u32 = 46;
+        // A byte comes either as it is or as a share of 255
+        const BYTE: f32 = 255.0;
+        let mut strides =
+            self.steps.iter().filter(|step| step.kind == register::ADDRESS).map(|to| {
+                let [from] = to.sources[..] else { return None };
+                let at = self.steps.iter().rposition(|step| std::ptr::eq(step, to))?;
+                let writes = |step: &&Step| (step.kind, step.number) == (from.kind, from.number);
+                let step = self.steps[..at].iter().rev().find(writes)?;
+                let [a, b] = step.sources[..] else { return None };
+                let (read, by) = if a.kind == register::CONSTANT { (b, a) } else { (a, b) };
+                let by =
+                    self.own.get(&by.number).filter(|_| by.kind == register::CONSTANT)?[by.from[0]];
+                let stride = if by >= BYTE { by / BYTE } else { by };
+                let plain = to.op == MOVA && step.op == op::MUL && read.kind == register::INPUT;
+                let meaning = *self.inputs.get(&(read.kind, read.number)).filter(|_| plain)?;
+                ((stride - stride.round()).abs() < 0.01)
+                    .then_some((meaning, stride.round() as usize))
+            });
+        let first = strides.next()??;
+        strides.all(|other| other == Some(first)).then_some(first)
     }
 
     /// Which constants a vertex shader takes places to the picture with.
@@ -369,6 +601,7 @@ impl Code {
         const PAINT: u8 = 1;
         const SHADE: u8 = 2;
         const OTHER: u8 = 4;
+        const SOLID: u8 = 8;
         let mut registers: HashMap<(u32, usize), [u8; 4]> = HashMap::new();
         for ((kind, number), meaning) in &self.inputs {
             let what = match meaning {
@@ -376,7 +609,9 @@ impl Code {
                 (COLOR | NORMAL | TANGENT | BINORMAL, _) => SHADE,
                 _ => OTHER,
             };
-            registers.insert((*kind, *number), [what; 4]);
+            // (the alpha beside a colour is none itself)
+            let last = if what == PAINT { SOLID } else { what };
+            registers.insert((*kind, *number), [what, what, what, last]);
         }
         let mut depth = 0;
         for step in &self.steps {
@@ -416,8 +651,9 @@ impl Code {
                 _ => return None,
             };
             let colors = held[0] | held[1] | held[2];
-            let color = colors & SHADE == 0 && (colors & PAINT != 0 || colors & OTHER == 0);
-            let alpha = held[3] & SHADE == 0 && (held[3] & PAINT != 0 || color);
+            let color =
+                colors & SHADE == 0 && (colors & PAINT != 0 || colors & (OTHER | SOLID) == 0);
+            let alpha = held[3] & SHADE == 0 && (held[3] & (PAINT | SOLID) != 0 || color);
             (color || alpha).then_some(Paint { meaning, color, alpha })
         });
         let mut paints: Vec<Paint> = outputs.collect();
@@ -441,7 +677,7 @@ fn first(paints: &[Paint], seen: u32, alpha: bool) -> Option<Meaning> {
 }
 
 /// How many things that are not known a value may have been multiplied with; more count as this many.
-const DEGREES: usize = 4;
+const DEGREES: usize = 6;
 
 /// A number in a pixel shader, as far as it can be told without running it: known, or so many times one component of
 /// the surface's texture, or neither.
@@ -594,6 +830,14 @@ pub struct Look {
     covered: bool,
 }
 
+impl Look {
+    /// There is anything of it to see.
+    fn shows(&self) -> bool {
+        let shares = [self.tint, self.glow].map(|share| [share.plain, share.by_alpha]);
+        shares.as_flattened().as_flattened().iter().any(|n| *n != 0.0)
+    }
+}
+
 /// How much of each colour, where the texture's own alpha is nothing, and how much more where it is full.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Share {
@@ -608,19 +852,106 @@ impl Share {
     }
 }
 
+/// What a pixel shader is followed with.
+#[derive(Clone, Copy)]
+struct Given<'a> {
+    constants: &'a [[f32; 4]],
+    paints: &'a [Paint],
+    /// One part of one of the values between the shaders, and what it is.
+    part: Option<(Meaning, usize, f32)>,
+    /// What every texture has all over that is not the one followed.
+    others: Option<f32>,
+}
+
+impl<'a> Given<'a> {
+    /// As it is where the first shows of two textures that go over into each other.
+    fn new(code: &Code, constants: &'a [[f32; 4]], paints: &'a [Paint]) -> Self {
+        let part = code.mix.map(|mix| (mix.by, mix.part, 0.0));
+        Given { constants, paints, part, others: None }
+    }
+}
+
+/// Finds two textures of which one goes over into the other, by trying what is left of each at both ends.
+fn mix(code: &Code) -> Option<Mix> {
+    // (any that nothing comes out even with)
+    const SOME: [[f32; 4]; 256] = [[0.37; 4]; 256];
+    if !code.pixel || code.flat.len() < 2 {
+        return None;
+    }
+    let mut flat = code.flat.clone();
+    flat.sort_unstable();
+    let sources = code.steps.iter().flat_map(|step| &step.sources);
+    let alone = sources.filter(|source| {
+        matches!(source.kind, register::INPUT | register::ADDRESS)
+            && source.from.iter().all(|part| *part == source.from[0])
+    });
+    let mut numbers: Vec<(Meaning, usize)> =
+        alone.filter_map(|one| Some((code.meaning(one.kind, one.number)?, one.from[0]))).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers.into_iter().find_map(|(by, part)| {
+        let seen = |texture: usize, at: f32| {
+            // (another texture may say where it goes faster and where slower: in the middle, then)
+            let (part, others) = (Some((by, part, at)), Some(0.5));
+            let given = Given { constants: &SOME, paints: &[], part, others };
+            shown(code, given, Some(texture)).filter(|look| look.shows())
+        };
+        let goes = |from: f32| {
+            flat.iter().find_map(|texture| {
+                seen(*texture, 1.0 - from).is_none().then(|| seen(*texture, from)).flatten()
+            })
+        };
+        let (first, second) = (goes(0.0)?, goes(1.0)?);
+        (first.place == second.place).then_some(Mix { texture: second.texture?, by, part })
+    })
+}
+
 /// Puts together what a pixel shader does, with the constants it is used with and the vertex colours it is given.
 /// `None`: there is no telling.
 pub fn look(code: &Code, constants: &[[f32; 4]], paints: &[Paint]) -> Option<Look> {
     if !code.pixel {
         return None;
     }
+    let given = Given::new(code, constants, paints);
     let mut bound: Vec<usize> = code.flat.clone();
     bound.sort_unstable();
-    let textured = bound.iter().find_map(|sampler| shown(code, constants, paints, Some(*sampler)));
-    let shaped = || bound.iter().find_map(|sampler| shape(code, constants, paints, *sampler));
-    let mut found = textured.or_else(shaped).or_else(|| shown(code, constants, paints, None))?;
+    let textured = bound.iter().find_map(|sampler| shown(code, given, Some(*sampler)));
+    let shaped = || bound.iter().find_map(|sampler| shape(code, given, *sampler));
+    let mut found = textured.or_else(shaped).or_else(|| shown(code, given, None))?;
     found.mirrored = mirrored(code, constants);
     Some(found)
+}
+
+/// The numbers among its constants that make all it shows of a texture brighter or darker alike, by constant and part.
+/// `None`: it shows no texture.
+pub fn scales(
+    code: &Code,
+    constants: &[[f32; 4]],
+    paints: &[Paint],
+) -> Option<Vec<(usize, usize)>> {
+    let texture = look(code, constants, paints)?.texture?;
+    let mut changed = constants.to_vec();
+    let mut numbers = Vec::new();
+    for number in code.reads.iter().copied().filter(|number| *number < constants.len()) {
+        for part in 0..4 {
+            let mut with = |value: f32| {
+                changed[number][part] = value;
+                let look = shown(code, Given::new(code, &changed, paints), Some(texture))?;
+                let shares = [look.tint, look.glow].map(|share| [share.plain, share.by_alpha]);
+                Some(shares.as_flattened().as_flattened().to_vec())
+            };
+            if let (Some(one), Some(two)) = (with(1.0), with(2.0)) {
+                let twice = |(a, b): (&f32, &f32)| (b - 2.0 * a).abs() <= 1e-3 * b.abs();
+                // (of a texture in two colours or three: in one, a tint does the same)
+                if one.iter().filter(|n| **n != 0.0).count() > 1 && one.iter().zip(&two).all(twice)
+                {
+                    numbers.push((number, part));
+                }
+            }
+            changed[number][part] = constants[number][part];
+        }
+    }
+    Some(numbers)
 }
 
 /// How much of a picture of what is around a shader adds to what it shows.
@@ -630,7 +961,8 @@ fn mirrored(code: &Code, constants: &[[f32; 4]]) -> f32 {
     let most = |share: Share| {
         (0..3).map(|i| share.plain[i].max(share.plain[i] + share.by_alpha[i])).fold(0.0, f32::max)
     };
-    let looks = code.around.iter().filter_map(|at| shown(code, constants, &[], Some(*at)));
+    let given = Given::new(code, constants, &[]);
+    let looks = code.around.iter().filter_map(|at| shown(code, given, Some(*at)));
     let each = looks.map(|look| most(look.glow).max(most(look.tint) * PARTLY));
     each.fold(0.0, f32::max).min(1.0)
 }
@@ -641,7 +973,8 @@ pub fn layer(code: &Code, constants: &[[f32; 4]], paints: &[Paint], under: &Look
         return None;
     }
     let others = code.flat.iter().filter(|sampler| Some(**sampler) != under.texture);
-    let mut looks = others.filter_map(|sampler| shown(code, constants, paints, Some(*sampler)));
+    let given = Given::new(code, constants, paints);
+    let mut looks = others.filter_map(|sampler| shown(code, given, Some(*sampler)));
     let solid = |share: Share| Share { plain: share.by_alpha, by_alpha: [0.0; 3] };
     looks
         .find(|look| look.place.is_some() && look.tint.is_layer() && look.glow == Share::default())
@@ -650,11 +983,12 @@ pub fn layer(code: &Code, constants: &[[f32; 4]], paints: &[Paint], under: &Look
 
 /// One that gets only its shape from a texture, as smoke does that is drawn with a light and a side: lit matter in the
 /// colour of its vertices.
-fn shape(code: &Code, constants: &[[f32; 4]], paints: &[Paint], texture: usize) -> Option<Look> {
+fn shape(code: &Code, given: Given, texture: usize) -> Option<Look> {
+    let paints = given.paints;
     if code.shows(texture, false) {
         return None;
     }
-    let (out, place) = run(code, constants, paints, Some(texture))?;
+    let (out, place) = run(code, given, Some(texture))?;
     let Value { part: Some((3, _)), .. } = out[3] else { return None };
     // (how the light falls on it cannot be told, so its colour is any that is read at all)
     let read = |paint: &&Paint| {
@@ -678,8 +1012,7 @@ fn shape(code: &Code, constants: &[[f32; 4]], paints: &[Paint], texture: usize) 
 /// What a shader gives out, as far as it can be told, and the place it reads the texture at.
 fn run(
     code: &Code,
-    constants: &[[f32; 4]],
-    paints: &[Paint],
+    Given { constants, paints, part, others }: Given,
     texture: Option<usize>,
 ) -> Option<([Value; 4], Option<Meaning>)> {
     let mut registers: HashMap<(u32, usize), [Value; 4]> = HashMap::new();
@@ -707,14 +1040,17 @@ fn run(
                 }
                 register::INPUT | register::ADDRESS => {
                     let meaning = code.meaning(source.kind, source.number);
+                    let told = part.filter(|(by, part, _)| Some(*by) == meaning && *part == i);
                     let at = paints.iter().position(|paint| Some(paint.meaning) == meaning);
                     let has =
                         |at: &usize| if i == 3 { paints[*at].alpha } else { paints[*at].color };
-                    at.filter(has).map_or(Value::default(), |at| Value {
-                        known: Some(1.0),
-                        part: None,
-                        paints: Value::paint(at, i == 3),
-                    })
+                    match (told, at.filter(has)) {
+                        (Some((.., told)), _) => Value::known(told),
+                        (None, Some(at)) => {
+                            Value { known: Some(1.0), part: None, paints: Value::paint(at, i == 3) }
+                        }
+                        (None, None) => Value::default(),
+                    }
                 }
                 kind => registers.get(&(kind, source.number)).map_or(Value::default(), |r| r[i]),
             };
@@ -778,7 +1114,7 @@ fn run(
             op::TEX | op::TEXLDD | op::TEXLDL => {
                 let from = step.sources.get(1).map(|source| source.number);
                 if from != texture || texture.is_none() {
-                    return Value::default();
+                    return others.map_or(Value::default(), Value::known);
                 }
                 let mut share = [[0.0; DEGREES]; 2];
                 share[0][0] = 1.0;
@@ -822,13 +1158,9 @@ fn solid(alpha: Value) -> Alpha {
     }
 }
 
-fn shown(
-    code: &Code,
-    constants: &[[f32; 4]],
-    paints: &[Paint],
-    texture: Option<usize>,
-) -> Option<Look> {
-    let (out, place) = run(code, constants, paints, texture)?;
+fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
+    let paints = given.paints;
+    let (out, place) = run(code, given, texture)?;
     let mut look = Look {
         texture,
         place,
@@ -970,6 +1302,35 @@ mod tests {
         let painted = look(&code, &constants, &[all((TEXCOORD, 2))]).expect("a look");
         assert_eq!((painted.tint, painted.glow), (Share::default(), plain([1.0, 0.25, 0.5])));
         assert_eq!(painted.paint, Some((TEXCOORD, 2)));
+    }
+
+    #[test]
+    fn a_game_s_own_exposure() {
+        use register::*;
+        let [declare, sample] = texture();
+        const X: u32 = 0;
+        let times = |by: [u32; 2]| {
+            let [kind, swizzle] = by;
+            let (number, kind) = (kind & 0xff, kind >> 8);
+            let parts =
+                [to(TEMPORARY, 0, RGB), from(TEMPORARY, 0, PLAIN), from(kind, number, swizzle)];
+            step(op::MUL, &parts)
+        };
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                sample,
+                // a tint, light, and one number for all of it
+                times([CONSTANT << 8 | 1, PLAIN]),
+                times([ADDRESS << 8 | 2, PLAIN]),
+                times([CONSTANT << 8 | 30, X]),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 0, PLAIN)]),
+            ],
+        );
+        let mut constants = [[0.0; 4]; 32];
+        (constants[1], constants[30]) = ([0.5, 1.0, 0.25, 1.0], [0.3, 16.0, 16.0, 2.0]);
+        assert_eq!(scales(&code, &constants, &[]), Some(vec![(30, 0)]));
     }
 
     #[test]
@@ -1176,6 +1537,150 @@ mod tests {
     }
 
     #[test]
+    fn one_ground_goes_over_into_another() {
+        use register::*;
+        let declare =
+            |usage: u32, index: u32, to: u32| step(op::DCL, &[1 << 31 | index << 16 | usage, to]);
+        // Its colour is white; how much of the rock shows is the alpha beside the one its vertices have
+        let vertices = shader(
+            0xfffe_0300,
+            &[
+                declare(0, 0, to(INPUT, 0, ALL)),
+                declare(COLOR.into(), 0, to(INPUT, 1, ALL)),
+                declare(COLOR.into(), 0, to(OUTPUT, 6, ALL)),
+                declare(COLOR.into(), 1, to(OUTPUT, 7, ALL)),
+                step(op::DEF, &[to(CONSTANT, 0, ALL), 1.0_f32.to_bits(), 0, 0, 0]),
+                step(op::MOV, &[to(OUTPUT, 6, ALL), from(CONSTANT, 0, 0)]),
+                step(op::MOV, &[to(OUTPUT, 7, 1), from(INPUT, 1, W)]),
+                step(op::MOV, &[to(OUTPUT, 7, 14), from(INPUT, 0, PLAIN)]),
+            ],
+        );
+        let paints = vertices.paints();
+        assert_eq!(paints, [all((COLOR, 0))]);
+
+        let sampler = |number: u32| step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, number, ALL)]);
+        let sample = |number: u32, place: u32, at: u32| {
+            let at = [from(INPUT, place, PLAIN), from(SAMPLER, at, PLAIN)];
+            step(op::TEX, &[to(TEMPORARY, number, ALL), at[0], at[1]])
+        };
+        let by = |number: u32, what: u32| {
+            step(op::MUL, &[to(TEMPORARY, number, RGB), from(TEMPORARY, number, PLAIN), what])
+        };
+        let numbers = [[1.0; 4], [1.0; 4], [1.0; 4], [0.5; 4]];
+        // The same as `lrp`, and as it is written out
+        let fades = [
+            vec![step(
+                op::LRP,
+                &[
+                    to(TEMPORARY, 3, RGB),
+                    from(INPUT, 5, 0),
+                    from(TEMPORARY, 2, PLAIN),
+                    from(TEMPORARY, 1, PLAIN),
+                ],
+            )],
+            vec![
+                step(
+                    op::SUB,
+                    &[to(TEMPORARY, 3, RGB), from(TEMPORARY, 2, PLAIN), from(TEMPORARY, 1, PLAIN)],
+                ),
+                step(
+                    op::MAD,
+                    &[
+                        to(TEMPORARY, 3, RGB),
+                        from(INPUT, 5, 0),
+                        from(TEMPORARY, 3, PLAIN),
+                        from(TEMPORARY, 1, PLAIN),
+                    ],
+                ),
+            ],
+        ];
+        let masked = vec![
+            sample(4, 0, 3),
+            step(op::ADD, &[to(TEMPORARY, 5, 4), from(TEMPORARY, 4, 0), from(TEMPORARY, 4, 0x55)]),
+            step(
+                op::ADD,
+                &[to(TEMPORARY, 5, 1), from(TEMPORARY, 4, 0) | 1 << 24, from(TEMPORARY, 4, 0x55)],
+            ),
+            step(
+                op::ADD,
+                &[to(TEMPORARY, 5, 2), from(TEMPORARY, 5, 0xaa), from(TEMPORARY, 5, 0) | 1 << 24],
+            ),
+            step(
+                op::ADD,
+                &[to(TEMPORARY, 5, 1), from(TEMPORARY, 5, 0) | 1 << 24, from(INPUT, 5, 0)],
+            ),
+            step(op::RCP, &[to(TEMPORARY, 5, 2), from(TEMPORARY, 5, 0x55)]),
+            step(
+                op::MUL,
+                &[to(TEMPORARY, 5, 1) | 1 << 20, from(TEMPORARY, 5, 0), from(TEMPORARY, 5, 0x55)],
+            ),
+            step(
+                op::LRP,
+                &[
+                    to(TEMPORARY, 3, RGB),
+                    from(TEMPORARY, 5, 0),
+                    from(TEMPORARY, 2, PLAIN),
+                    from(TEMPORARY, 1, PLAIN),
+                ],
+            ),
+        ];
+        for fade in fades.into_iter().chain([masked]) {
+            let mut steps = vec![
+                declare(TEXCOORD.into(), 0, to(INPUT, 0, 3)),
+                declare(TEXCOORD.into(), 2, to(INPUT, 2, 3)),
+                declare(TEXCOORD.into(), 4, to(INPUT, 3, 8)),
+                declare(COLOR.into(), 0, to(INPUT, 4, RGB)),
+                declare(COLOR.into(), 1, to(INPUT, 5, 1)),
+                sampler(0),
+                sampler(1),
+                sampler(3),
+                sampler(7),
+                sampler(12),
+                sample(1, 0, 0),
+                sample(2, 0, 7),
+            ];
+            steps.extend(fade);
+            steps.extend([
+                by(3, from(INPUT, 4, PLAIN)),
+                // What is seen of it from near, and the light on it
+                sample(1, 2, 12),
+                by(3, from(TEMPORARY, 1, PLAIN)),
+                sample(1, 2, 1),
+                by(3, from(TEMPORARY, 1, PLAIN)),
+                // So bright, and then the fog before it
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 1, RGB), from(TEMPORARY, 3, PLAIN), from(CONSTANT, 2, 0)],
+                ),
+                step(
+                    op::MAD,
+                    &[
+                        to(TEMPORARY, 3, RGB),
+                        from(TEMPORARY, 3, PLAIN),
+                        from(CONSTANT, 2, 0) | 1 << 24,
+                        from(CONSTANT, 3, PLAIN),
+                    ],
+                ),
+                step(
+                    op::MAD,
+                    &[
+                        to(PIXEL_OUT, 0, RGB),
+                        from(INPUT, 3, W),
+                        from(TEMPORARY, 3, PLAIN),
+                        from(TEMPORARY, 1, PLAIN),
+                    ],
+                ),
+            ]);
+            let code = shader(0xffff_0300, &steps);
+            assert_eq!(code.mix(), Some(Mix { texture: 7, by: (COLOR, 1), part: 0 }));
+            let grass = look(&code, &numbers, &paints).expect("a look");
+            assert_eq!((grass.texture, grass.place), (Some(0), Some((TEXCOORD, 0))));
+            assert_eq!((grass.tint, grass.paint), (plain([1.0; 3]), Some((COLOR, 0))));
+            assert_eq!(layer(&code, &numbers, &paints, &grass), None);
+        }
+    }
+
+    #[test]
     fn colors_of_vertices() {
         use register::*;
         let declare = |usage: u32, index: u32, number: u32| {
@@ -1240,6 +1745,88 @@ mod tests {
         .chain([step(op::MOV, &[to(POSITION_OUT, 0, ALL), from(TEMPORARY, 1, PLAIN)])])
         .collect();
         assert_eq!(shader(VERTEX, &unpacked).matrices(), Some(found));
+    }
+
+    #[test]
+    fn what_places_are_made_from() {
+        use register::*;
+        const TEXCOORD_OUT: u32 = OUTPUT;
+        const PICKED: u32 = 1 << 13;
+        let rows = |to_kind: u32, from_kind: u32, first: u32, count: u32, picked: bool| {
+            (0..count).map(move |i| {
+                let matrix = from(CONSTANT, first + i, PLAIN);
+                let mut parts = vec![to(to_kind, 0, 1 << i), from(from_kind, 0, PLAIN)];
+                match picked {
+                    true => parts.extend([matrix | PICKED, from(ADDRESS, 0, 0)]),
+                    false => parts.push(matrix),
+                }
+                step(op::DP4, &parts)
+            })
+        };
+        let light = step(
+            op::MUL,
+            &[to(COLOR_OUT, 0, ALL), from(INPUT, 2, PLAIN), from(CONSTANT, 30, PLAIN)],
+        );
+        let place = step(
+            op::ADD,
+            &[to(TEXCOORD_OUT, 0, 3), from(INPUT, 1, PLAIN), from(CONSTANT, 48, PLAIN)],
+        );
+        let given = |meaning: Meaning, number: u32| {
+            let what = 1 << 31 | u32::from(meaning.1) << 16 | u32::from(meaning.0);
+            step(op::DCL, &[what, to(INPUT, number, ALL)])
+        };
+        let steps = |picked| -> Vec<_> {
+            let placed = rows(TEMPORARY, INPUT, 58, 3, picked);
+            let seen = rows(POSITION_OUT, TEMPORARY, 8, 4, false);
+            let meanings = [(0, 0), (TEXCOORD, 0), (2, 0)];
+            let given =
+                meanings.into_iter().zip(0..).map(|(meaning, number)| given(meaning, number));
+            given.chain(placed).chain(seen).chain([light.clone(), place.clone()]).collect()
+        };
+        let plain = shader(VERTEX, &steps(false));
+        let some = |_: usize, _: usize| false;
+        let by = |outputs: &[(Meaning, Range<usize>)]| plain.made(outputs, some).expect("plain").by;
+        assert_eq!(by(&[]), [8, 9, 10, 11, 58, 59, 60]);
+        assert_eq!(by(&[((TEXCOORD, 0), 0..2)]), [8, 9, 10, 11, 48, 58, 59, 60]);
+        assert_eq!(by(&[((TEXCOORD, 0), 2..4)]), [8, 9, 10, 11, 58, 59, 60]);
+        assert_eq!(by(&[((COLOR, 0), 0..4)]), [8, 9, 10, 11, 30, 58, 59, 60]);
+        // With a matrix picked for each vertex
+        let scale = |by: f32| {
+            let by = [by; 4].map(f32::to_bits);
+            let own = step(op::DEF, &[&[to(CONSTANT, 1, ALL)], &by[..]].concat());
+            let input = from(INPUT, 2, PLAIN);
+            let times = step(op::MUL, &[to(TEMPORARY, 3, ALL), input, from(CONSTANT, 1, 0)]);
+            [own, times, step(46, &[to(ADDRESS, 0, ALL), from(TEMPORARY, 3, PLAIN)])]
+        };
+        for (by, stride) in [(765.006, Some(3)), (4.0, Some(4)), (2.5, None)] {
+            let picked = shader(VERTEX, &[&scale(by)[..], &steps(true)].concat());
+            let made = picked.made(&[], some).expect("no more than was said");
+            assert_eq!(made.by, [8, 9, 10, 11, 58, 59, 60]);
+            assert_eq!(made.onwards, [58, 59, 60]);
+            assert_eq!(made.inputs, [(0, 0), (2, 0)]);
+            assert_eq!(picked.stride(), stride.map(|stride| ((2, 0), stride)));
+        }
+        // What is added to a place only as far as the game says
+        let moved = step(
+            op::MAD,
+            &[
+                to(TEMPORARY, 0, ALL),
+                from(INPUT, 3, PLAIN),
+                from(CONSTANT, 3, 0),
+                from(INPUT, 0, PLAIN),
+            ],
+        );
+        let seen = rows(POSITION_OUT, TEMPORARY, 8, 4, false);
+        let adds = [given((0, 0), 0), given((0, 1), 3), moved];
+        let moves = shader(VERTEX, &adds.into_iter().chain(seen).collect::<Vec<_>>());
+        let [off, on] = [true, false].map(|none| moves.made(&[], |_, _| none).expect("plain"));
+        assert_eq!((off.by, off.inputs), (vec![3, 8, 9, 10, 11], vec![(0, 0)]));
+        assert_eq!((on.by, on.inputs), (vec![3, 8, 9, 10, 11], vec![(0, 0), (0, 1)]));
+        // Whether the game says yes or no to this is not known here
+        let asked = [step(op::IF, &[from(14, 0, 0)])];
+        let asked: Vec<_> =
+            asked.into_iter().chain(steps(false)).chain([step(op::ENDIF, &[])]).collect();
+        assert_eq!(shader(VERTEX, &asked).made(&[], some), None);
     }
 
     #[test]
