@@ -9,7 +9,7 @@
 
 use game_gmod::{files::Files, world};
 use specter_core::spectral::brightness;
-use specter_render::{Gpu, Options, Renderer, Shot, View};
+use specter_render::{Game, Gpu, Options, Renderer, Shot, View};
 use std::path::Path;
 use std::time::Instant;
 
@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let [down, across, roll] = stop.angles;
             let angles = [down, across - degrees * left as f32, roll];
             let camera = world::camera(stop.position, angles, 90.0, width, height);
-            picture = renderer.still(&Shot { camera, width, height, view })?;
+            picture = renderer.still(&Shot { camera, width, height, view }, Game::default())?;
             // (the first ones make the images and the network ready)
             if left == frames / 2 && frames > 2 {
                 renderer.card_times();

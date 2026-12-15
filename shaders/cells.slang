@@ -115,7 +115,7 @@ uint meetCell(Lit lit)
     return cell;
 }
 
-// How bright a lamp would be on a surface with nothing in between, about.
+// How much of a lamp's strength there would be on a surface with nothing in between, about.
 float reach(Lit lit, Lamp* lamp)
 {
     float3 way = lamp.place - lit.place;
@@ -135,13 +135,13 @@ float reach(Lit lit, Lamp* lamp)
         float2 at = float2(dot(along, lamp.right), dot(along, lamp.up)) / max(ahead, 1e-4);
         strength *= ahead > 0 && all(abs(at) < 1) ? 1 : 0;
     }
-    return strength * lamp.bright;
+    return strength;
 }
 
 bool anyMoving(Lit lit)
 {
     for (uint i = frame->lampsFixed; i < frame->lampCount; i++)
-        if (reach(lit, frame->lamps + i) > 0)
+        if (frame->lamps[i].bright * reach(lit, frame->lamps + i) > 0)
             return true;
     return false;
 }
@@ -168,8 +168,9 @@ static const float DOUBT = 0.1;
 
 // All lamps' light on a surface: one of them, for all, picked by how much it would bring and how often it got here.
 // Those its patch knows are all weighed, as are those that move; of the others, one by chance stands for all.
-Bands lampsFrom(Lit lit, uint cell, bool fixed, inout Random random)
+Bands lampsFrom(Lit lit, uint cell, bool fixed, inout Random random, out bool moves)
 {
+    moves = false;
     float sum = 0;
     uint picked = NONE, slot = NONE;
     float weight = 0, count = 1;
@@ -186,7 +187,8 @@ Bands lampsFrom(Lit lit, uint cell, bool fixed, inout Random random)
                 uint which = (word & 0xffff) - 1;
                 if (which == other)
                     other = NONE;
-                float w = reach(lit, frame->lamps + which) * max(float(word >> 16) / 65535, DOUBT);
+                float w = frame->lamps[which].bright * reach(lit, frame->lamps + which)
+                    * max(float(word >> 16) / 65535, DOUBT);
                 sum += w;
                 if (w > 0 && random.next() * sum < w)
                 {
@@ -198,7 +200,7 @@ Bands lampsFrom(Lit lit, uint cell, bool fixed, inout Random random)
         }
         if (other != NONE)
         {
-            float w = reach(lit, frame->lamps + other) * frame->lampsFixed;
+            float w = frame->lamps[other].bright * reach(lit, frame->lamps + other) * frame->lampsFixed;
             sum += w;
             if (w > 0 && random.next() * sum < w)
             {
@@ -211,7 +213,7 @@ Bands lampsFrom(Lit lit, uint cell, bool fixed, inout Random random)
     }
     for (uint i = frame->lampsFixed; i < frame->lampCount; i++)
     {
-        float w = reach(lit, frame->lamps + i);
+        float w = frame->lamps[i].bright * reach(lit, frame->lamps + i);
         sum += w;
         if (w > 0 && random.next() * sum < w)
         {
@@ -223,6 +225,7 @@ Bands lampsFrom(Lit lit, uint cell, bool fixed, inout Random random)
     }
     if (picked == NONE)
         return Bands(0);
+    moves = picked >= frame->lampsFixed;
     float through;
     Bands light = lampOn(lit, picked, random, through);
     // What is learnt of it here, the patch learns
@@ -237,10 +240,19 @@ bool hasDirect(Gist gist, Lit lit, float distance)
     return (gist.flags & GIST_MIXED) == 0 || distance > 3 * cellSize(lit.place);
 }
 
-// All light that falls on a place: from what its patch remembers, as far as that will do, and traced on where not.
-Bands falling(Lit lit, float distance, inout Random random)
+// What falls on a place.
+struct Fall
 {
-    Bands all = Bands(0), carried = Bands(1);
+    Bands all;
+    Bands moving; // that of it which comes from lamps that move
+    float change; // how bright that of it is that is about to be another
+};
+
+// All light that falls on a place: from what its patch remembers, as far as that will do, and traced on where not.
+Fall falling(Lit lit, float distance, inout Random random)
+{
+    Fall fall = {};
+    Bands carried = Bands(1);
     while (true)
     {
         uint cell = findCell(lit);
@@ -250,12 +262,21 @@ Bands falling(Lit lit, float distance, inout Random random)
         bool good = (gist.flags & (GIST_READY | GIST_SPLIT)) == GIST_READY;
         bool direct = good && hasDirect(gist, lit, distance);
         if (good)
-            all = all + carried * (direct ? gist.all : unpackBands(gist.rest));
+        {
+            Bands known = carried * (direct ? gist.all : unpackBands(gist.rest));
+            fall.all = fall.all + known;
+            fall.moving = fall.moving + carried * unpackBands(gist.moving);
+            fall.change += known.brightness() * gist.trend;
+        }
         if (!direct)
-            all = all + carried * sunOn(lit, random);
-        all = all + carried * lampsFrom(lit, cell, !direct, random);
+            fall.all = fall.all + carried * sunOn(lit, random);
+        bool moves;
+        Bands lamps = carried * lampsFrom(lit, cell, !direct, random, moves);
+        fall.all = fall.all + lamps;
+        if (moves)
+            fall.moving = fall.moving + lamps;
         if (good)
-            return all;
+            return fall;
         Way way;
         way.from = lit.start();
         way.along = leaving(lit.normal, random.both());
@@ -265,17 +286,17 @@ Bands falling(Lit lit, float distance, inout Random random)
         way.carried = Bands(1);
         way.found = Bands(0);
         if (dot(way.along, lit.flat) <= 0)
-            return all;
+            return fall;
         Lit next;
         Bands color;
         bool on = way.next(random, next, color);
-        all = all + carried * way.found * PI;
+        fall.all = fall.all + carried * way.found * PI;
         if (!on)
-            return all;
+            return fall;
         carried = carried * way.carried * color;
         float left = min(carried.most(), 0.9);
         if (random.next() >= left)
-            return all;
+            return fall;
         carried = carried * (1 / left);
         distance = length(next.place - lit.place);
         lit = next;

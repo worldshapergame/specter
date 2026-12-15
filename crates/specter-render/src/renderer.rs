@@ -91,8 +91,12 @@ struct Frame {
     later: u64,
     /// The lamps from there on come, go and move.
     lamps_fixed: u32,
-    spare: u32,
+    /// By how much of itself the sun was another a few frames ago.
+    sun_fading: f32,
 }
+
+/// How much of a lamp's brightness in a frame goes into what it was lately.
+const LATELY: f32 = 0.1;
 
 /// For `Frame::flags`.
 const CLOSED: u32 = 1;
@@ -228,6 +232,8 @@ pub struct Renderer {
     truth: Kernel,
     finish: Kernel,
     cells: Cells,
+    /// How bright the lamps that follow each flicker were lately.
+    flickers: Vec<f32>,
     /// What the card keeps for itself from frame to frame.
     state: Buffer,
     /// How many pictures the slow way has added up, and how the last one was taken.
@@ -379,6 +385,7 @@ impl Renderer {
                 truth,
                 finish,
                 cells: Cells::new(gpu)?,
+                flickers: Vec::new(),
                 state,
                 summed: (0, None),
                 summed_lamps: Vec::new(),
@@ -613,8 +620,15 @@ impl Renderer {
             let (top, instances) = slot.top.build(&mut work, (placed, still_number), &moving)?;
             let lights = self.still.as_ref().map(|still| &still.lights);
             let flicker = |style: u32| game.flickers.get(style as usize).copied().unwrap_or(1.0);
+            self.flickers.resize(game.flickers.len().max(self.flickers.len()), 1.0);
+            for (style, lately) in (0..).zip(&mut self.flickers) {
+                *lately += (flicker(style) - *lately) * LATELY;
+            }
+            let lately = |style: u32| self.flickers.get(style as usize).copied().unwrap_or(1.0);
             let of_map = lights.map_or(&[][..], |lights| &lights.lamps);
-            let lamps = of_map.iter().map(|(lamp, style)| lamp.dimmed(flicker(*style)));
+            let lamps = of_map
+                .iter()
+                .map(|(lamp, style)| lamp.dimmed(flicker(*style)).after(lately(*style)));
             let mut work = Work { gpu, commands, held: &mut slot.held };
             let mut moving = Vec::with_capacity(game.lamps.len());
             for lamp in game.lamps {
@@ -675,7 +689,9 @@ impl Renderer {
                 counts: self.cells.counts.address,
                 later: images.later.address,
                 lamps_fixed: of_map.len() as u32,
-                spare: 0,
+                sun_fading: sun.map_or(0.0, |(sun, _)| {
+                    (lately(sun.style) - flicker(sun.style)).abs() / flicker(sun.style).max(0.01)
+                }),
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -816,8 +832,8 @@ impl Renderer {
 
     /// Draws one picture and brings it back: rows from the top, four bytes to a pixel. For tests; a game's frame never
     /// waits for the card like this.
-    pub fn still(&mut self, shot: &Shot) -> Result<Vec<u8>> {
-        let commands = [self.record(shot, Game::default(), None)?];
+    pub fn still(&mut self, shot: &Shot, game: Game) -> Result<Vec<u8>> {
+        let commands = [self.record(shot, game, None)?];
         let work = vk::SubmitInfo::default().command_buffers(&commands);
         self.store.gpu.submit(&work, vk::Fence::null())?;
         self.wait(self.frame)?;

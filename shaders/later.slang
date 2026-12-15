@@ -17,5 +17,5 @@ void main(uint3 id : SV_DispatchThreadID)
     Random random = Random(pixel, frame->number, 3);
     Lit lit = litAt(later);
     float away = distance(lit.place, frame->seen[number].place);
-    light[pixel].rgb += (unpackBands(later.color) * falling(lit, away, random)).color();
+    light[pixel].rgb += (unpackBands(later.color) * falling(lit, away, random).all).color();
 }

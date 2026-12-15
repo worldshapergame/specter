@@ -30,6 +30,7 @@ void main(uint3 id : SV_DispatchThreadID)
     InterlockedAdd(frame->state->used[frame->number & 1], 1);
     float share = EACH_FRAME / max(float(frame->state->used[~frame->number & 1]), 1);
     Random random = Random(uint2(cell, 0), frame->number, 5);
-    if (frame->cells.known[cell].count < NEW || random.next() < share)
+    Known* known = frame->cells.known + cell;
+    if (known.count < NEW || known.trend > 0.02 || any(frame->cells.gists[cell].moving != 0) || random.next() < share)
         frame->cells.list[Count.add(frame->counts)] = cell;
 }

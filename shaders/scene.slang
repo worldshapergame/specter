@@ -99,6 +99,8 @@ struct Lamp
     float3 up;
     uint throws;    // not 0: it throws that picture
     float bright;   // how bright an eye finds its strength
+    float usual;    // and that of a lamp that comes and goes, while it is there
+    float fading;   // by how much that was another a few frames ago
 };
 
 // A place on a patch of the scene, where its light is looked at.
@@ -119,7 +121,8 @@ struct Known
     float count; // how often it was looked at
     float split; // how sure it is that a wall goes through it
     float3 anchor; // where that is judged from
-    float direct;
+    float trend; // how much of `rest` is about to be another, because a light is
+    Bands moving; // what falls there from lamps that move, over other surfaces
 };
 
 // And what came of it, for all who meet it.
@@ -127,8 +130,9 @@ struct Gist
 {
     Bands all;  // the light that falls there
     uint2 rest; // that of it which is neither straight from the sun nor from a lamp it knows
+    uint2 moving; // that of it which comes from lamps that move
     uint flags;
-    float sun;  // how often the sun gets there
+    float trend; // how much of it is about to be another
 };
 
 static const uint GIST_READY = 1;
@@ -214,6 +218,7 @@ struct Frame
     Count* counts;  // of the patches to look at, then of the places light is still to be found for
     Seen* later;    // those: with the pixel each is for over its layer
     uint lampsFixed; // the lamps from there on come, go and move
+    float sunFading; // by how much of itself the sun was another a few frames ago
 };
 
 // The scene says where the world ends in sky: light comes from nowhere else.

@@ -18,6 +18,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Lit lit = litAt(seen);
     uint cell = (seen.layer >> 8) - 1;
     Random random = Random(pixel, frame->number, 4);
-    Bands falls = sunOn(lit, random) + lampsFrom(lit, cell, true, random);
+    bool moves;
+    Bands falls = sunOn(lit, random) + lampsFrom(lit, cell, true, random, moves);
     light[pixel].rgb += (unpackBands(seen.color) * falls).color() / PI;
 }

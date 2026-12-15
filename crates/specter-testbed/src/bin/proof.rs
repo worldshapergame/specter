@@ -7,7 +7,7 @@
 //! - A sealed room under the open sky at noon: nothing at all gets in.
 
 use specter_core::scene::*;
-use specter_render::{Gpu, Options, Renderer, Shot, View};
+use specter_render::{Game, Gpu, Options, Renderer, Shot, View};
 use std::sync::Arc;
 
 const WIDTH: u32 = 480;
@@ -96,7 +96,7 @@ fn light(
     let mut sum = vec![[0.0f32; 3]; (WIDTH * HEIGHT) as usize];
     let from = FRAMES / 4;
     for frame in 0..FRAMES {
-        renderer.still(&shot)?;
+        renderer.still(&shot, Game::default())?;
         if frame >= from {
             for (sum, one) in sum.iter_mut().zip(renderer.light()?.1) {
                 *sum = std::array::from_fn(|i| sum[i] + one[i] / (FRAMES - from) as f32);
@@ -136,10 +136,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // With white all that comes back is what went in, so nothing is lost but to what shines: a part of 1 over the same
-    for shines in [128, 26] {
+    // (the less shines, the more often all the rest goes round, and with it what the table of surfaces is off by)
+    for (shines, within) in [(128, 0.01), (26, 0.02)] {
         let furnace = light(&mut renderer, &room([255; 3], shines, 6), ahead)?;
         let mean = mean(furnace.iter().copied());
-        say(&format!("white room, {shines}/255 of it shining"), mean, [1.0; 3], 0.01);
+        say(&format!("white room, {shines}/255 of it shining"), mean, [1.0; 3], within);
     }
 
     // Looking down from beside the lamp at the spot below it, which is 120 away
@@ -169,5 +170,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dark = light(&mut renderer, &sealed, ahead)?;
     let lit = dark.iter().filter(|pixel| pixel.iter().any(|value| *value != 0.0)).count();
     say(&format!("sealed room, pixels not black: {lit}"), [lit as f32; 3], [0.0; 3], 0.0);
+
+    // A lamp goes out, in a room that gives back most of its light: how much is left so many pictures later
+    let mut room = room([230; 3], 0, 6);
+    room.lamps = vec![Lamp { style: 1, ..lamp(20.0, 14_400.0) }];
+    let scene = renderer.store().load(&room)?;
+    renderer.show(Some(scene));
+    let shot = Shot { camera: ahead, width: WIDTH, height: HEIGHT, view: View::Color };
+    let mut seen = Vec::new();
+    for frame in 0..600 {
+        let flickers = [1.0, if frame < 500 { 1.0 } else { 0.0 }];
+        renderer.still(&shot, Game { flickers: &flickers, ..Game::default() })?;
+        seen.push(mean(renderer.light()?.1.iter().map(|all| [all[0], all[1], all[2]]))[1]);
+    }
+    let left = [499, 500, 501, 502, 504, 508, 516, 532, 564, 599].map(|at| seen[at] / seen[490]);
+    println!(
+        "a lamp goes out, what is left after 0, 1, 2, 3, 5, 9, 17, 33, 65 and 100 pictures: {left:.4?}"
+    );
     if wrong > 0 { Err(format!("{wrong} of them are wrong").into()) } else { Ok(()) }
 }

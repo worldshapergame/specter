@@ -7,6 +7,8 @@ import cells;
 
 // No more than so many looks count: what they found before that is forgotten bit by bit
 static const float MEMORY = 64;
+// And for what comes from lamps that move, so many
+static const float SHORT = 8;
 
 // How bright a lamp could be anywhere on the patch, about.
 float reachAround(Lit lit, uint which)
@@ -18,7 +20,7 @@ float reachAround(Lit lit, uint which)
     if (dot(way, lit.flat) <= 0)
         return 0;
     other.normal = normalize(lit.normal + 0.3 * normalize(way));
-    return reach(other, lamp);
+    return lamp.usual * reach(other, lamp);
 }
 
 [shader("compute")]
@@ -127,7 +129,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // What they bring
     Bands direct = Bands(0);
-    float mixed = 0;
+    float mixed = 0, change = 0;
     uint at = 0;
     for (i = 0; i < LAMPS; i++)
     {
@@ -135,6 +137,7 @@ void main(uint3 id : SV_DispatchThreadID)
             continue;
         float often = tally[i].y > 0 ? tally[i].x / tally[i].y : usual;
         Lamp lamp = frame->lamps[which[i] - 1];
+        change += lamp.fading * reach(lit, frame->lamps + (which[i] - 1)) * often;
         Bands light = arriving(lit, lamp, lamp.place).light;
         direct = direct + light * often;
         mixed += light.brightness() * often * (1 - often);
@@ -155,11 +158,13 @@ void main(uint3 id : SV_DispatchThreadID)
         known.sun += (through - known.sun) / known.suns;
         Bands light = frame->sun * upright;
         direct = direct + light * known.sun;
+        change += light.brightness() * known.sun * frame->sunFading;
         mixed += light.brightness() * known.sun * (1 - known.sun);
     }
 
     // And all the rest: one lamp of those it does not know, for all of them, and what comes over other surfaces
     Bands rest = Bands(0);
+    Fall fall = {};
     if (frame->lampsFixed > LAMPS)
     {
         uint other = min(uint(random.next() * frame->lampsFixed), frame->lampsFixed - 1);
@@ -183,21 +188,38 @@ void main(uint3 id : SV_DispatchThreadID)
         Lit there;
         Bands color;
         if (way.next(random, there, color))
-            way.found = way.found + way.carried * color * falling(there, distance(there.place, lit.place), random) * (1 / PI);
+        {
+            Bands carried = way.carried * color;
+            fall = falling(there, distance(there.place, lit.place), random);
+            fall.moving = carried * fall.moving;
+            fall.change *= carried.brightness();
+            rest = rest + carried * fall.all + fall.moving * -1;
+        }
         rest = rest + way.found * PI;
     }
 
+    // Where a light just changed, what was found before soon counts for nothing. That news goes from patch to patch, and
+    // gets old on the way
     known.count = min(known.count + 1, MEMORY);
-    known.rest = known.rest + (rest + known.rest * -1) * (1 / known.count);
-    float bright = direct.brightness();
-    known.direct = bright;
+    float trend = 0.98 * fall.change / max(rest.brightness() + fall.moving.brightness(), 1e-9);
+    known.trend += (saturate(trend) - known.trend) * 0.5;
+    if (known.trend < 0.001)
+        known.trend = 0;
+    float share = max(1 / known.count, known.trend);
+    known.rest = known.rest + (rest + known.rest * -1) * share;
+    known.moving = known.moving + (fall.moving + known.moving * -1) * max(1 / known.count, 1 / SHORT);
+    if (known.moving.most() < 1e-5)
+        known.moving = Bands(0);
     frame->cells.known[cell] = known;
 
     Gist gist;
-    gist.all = direct + known.rest;
-    gist.rest = pack(known.rest, random.next());
+    Bands over = known.rest + known.moving;
+    gist.all = direct + over;
+    gist.rest = pack(over, random.next());
+    gist.moving = pack(known.moving, random.next());
+    gist.trend = saturate((change + over.brightness() * known.trend)
+        / max(max(gist.all.brightness(), change + over.brightness()), 1e-9));
     gist.flags = GIST_READY | (known.split > 0 ? GIST_SPLIT : 0)
         | (mixed > 0.05 * gist.all.brightness() ? GIST_MIXED : 0);
-    gist.sun = known.sun;
     frame->cells.gists[cell] = gist;
 }

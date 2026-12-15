@@ -28,8 +28,11 @@ pub struct GpuLamp {
     up: [f32; 3],
     /// It throws one.
     throws: u32,
-    /// How bright an eye finds its strength.
+    /// How bright an eye finds its strength, and that of a lamp that comes and goes while it is there.
     bright: f32,
+    usual: f32,
+    /// By how much that was another a few frames ago.
+    fading: f32,
 }
 
 impl GpuLamp {
@@ -42,6 +45,7 @@ impl GpuLamp {
             far: lamp.far.into(),
             holder: lamp.holder,
             bright: spectral::brightness(lamp.strength),
+            usual: spectral::brightness(lamp.strength),
             ..GpuLamp::zeroed()
         };
         match lamp.beam {
@@ -69,6 +73,12 @@ impl GpuLamp {
     pub fn dimmed(mut self, by: f32) -> Self {
         self.strength = self.strength.map(|band| band * by);
         self.bright *= by;
+        self
+    }
+
+    /// So bright it was lately, in parts of what it usually is.
+    pub fn after(mut self, lately: f32) -> Self {
+        self.fading = (self.usual * lately - self.bright).abs();
         self
     }
 }
