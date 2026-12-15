@@ -4,10 +4,12 @@ mod geometry;
 mod gpu;
 mod kernel;
 mod renderer;
+mod store;
 mod textures;
 
 pub use gpu::{Device, Gpu, QueueLock};
-pub use renderer::{Renderer, View};
+pub use renderer::{Renderer, Shot, Target, View};
+pub use store::{Still, Store};
 
 /// Why something on the graphics card could not be done.
 #[derive(Debug)]

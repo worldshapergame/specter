@@ -1,13 +1,16 @@
-//! The scene on the card and the passes that draw it.
+//! The passes that draw a frame, and the frames on their way to the screen.
 
-use crate::gpu::{self, Buffer, Gpu, Image};
+use crate::geometry::Top;
+use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
 use crate::kernel::Kernel;
-use crate::{Error, Result, geometry, textures};
+use crate::store::{Still, Store};
+use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
-use specter_core::say;
-use specter_core::scene::{Blend, Camera, Material, Scene};
+use specter_core::scene::Camera;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// What the picture shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,26 +24,6 @@ pub enum View {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuMaterial {
-    tint: [f32; 3],
-    alpha: f32,
-    base: i32,
-    base2: i32,
-    flags: u32,
-    cutout: f32,
-}
-
-mod flag {
-    pub const OPENING: u32 = 1;
-    pub const CUTOUT: u32 = 2;
-    pub const ALPHA: u32 = 4;
-    pub const ADD: u32 = 8;
-    pub const TWO_SIDED: u32 = 16;
-    pub const UNLIT: u32 = 32;
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
 struct Frame {
     position: [f32; 3],
     units_per_meter: f32,
@@ -50,74 +33,83 @@ struct Frame {
     height: u32,
     up: [f32; 3],
     view: u32,
-    meshes: u64,
+    instances: u64,
     materials: u64,
 }
 
-/// A colour from the screen's curve to light.
-fn linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+/// Where a finished picture goes: an image in the general layout.
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub image: vk::Image,
+    pub width: u32,
+    pub height: u32,
 }
 
-struct Loaded {
-    units_per_meter: f32,
-    meshes: Vec<geometry::GpuGeometry>,
-    mesh_list: Buffer,
-    materials: Buffer,
-    textures: Vec<Image>,
-    structure: geometry::Structure,
+/// One picture to draw.
+#[derive(Clone, Copy)]
+pub struct Shot {
+    pub camera: Camera,
+    pub width: u32,
+    pub height: u32,
+    pub view: View,
+}
+
+/// How many frames may be on their way at once; DXVK lets three wait.
+const SLOTS: usize = 4;
+
+/// What one frame on its way to the screen needs for itself.
+struct Slot {
+    pool: vk::CommandPool,
+    commands: vk::CommandBuffer,
+    set: vk::DescriptorSet,
+    numbers: Buffer,
+    clock: vk::QueryPool,
+    top: Top,
+    held: Held,
+    /// Which frame it was used for last; 0: none.
+    frame: u32,
 }
 
 pub struct Renderer {
-    gpu: Gpu,
-    sampler: vk::Sampler,
+    store: Arc<Store>,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
     primary: Kernel,
-    loaded: Option<Loaded>,
+    slots: Vec<Slot>,
+    /// The number of the last frame the card finished, which the card writes itself.
+    finished: Buffer,
+    frame: u32,
+    still: Option<Still>,
     picture: Option<Image>,
+    /// What left the scene since the last frame, held by the next one until it is done.
+    leaving: Held,
 }
 
 impl Renderer {
     pub fn new(gpu: Gpu) -> Result<Self> {
+        let store = Arc::new(Store::new(gpu)?);
+        let gpu = &store.gpu;
         let device = &gpu.device;
-        let binding = |number, kind, count| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(number)
-                .descriptor_type(kind)
-                .descriptor_count(count)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        };
-        let bindings = [
-            binding(0, vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, 1),
-            binding(1, vk::DescriptorType::STORAGE_IMAGE, 1),
-            binding(2, vk::DescriptorType::SAMPLER, 1),
-            binding(3, vk::DescriptorType::SAMPLED_IMAGE, textures::MOST),
+        let kinds = [
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+            vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::SAMPLER,
         ];
-        let none = vk::DescriptorBindingFlags::empty();
-        let list = vk::DescriptorBindingFlags::PARTIALLY_BOUND
-            | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT
-            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+        let bindings: Vec<_> = (0..)
+            .zip(kinds)
+            .map(|(number, kind)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(number)
+                    .descriptor_type(kind)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
         // SAFETY: everything made here is made from the live device and kept until the renderer is dropped.
         unsafe {
-            let sampler = device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(vk::Filter::LINEAR)
-                    .min_filter(vk::Filter::LINEAR)
-                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-                    .max_lod(vk::LOD_CLAMP_NONE),
-                None,
-            )?;
-            let flags = [none, none, none, list];
-            let mut flags =
-                vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             let set_layout = device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default()
-                    .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-                    .bindings(&bindings)
-                    .push_next(&mut flags),
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
             let constants = vk::PushConstantRange::default()
@@ -125,303 +117,366 @@ impl Renderer {
                 .size(size_of::<u64>() as u32);
             let layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&[set_layout])
+                    .set_layouts(&[set_layout, store.texture_layout])
                     .push_constant_ranges(&[constants]),
                 None,
             )?;
-            let size = |kind, count| vk::DescriptorPoolSize { ty: kind, descriptor_count: count };
-            let sizes = [
-                size(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, 1),
-                size(vk::DescriptorType::STORAGE_IMAGE, 1),
-                size(vk::DescriptorType::SAMPLER, 1),
-                size(vk::DescriptorType::SAMPLED_IMAGE, textures::MOST),
-            ];
+            let sizes =
+                kinds.map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: SLOTS as u32 });
             let pool = device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
-                    .max_sets(1)
-                    .pool_sizes(&sizes),
+                &vk::DescriptorPoolCreateInfo::default().max_sets(SLOTS as u32).pool_sizes(&sizes),
                 None,
             )?;
-            let counts = [textures::MOST];
-            let mut counts = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
-                .descriptor_counts(&counts);
-            let set = device.allocate_descriptor_sets(
+            let sets = device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
-                    .set_layouts(&[set_layout])
-                    .push_next(&mut counts),
-            )?[0];
-            let samplers = [vk::DescriptorImageInfo::default().sampler(sampler)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&samplers);
-            device.update_descriptor_sets(&[write], &[]);
+                    .set_layouts(&[set_layout; SLOTS]),
+            )?;
             let primary = include_bytes!(concat!(env!("OUT_DIR"), "/primary.spv"));
             let primary = Kernel::new(device, layout, primary)?;
+            let mut slots = Vec::new();
+            for set in sets {
+                let samplers = [vk::DescriptorImageInfo::default().sampler(store.sampler)];
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&samplers);
+                device.update_descriptor_sets(&[write], &[]);
+                slots.push(Slot::new(gpu, set)?);
+            }
+            let usage = vk::BufferUsageFlags::TRANSFER_DST;
+            let mut finished = gpu.buffer("finished", 4, usage, MemoryLocation::GpuToCpu)?;
+            finished.bytes().ok_or_else(|| Error("memory the CPU cannot reach".into()))?.fill(0);
             Ok(Renderer {
-                gpu,
-                sampler,
                 set_layout,
                 layout,
                 pool,
-                set,
                 primary,
-                loaded: None,
+                slots,
+                finished,
+                frame: 0,
+                still: None,
                 picture: None,
+                leaving: Held::default(),
+                store,
             })
         }
     }
 
-    /// Puts a scene on the card in place of the one before.
-    pub fn load(&mut self, scene: &Scene) -> Result<()> {
-        self.unload()?;
-        let gpu = &self.gpu;
-        // A texture that cannot be used leaves its surfaces white, and is named in the log
-        let mut images = Vec::new();
-        let mut places = Vec::with_capacity(scene.textures.len());
-        for texture in &scene.textures {
-            places.push(match textures::upload(gpu, texture) {
-                Ok(image) if images.len() < textures::MOST as usize => {
-                    images.push(image);
-                    images.len() as i32 - 1
-                }
-                Ok(image) => {
-                    gpu.free_image(image);
-                    -1
-                }
-                Err(error) => {
-                    say!("a texture is left out: {error}");
-                    -1
-                }
-            });
-        }
-        let place = |texture: Option<u32>| {
-            texture.and_then(|number| places.get(number as usize)).copied().unwrap_or(-1)
-        };
-        let materials: Vec<GpuMaterial> = scene
-            .materials
-            .iter()
-            .map(|material| GpuMaterial {
-                tint: material.tint.map(linear),
-                alpha: material.alpha,
-                base: place(material.base),
-                base2: place(material.base2),
-                flags: flags(material),
-                cutout: match material.blend {
-                    Blend::Cutout(least) => least,
-                    _ => 0.0,
-                },
-            })
-            .collect();
-        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
-        let materials = gpu.filled("materials", bytemuck::cast_slice(&materials), storage)?;
-        let meshes = scene
-            .meshes
-            .iter()
-            .map(|mesh| geometry::mesh(gpu, mesh, &scene.materials))
-            .collect::<Result<Vec<_>>>()?;
-        let records: Vec<geometry::GpuMesh> = meshes.iter().map(|mesh| mesh.record).collect();
-        let mesh_list = gpu.filled("meshes", bytemuck::cast_slice(&records), storage)?;
-        let structure = geometry::scene(gpu, &scene.instances, &meshes)?;
+    /// What loads scenes, for a thread of its own.
+    pub fn store(&self) -> Arc<Store> {
+        self.store.clone()
+    }
 
-        let infos: Vec<_> = images
-            .iter()
-            .map(|image| {
-                vk::DescriptorImageInfo::default()
-                    .image_view(image.view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            })
-            .collect();
-        let structures = [structure.raw];
-        let mut structures = vk::WriteDescriptorSetAccelerationStructureKHR::default()
-            .acceleration_structures(&structures);
-        let mut writes = vec![
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .descriptor_count(1)
-                .push_next(&mut structures),
-        ];
-        if !infos.is_empty() {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(3)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&infos),
-            );
+    /// Shows a scene in place of the one before, from the next frame on.
+    pub fn show(&mut self, still: Option<Still>) {
+        if let Some(old) = std::mem::replace(&mut self.still, still) {
+            old.retire(&mut self.leaving);
         }
-        // SAFETY: nothing on the card uses the set now: `unload` waited for it.
-        unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
-        self.loaded = Some(Loaded {
-            units_per_meter: scene.units_per_meter,
-            meshes,
-            mesh_list,
-            materials,
-            textures: images,
-            structure,
-        });
+    }
+
+    pub fn has_scene(&self) -> bool {
+        self.still.is_some()
+    }
+
+    /// The card's time for a frame, in milliseconds, once it is finished.
+    fn time_of(&self, slot: usize) -> Option<f32> {
+        let slot = &self.slots[slot];
+        let mut ticks = [0u64; 2];
+        let flags = vk::QueryResultFlags::TYPE_64;
+        let gpu = &self.store.gpu;
+        if slot.frame == 0 {
+            return None;
+        }
+        // SAFETY: the pool is live and holds two times; before they are written this fails, which is no harm.
+        unsafe { gpu.device.get_query_pool_results(slot.clock, 0, &mut ticks, flags).ok()? };
+        Some(ticks[1].saturating_sub(ticks[0]) as f32 * gpu.tick * 1e-6)
+    }
+
+    /// The card's time for the newest finished frame, in milliseconds.
+    pub fn card_time(&self) -> f32 {
+        let newest = (0..SLOTS).map(|back| (self.frame as usize + SLOTS - back) % SLOTS);
+        newest.into_iter().find_map(|slot| self.time_of(slot)).unwrap_or(0.0)
+    }
+
+    fn done(&mut self, frame: u32) -> bool {
+        // SAFETY: the card writes the whole number at once; it is read anew each time.
+        let finished = self
+            .finished
+            .bytes()
+            .map_or(0, |bytes| unsafe { bytes.as_ptr().cast::<u32>().read_volatile() });
+        finished.wrapping_sub(frame) as i32 >= 0
+    }
+
+    /// Waits until the card is done with a frame.
+    fn wait(&mut self, frame: u32) -> Result<()> {
+        let start = Instant::now();
+        while !self.done(frame) {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(Error("the card does not finish".into()));
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
         Ok(())
     }
 
-    fn unload(&mut self) -> Result<()> {
-        let Some(loaded) = self.loaded.take() else { return Ok(()) };
-        let gpu = &self.gpu;
-        // SAFETY: waits until nothing on the card can still use what is freed next.
-        unsafe { gpu.device.device_wait_idle()? };
-        loaded.structure.free(gpu);
-        loaded.meshes.into_iter().for_each(|mesh| mesh.free(gpu));
-        loaded.textures.into_iter().for_each(|image| gpu.free_image(image));
-        gpu.free(loaded.mesh_list);
-        gpu.free(loaded.materials);
-        Ok(())
-    }
-
-    fn picture(&mut self, width: u32, height: u32) -> Result<(vk::Image, bool)> {
+    fn picture(&mut self, width: u32, height: u32) -> Result<(vk::Image, vk::ImageView, bool)> {
         let extent = vk::Extent2D { width, height };
         if let Some(picture) = &self.picture
             && picture.extent == extent
         {
-            return Ok((picture.raw, false));
+            return Ok((picture.raw, picture.view, false));
         }
-        if let Some(old) = self.picture.take() {
-            // SAFETY: waits until nothing on the card can still use the old picture.
-            unsafe { self.gpu.device.device_wait_idle()? };
-            self.gpu.free_image(old);
-        }
+        self.leaving.images.extend(self.picture.take());
         let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
         let format = vk::Format::R8G8B8A8_UNORM;
-        let picture = self.gpu.image("picture", extent, format, 1, usage)?;
-        let infos = [vk::DescriptorImageInfo::default()
-            .image_view(picture.view)
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(1)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-            .image_info(&infos);
-        // SAFETY: as above, the set is not in use.
-        unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
-        let raw = picture.raw;
+        let picture = self.store.gpu.image("picture", extent, format, 1, usage)?;
+        let found = (picture.raw, picture.view, true);
         self.picture = Some(picture);
-        Ok((raw, true))
+        Ok(found)
     }
 
-    /// Draws one picture and brings it back: rows from the top, four bytes to a pixel. For tests; a game's frame never
-    /// waits for the card like this.
-    pub fn still(
-        &mut self,
-        camera: &Camera,
-        width: u32,
-        height: u32,
-        view: View,
-    ) -> Result<Vec<u8>> {
-        let (picture, fresh) = self.picture(width, height)?;
-        let Some(loaded) = &self.loaded else { return Err(Error("no scene".into())) };
-        let gpu = &self.gpu;
-        let scaled = |axis: [f32; 3], by: f32| axis.map(|value| value * by);
-        let frame = Frame {
-            position: camera.position,
-            units_per_meter: loaded.units_per_meter,
-            forward: camera.forward,
-            width,
-            right: scaled(camera.right, camera.tangent[0]),
-            height,
-            up: scaled(camera.up, camera.tangent[1]),
-            view: view as u32,
-            meshes: loaded.mesh_list.address,
-            materials: loaded.materials.address,
+    /// Records one picture, and its copy to `target` if there is one. What comes back has to be handed to the card, and
+    /// in the order it was recorded.
+    pub fn record(&mut self, shot: &Shot, target: Option<Target>) -> Result<vk::CommandBuffer> {
+        let number = self.frame.wrapping_add(1).max(1);
+        let at = number as usize % SLOTS;
+        if self.slots[at].frame != 0 {
+            self.wait(self.slots[at].frame)?;
+        }
+        let Some((units_per_meter, still_number)) =
+            self.still.as_ref().map(|still| (still.units_per_meter, still.number))
+        else {
+            return Err(Error("no scene".into()));
         };
-        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
-        let frame = gpu.filled("frame", bytemuck::bytes_of(&frame), storage)?;
-        let size = u64::from(width) * u64::from(height) * 4;
-        let back = vk::BufferUsageFlags::TRANSFER_DST;
-        let mut back = gpu.buffer("picture back", size, back, MemoryLocation::GpuToCpu)?;
-        gpu.once(|commands| {
-            let device = &gpu.device;
+        let (width, height) = (shot.width.max(1), shot.height.max(1));
+        let (picture, view, fresh) = self.picture(width, height)?;
+        let store = self.store.clone();
+        let gpu = &store.gpu;
+        let device = &gpu.device;
+        let slot = &mut self.slots[at];
+        store.free(&mut slot.held);
+        std::mem::swap(&mut slot.held, &mut self.leaving);
+        let commands = slot.commands;
+        let placed = self.still.as_ref().map_or(&[][..], |still| &still.placed);
+        // SAFETY: the slot's last frame is finished, so nothing of it is in use; everything else recorded here lives
+        // until this frame is finished too.
+        unsafe {
+            device.reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            device.begin_command_buffer(commands, &begin)?;
+            device.cmd_reset_query_pool(commands, slot.clock, 0, 2);
+            let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
+            device.cmd_write_timestamp2(commands, stage, slot.clock, 0);
+            let mut work = Work { gpu, commands, held: &mut slot.held };
+            let (top, instances) = slot.top.build(&mut work, (placed, still_number), &[])?;
+
+            let scaled = |axis: [f32; 3], by: f32| axis.map(|value| value * by);
+            let camera = &shot.camera;
+            let frame = Frame {
+                position: camera.position,
+                units_per_meter,
+                forward: camera.forward,
+                width,
+                right: scaled(camera.right, camera.tangent[0]),
+                height,
+                up: scaled(camera.up, camera.tangent[1]),
+                view: shot.view as u32,
+                instances,
+                materials: store.materials_address,
+            };
+            let bytes = slot.numbers.bytes();
+            let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
+            bytes[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
+            let tops = [top];
+            let mut tops = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                .acceleration_structures(&tops);
             let general = vk::ImageLayout::GENERAL;
+            let infos = [vk::DescriptorImageInfo::default().image_view(view).image_layout(general)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(slot.set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(1)
+                    .push_next(&mut tops),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(slot.set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&infos),
+            ];
+            device.update_descriptor_sets(&writes, &[]);
+
             if fresh {
                 let new = vk::ImageLayout::UNDEFINED;
                 gpu::transition(device, commands, picture, 1, new, general);
             }
-            // SAFETY: the set, the pipeline and the buffers all live until `once` returns.
-            unsafe {
-                let compute = vk::PipelineBindPoint::COMPUTE;
-                device.cmd_bind_pipeline(commands, compute, self.primary.pipeline);
-                device.cmd_bind_descriptor_sets(
-                    commands,
-                    compute,
-                    self.layout,
-                    0,
-                    &[self.set],
-                    &[],
-                );
-                device.cmd_push_constants(
-                    commands,
-                    self.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    &frame.address.to_le_bytes(),
-                );
-                device.cmd_dispatch(commands, width.div_ceil(8), height.div_ceil(8), 1);
-                gpu::full_barrier(device, commands);
-                let copy = vk::BufferImageCopy::default()
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D { width, height, depth: 1 });
-                device.cmd_copy_image_to_buffer(commands, picture, general, back.raw, &[copy]);
+            let compute = vk::PipelineBindPoint::COMPUTE;
+            let sets = [slot.set, store.texture_set];
+            device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &sets, &[]);
+            let address = slot.numbers.address.to_le_bytes();
+            let stages = vk::ShaderStageFlags::COMPUTE;
+            device.cmd_push_constants(commands, self.layout, stages, 0, &address);
+            device.cmd_bind_pipeline(commands, compute, self.primary.pipeline);
+            device.cmd_dispatch(commands, width.div_ceil(8), height.div_ceil(8), 1);
+            gpu::full_barrier(device, commands);
+            if let Some(target) = target {
+                copy_over(device, commands, (picture, width, height), target);
                 gpu::full_barrier(device, commands);
             }
+            device.cmd_write_timestamp2(commands, stage, slot.clock, 1);
+            device.cmd_fill_buffer(commands, self.finished.raw, 0, 4, number);
+            let seen = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            let seen = vk::DependencyInfo::default().memory_barriers(&seen);
+            device.cmd_pipeline_barrier2(commands, &seen);
+            device.end_command_buffer(commands)?;
+        }
+        // Only now: a frame that failed on the way is never waited for
+        slot.frame = number;
+        self.frame = number;
+        Ok(commands)
+    }
+
+    /// Draws one picture and brings it back: rows from the top, four bytes to a pixel. For tests; a game's frame never
+    /// waits for the card like this.
+    pub fn still(&mut self, shot: &Shot) -> Result<Vec<u8>> {
+        let commands = [self.record(shot, None)?];
+        let work = vk::SubmitInfo::default().command_buffers(&commands);
+        self.store.gpu.submit(&work, vk::Fence::null())?;
+        self.wait(self.frame)?;
+        let gpu = &self.store.gpu;
+        let Some(picture) = &self.picture else { return Err(Error("no picture".into())) };
+        let size = u64::from(picture.extent.width) * u64::from(picture.extent.height) * 4;
+        let usage = vk::BufferUsageFlags::TRANSFER_DST;
+        let mut back = gpu.buffer("picture back", size, usage, MemoryLocation::GpuToCpu)?;
+        gpu.once(|work| {
+            let copy = vk::BufferImageCopy::default()
+                .image_subresource(LAYERS)
+                .image_extent(picture.extent.into());
+            let general = vk::ImageLayout::GENERAL;
+            gpu::full_barrier(&gpu.device, work.commands);
+            // SAFETY: the buffer holds the whole picture, and both live until `once` returns.
+            unsafe {
+                gpu.device.cmd_copy_image_to_buffer(
+                    work.commands,
+                    picture.raw,
+                    general,
+                    back.raw,
+                    &[copy],
+                );
+            }
+            gpu::full_barrier(&gpu.device, work.commands);
+            Ok(())
         })?;
         let bytes = back.bytes().map(|bytes| bytes[..size as usize].to_vec());
         gpu.free(back);
-        gpu.free(frame);
         bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))
     }
 }
 
-fn flags(material: &Material) -> u32 {
-    let mut flags = match material.blend {
-        Blend::None => 0,
-        Blend::Cutout(_) => flag::CUTOUT,
-        Blend::Alpha => flag::ALPHA,
-        Blend::Add => flag::ADD,
+/// The one layer of a plain colour image.
+const LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    mip_level: 0,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// Copies a picture over the target, stretched if the two differ in size.
+///
+/// # Safety
+/// The commands are being recorded, and both images live until the card has run them.
+unsafe fn copy_over(
+    device: &ash::Device,
+    commands: vk::CommandBuffer,
+    (picture, width, height): (vk::Image, u32, u32),
+    target: Target,
+) {
+    let corners = |width: u32, height: u32| {
+        [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }]
     };
-    for (on, bit) in [
-        (material.opening, flag::OPENING),
-        (material.two_sided, flag::TWO_SIDED),
-        (material.unlit, flag::UNLIT),
-    ] {
-        if on {
-            flags |= bit;
+    let blit = vk::ImageBlit::default()
+        .src_subresource(LAYERS)
+        .src_offsets(corners(width, height))
+        .dst_subresource(LAYERS)
+        .dst_offsets(corners(target.width, target.height));
+    let same = (width, height) == (target.width, target.height);
+    let filter = if same { vk::Filter::NEAREST } else { vk::Filter::LINEAR };
+    let general = vk::ImageLayout::GENERAL;
+    // SAFETY: by the caller's word.
+    unsafe {
+        device.cmd_blit_image(commands, picture, general, target.image, general, &[blit], filter);
+    }
+}
+
+impl Slot {
+    fn new(gpu: &Gpu, set: vk::DescriptorSet) -> Result<Self> {
+        let device = &gpu.device;
+        // SAFETY: made from the live device, freed with the renderer.
+        unsafe {
+            let family = vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family);
+            let pool = device.create_command_pool(&family, None)?;
+            let commands =
+                vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1);
+            let commands = device.allocate_command_buffers(&commands)?[0];
+            let clock = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2);
+            let clock = device.create_query_pool(&clock, None)?;
+            let size = size_of::<Frame>() as u64;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let numbers = gpu.buffer("frame", size, usage, MemoryLocation::CpuToGpu)?;
+            Ok(Slot {
+                pool,
+                commands,
+                set,
+                numbers,
+                clock,
+                top: Top::default(),
+                held: Held::default(),
+                frame: 0,
+            })
         }
     }
-    flags
 }
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        if self.unload().is_err() {
+        if self.frame != 0 && self.wait(self.frame).is_err() {
+            // What the card may still use is never freed; a card that hangs is beyond tidying
+            std::mem::forget(self.store.clone());
             return;
         }
-        if let Some(picture) = self.picture.take() {
-            self.gpu.free_image(picture);
+        self.show(None);
+        self.leaving.images.extend(self.picture.take());
+        let store = self.store.clone();
+        let gpu = &store.gpu;
+        store.free(&mut self.leaving);
+        for mut slot in self.slots.drain(..) {
+            slot.top.retire(&mut slot.held);
+            slot.held.buffers.push(slot.numbers);
+            store.free(&mut slot.held);
+            // SAFETY: the card is done with every frame.
+            unsafe {
+                gpu.device.destroy_command_pool(slot.pool, None);
+                gpu.device.destroy_query_pool(slot.clock, None);
+            }
         }
-        // SAFETY: `unload` waited for the card; nothing made here is used after this.
+        gpu.free(std::mem::take(&mut self.finished));
+        // SAFETY: as above; nothing made here is used after this.
         unsafe {
-            let device = &self.gpu.device;
+            let device = &gpu.device;
             device.destroy_pipeline(self.primary.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
-            device.destroy_sampler(self.sampler, None);
         }
     }
 }

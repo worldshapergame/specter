@@ -6,10 +6,11 @@ cd "$(dirname "$0")/.."
 root=$PWD
 src=$root/third_party/dxvk
 out=$root/build/dxvk
-for p in "$root"/patches/dxvk/*.patch; do
-  if git -C "$src" apply --reverse --check "$p" 2>/dev/null; then continue; fi
-  git -C "$src" apply "$p"
-done
+patch=$root/patches/dxvk/0001-host.patch
+if ! git -C "$src" apply --reverse --check "$patch" 2>/dev/null; then
+  git -C "$src" checkout -q -- .
+  git -C "$src" apply "$patch"
+fi
 ninja_dir=$(python -c "import ninja; print(ninja.BIN_DIR)" 2>/dev/null || true)
 [ -n "$ninja_dir" ] && PATH="$(cygpath -u "$ninja_dir" 2>/dev/null || echo "$ninja_dir"):$PATH"
 cross=()

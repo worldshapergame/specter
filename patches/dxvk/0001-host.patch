@@ -1,0 +1,229 @@
+diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
+index 96ae240f..4f05604d 100644
+--- a/src/d3d9/d3d9.def
++++ b/src/d3d9/d3d9.def
+@@ -28,3 +28,6 @@ EXPORTS
+   
+   Direct3DCreate9On12 @20
+   Direct3DCreate9On12Ex @21
++
++  specter_set_vulkan_loader @40
++  specter_record @41
+diff --git a/src/d3d9/d3d9_interop.cpp b/src/d3d9/d3d9_interop.cpp
+index 7594eb15..874c6be4 100644
+--- a/src/d3d9/d3d9_interop.cpp
++++ b/src/d3d9/d3d9_interop.cpp
+@@ -253,6 +253,31 @@ namespace dxvk {
+     m_lock = D3D9DeviceLock();
+   }
+ 
++  HRESULT D3D9VkInteropDevice::SpecterRecord(
++          D3D9DeviceEx*         pDevice,
++          IDirect3DSurface9*    pSurface,
++          PFN_specterRecord     record,
++          void*                 data) {
++    D3D9DeviceLock lock = pDevice->LockDevice();
++
++    Rc<DxvkImage> image = pSurface
++      ? static_cast<D3D9Surface*>(pSurface)->GetCommonTexture()->GetImage()
++      : nullptr;
++
++    if (unlikely(image == nullptr))
++      return D3DERR_INVALIDCALL;
++
++    pDevice->EmitCs([
++      cImage  = std::move(image),
++      cRecord = record,
++      cData   = data
++    ] (DxvkContext* ctx) {
++      ctx->executeForeign(cImage, cRecord, cData);
++    });
++
++    return D3D_OK;
++  }
++
+   static Rc<DxvkPagedResource> GetDxvkResource(IDirect3DResource9 *pResource) {
+     switch (pResource->GetType()) {
+       case D3DRTYPE_SURFACE:       return static_cast<D3D9Surface*>     (pResource)->GetCommonTexture()->GetImage();
+@@ -398,3 +423,16 @@ namespace dxvk {
+   }
+ 
+ }
++
++// Specter: see DxvkContext::executeForeign. \c pDevice is this DLL's own device.
++extern "C" __declspec(dllexport) HRESULT __stdcall specter_record(
++        IDirect3DDevice9*         pDevice,
++        IDirect3DSurface9*        pSurface,
++        PFN_specterRecord         record,
++        void*                     data) {
++  if (!pDevice || !record)
++    return D3DERR_INVALIDCALL;
++
++  return dxvk::D3D9VkInteropDevice::SpecterRecord(
++    static_cast<dxvk::D3D9DeviceEx*>(pDevice), pSurface, record, data);
++}
+diff --git a/src/d3d9/d3d9_interop.h b/src/d3d9/d3d9_interop.h
+index 9909893f..ee894825 100644
+--- a/src/d3d9/d3d9_interop.h
++++ b/src/d3d9/d3d9_interop.h
+@@ -6,6 +6,9 @@
+ 
+ #include "../util/sync/sync_scoped.h"
+ 
++/// Specter: as in dxvk_context.h
++using PFN_specterRecord = VkCommandBuffer (__stdcall *)(VkImage image, void* data);
++
+ namespace dxvk {
+ 
+   class D3D9InterfaceEx;
+@@ -87,6 +90,13 @@ namespace dxvk {
+ 
+   public:
+ 
++    /// Specter: see DxvkContext::executeForeign
++    static HRESULT SpecterRecord(
++            D3D9DeviceEx*         pDevice,
++            IDirect3DSurface9*    pSurface,
++            PFN_specterRecord     record,
++            void*                 data);
++
+     D3D9VkInteropDevice(
+             D3D9DeviceEx*         pInterface);
+ 
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 585d1c15..27c7ace4 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -1348,6 +1348,15 @@ namespace dxvk {
+       m_descriptorHeapInvalidated = true;
+     }
+ 
++    /// Specter: submits a command buffer that is not this list's own after everything
++    /// recorded so far. Only valid right after \c next.
++    void executeForeign(VkCommandBuffer cmdBuffer) {
++      DxvkCommandSubmissionInfo info = { };
++      info.execCommands = true;
++      info.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)] = cmdBuffer;
++      m_cmdSubmissions.push_back(info);
++    }
++
+   private:
+     
+     DxvkDevice*               m_device;
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 28741ead..f402e566 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -173,6 +173,48 @@ namespace dxvk {
+   }
+ 
+   
++  void DxvkContext::executeForeign(
++    const Rc<DxvkImage>&      image,
++          PFN_specterRecord   record,
++          void*               data) {
++    endCurrentCommands();
++
++    // One barrier that is always right, since the foreign commands may touch anything
++    VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++    barrier.oldLayout = image->queryLayout(image->getAvailableSubresources());
++    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.image = image->handle();
++    barrier.subresourceRange = image->getAvailableSubresources();
++
++    VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
++    depInfo.imageMemoryBarrierCount = 1u;
++    depInfo.pImageMemoryBarriers = &barrier;
++
++    m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
++
++    m_trackingId += 1u;
++    m_cmd->next();
++
++    if (VkCommandBuffer cmdBuffer = record(image->handle(), data))
++      m_cmd->executeForeign(cmdBuffer);
++
++    beginCurrentCommands();
++
++    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++    barrier.newLayout = image->info().layout;
++    m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
++    m_cmd->track(image, DxvkAccess::Write);
++
++    image->trackLayout(barrier.subresourceRange, barrier.newLayout);
++  }
++
++
+   void DxvkContext::beginQuery(const Rc<DxvkQuery>& query) {
+     m_queryManager.enableQuery(m_cmd, query);
+   }
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index df247b96..5a67483d 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -11,6 +11,9 @@
+ #include "dxvk_queue.h"
+ #include "dxvk_util.h"
+ 
++/// Specter: hands over a finished command buffer, or null. While it runs the picture is in VK_IMAGE_LAYOUT_GENERAL.
++using PFN_specterRecord = VkCommandBuffer (__stdcall *)(VkImage image, void* data);
++
+ namespace dxvk {
+ 
+   /**
+@@ -97,6 +100,18 @@ namespace dxvk {
+      */
+     Rc<DxvkCommandList> beginExternalRendering();
+ 
++    /**
++     * \brief Specter: runs a command buffer recorded elsewhere
++     *
++     * Calls \c record once, on this thread, and submits what it returns
++     * after everything recorded before and ahead of everything after.
++     * \param [in] image The picture the commands may read and write
++     */
++    void executeForeign(
++      const Rc<DxvkImage>&      image,
++            PFN_specterRecord   record,
++            void*               data);
++
+     /**
+      * \brief Begins generating query data
+      * \param [in] query The query to end
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index a9d8ffb9..d6d83920 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -7,6 +7,13 @@
+ #include "../util/util_string.h"
+ #include "../util/util_win32_compat.h"
+ 
++static PFN_vkGetInstanceProcAddr g_specterLoaderProc = nullptr;
++
++// Specter: call before the first Direct3DCreate9. Every Vulkan function DXVK uses then comes from this one.
++extern "C" __declspec(dllexport) void __stdcall specter_set_vulkan_loader(PFN_vkGetInstanceProcAddr proc) {
++  g_specterLoaderProc = proc;
++}
++
+ namespace dxvk::vk {
+ 
+   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
+@@ -45,6 +52,12 @@ namespace dxvk::vk {
+   }
+ 
+   LibraryLoader::LibraryLoader() {
++    // Specter: the host DLL may stand between DXVK and the Vulkan loader
++    if (g_specterLoaderProc) {
++      m_getInstanceProcAddr = g_specterLoaderProc;
++      return;
++    }
++
+     std::tie(m_library, m_getInstanceProcAddr) = loadVulkanLibrary();
+   }
+ 

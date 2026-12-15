@@ -116,6 +116,7 @@ dependencies = [
  "lzma-rs",
  "memmap2",
  "specter-core",
+ "windows-sys",
 ]
 
 [[package]]

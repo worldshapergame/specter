@@ -10,3 +10,6 @@ repository.workspace = true
 lzma-rs = "0.3"
 memmap2 = "0.9"
 specter-core = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

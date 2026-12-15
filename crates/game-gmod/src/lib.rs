@@ -5,6 +5,8 @@ pub mod bsp;
 pub mod bytes;
 pub mod files;
 pub mod keyvalues;
+#[cfg(windows)]
+pub mod live;
 pub mod mdl;
 pub mod vmt;
 pub mod vpk;

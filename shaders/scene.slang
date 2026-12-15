@@ -15,11 +15,17 @@ struct Part
     uint material;
 };
 
-struct Mesh
+static const uint OWN_MATERIAL = 0xffffffff;
+
+struct Instance
 {
     Vertex* vertices;
     uint* indices;
     Part* parts;
+    Vertex* verticesBefore;
+    uint material; // OWN_MATERIAL: as the parts say
+    uint spare;
+    float3x4 before;
 };
 
 static const uint MATERIAL_OPENING = 1;
@@ -49,7 +55,7 @@ struct Frame
     uint height;
     float3 up;
     uint view;
-    Mesh* meshes;
+    Instance* instances;
     Material* materials;
 };
 
@@ -59,7 +65,7 @@ static const uint LAYER_FAR = 2;
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure scene;
 [[vk::binding(1, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> picture;
 [[vk::binding(2, 0)]] SamplerState smooth;
-[[vk::binding(3, 0)]] Texture2D textures[];
+[[vk::binding(0, 1)]] Texture2D textures[];
 
 [[vk::push_constant]] ConstantBuffer<Frame*> frame;
 
@@ -73,7 +79,7 @@ float3 unpackDirection(uint packed)
     return normalize(n);
 }
 
-// A place on a triangle, read from the mesh it belongs to.
+// A place on a triangle, read from the instance it belongs to.
 struct Surface
 {
     float3 flat;   // the triangle's own normal, in the world, on the side it is seen from outside
@@ -84,9 +90,9 @@ struct Surface
     float texelSpread; // texture widths crossed by one unit of length along the surface
 };
 
-Surface surfaceAt(uint mesh, uint part, uint triangle, float2 corner, float3x4 toWorld)
+Surface surfaceAt(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld)
 {
-    Mesh m = frame->meshes[mesh];
+    Instance m = frame->instances[instance];
     Part p = m.parts[part];
     uint first = p.firstIndex + triangle * 3;
     Vertex a = m.vertices[m.indices[first]];
@@ -105,7 +111,7 @@ Surface surfaceAt(uint mesh, uint part, uint triangle, float2 corner, float3x4 t
     s.normal = normalize(mul((float3x3)toWorld, n));
     s.uv = a.uv * w.x + b.uv * w.y + c.uv * w.z;
     s.second = a.second * w.x + b.second * w.y + c.second * w.z;
-    s.material = p.material;
+    s.material = m.material == OWN_MATERIAL ? p.material : m.material;
     float2 u = b.uv - a.uv, v = c.uv - a.uv;
     s.texelSpread = sqrt(abs(u.x * v.y - u.y * v.x) / max(area, 1e-20));
     return s;

@@ -1,6 +1,6 @@
 //! The scene's textures on the card, all in one list the kernels pick from by number.
 
-use crate::gpu::{self, Gpu, Image};
+use crate::gpu::{self, Image, Work};
 use crate::{Error, Result};
 use ash::vk;
 use specter_core::scene::{Pixels, Texture};
@@ -34,7 +34,8 @@ fn level_bytes(pixels: Pixels, width: u32, height: u32) -> usize {
     }
 }
 
-pub fn upload(gpu: &Gpu, texture: &Texture) -> Result<Image> {
+pub fn upload(work: &mut Work, texture: &Texture) -> Result<Image> {
+    let gpu = work.gpu;
     let size = |level: usize| ((texture.width >> level).max(1), (texture.height >> level).max(1));
     let mut data = Vec::new();
     let mut copies = Vec::new();
@@ -62,6 +63,8 @@ pub fn upload(gpu: &Gpu, texture: &Texture) -> Result<Image> {
         return Err(Error(format!("{}: no levels", texture.name)));
     }
     let staging = gpu.staging("texture staging", &data)?;
+    let from = staging.raw;
+    work.held.buffers.push(staging);
     let image = gpu.image(
         &texture.name,
         vk::Extent2D { width: texture.width, height: texture.height },
@@ -69,17 +72,12 @@ pub fn upload(gpu: &Gpu, texture: &Texture) -> Result<Image> {
         mips,
         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
     )?;
+    let (device, commands) = (&gpu.device, work.commands);
     let write = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-    gpu.once(|commands| {
-        let device = &gpu.device;
-        gpu::transition(device, commands, image.raw, mips, vk::ImageLayout::UNDEFINED, write);
-        // SAFETY: every copy lies inside the staging buffer and the image's level, as checked above.
-        unsafe {
-            device.cmd_copy_buffer_to_image(commands, staging.raw, image.raw, write, &copies)
-        };
-        let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-        gpu::transition(device, commands, image.raw, mips, write, read);
-    })?;
-    gpu.free(staging);
+    gpu::transition(device, commands, image.raw, mips, vk::ImageLayout::UNDEFINED, write);
+    // SAFETY: every copy lies inside the staging buffer and the image's level, as checked above.
+    unsafe { device.cmd_copy_buffer_to_image(commands, from, image.raw, write, &copies) };
+    let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+    gpu::transition(device, commands, image.raw, mips, write, read);
     Ok(image)
 }

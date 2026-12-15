@@ -18,5 +18,4 @@ game-gmod = { path = "crates/game-gmod" }
 
 [profile.release]
 debug = 1
-panic = "abort"
 lto = "thin"

@@ -44,6 +44,8 @@ pub struct Gpu {
     pool: Mutex<vk::CommandPool>,
 }
 
+/// An empty one holds nothing and is freed for nothing.
+#[derive(Default)]
 pub struct Buffer {
     pub raw: vk::Buffer,
     pub size: u64,
@@ -159,20 +161,6 @@ impl Gpu {
         Ok(buffer)
     }
 
-    /// A buffer in the card's memory, filled once.
-    pub fn filled(&self, name: &str, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Buffer> {
-        let staging = self.staging(name, data)?;
-        let usage = usage | vk::BufferUsageFlags::TRANSFER_DST;
-        let buffer = self.buffer(name, data.len() as u64, usage, MemoryLocation::GpuOnly)?;
-        self.once(|commands| {
-            let copy = vk::BufferCopy::default().size(data.len() as u64);
-            // SAFETY: both buffers are at least as large as the copy and live until `once` returns.
-            unsafe { self.device.cmd_copy_buffer(commands, staging.raw, buffer.raw, &[copy]) };
-        })?;
-        self.free(staging);
-        Ok(buffer)
-    }
-
     pub fn free(&self, mut buffer: Buffer) {
         // SAFETY: the caller is done with it on the card.
         unsafe { self.device.destroy_buffer(buffer.raw, None) };
@@ -241,8 +229,8 @@ impl Gpu {
         }
     }
 
-    /// Records work, hands it in and waits for it.
-    pub fn once(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+    /// Records work, hands it in and waits for it. For loading and for tests, on a thread that may wait.
+    pub fn once<T>(&self, record: impl FnOnce(&mut Work) -> Result<T>) -> Result<T> {
         let pool = self.pool.lock().map_err(|_| Error("recording broke earlier".into()))?;
         // SAFETY: the pool is this thread's while the lock is held, and nothing is freed before the fence says done.
         unsafe {
@@ -254,19 +242,18 @@ impl Gpu {
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device.begin_command_buffer(commands[0], &begin)?;
-            record(commands[0]);
+            let mut held = Held::default();
+            let recorded = record(&mut Work { gpu: self, commands: commands[0], held: &mut held });
             self.device.end_command_buffer(commands[0])?;
             let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            let submitted =
-                self.submit(&vk::SubmitInfo::default().command_buffers(&commands), fence);
-            let waited = match submitted {
-                Ok(()) => {
-                    self.device.wait_for_fences(&[fence], true, u64::MAX).map_err(Error::from)
-                }
-                Err(error) => Err(error),
-            };
+            let waited = recorded.and_then(|value| {
+                self.submit(&vk::SubmitInfo::default().command_buffers(&commands), fence)?;
+                self.device.wait_for_fences(&[fence], true, u64::MAX)?;
+                Ok(value)
+            });
             self.device.destroy_fence(fence, None);
             self.device.free_command_buffers(*pool, &commands);
+            held.free(self);
             waited
         }
     }
@@ -287,6 +274,59 @@ impl Drop for Gpu {
             // SAFETY: nothing recorded from it is still running; `once` waits for its work.
             unsafe { self.device.destroy_command_pool(*pool, None) };
         }
+    }
+}
+
+/// What the card may still be using; freed when it is done.
+#[derive(Default)]
+pub struct Held {
+    pub buffers: Vec<Buffer>,
+    pub images: Vec<Image>,
+    pub structures: Vec<vk::AccelerationStructureKHR>,
+    /// Numbers of textures and materials, for the store to give out again.
+    pub textures: Vec<u32>,
+    pub materials: Vec<u32>,
+}
+
+impl Held {
+    pub fn free(&mut self, gpu: &Gpu) {
+        for structure in self.structures.drain(..) {
+            // SAFETY: the caller knows the card is done with everything held here.
+            unsafe { gpu.acceleration.destroy_acceleration_structure(structure, None) };
+        }
+        self.buffers.drain(..).for_each(|buffer| gpu.free(buffer));
+        self.images.drain(..).for_each(|image| gpu.free_image(image));
+    }
+}
+
+/// Commands being recorded, and what must live until the card has run them.
+pub struct Work<'a> {
+    pub gpu: &'a Gpu,
+    pub commands: vk::CommandBuffer,
+    pub held: &'a mut Held,
+}
+
+impl Work<'_> {
+    /// A buffer in the card's memory holding `data` once the commands have run; what reads it needs a barrier before.
+    pub fn filled(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Buffer> {
+        let staging = self.gpu.staging(name, data)?;
+        let from = staging.raw;
+        self.held.buffers.push(staging);
+        let usage = usage | vk::BufferUsageFlags::TRANSFER_DST;
+        let buffer = self.gpu.buffer(name, data.len() as u64, usage, MemoryLocation::GpuOnly)?;
+        if !data.is_empty() {
+            let copy = vk::BufferCopy::default().size(data.len() as u64);
+            // SAFETY: both buffers are at least as large as the copy, and held until the commands have run.
+            unsafe {
+                self.gpu.device.cmd_copy_buffer(self.commands, from, buffer.raw, &[copy]);
+            }
+        }
+        Ok(buffer)
     }
 }
 

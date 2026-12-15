@@ -2,7 +2,7 @@
 //! `still <game folder> <map> <stops.json> <out folder> [color|normal|material] [WxH]`
 
 use game_gmod::{files::Files, world};
-use specter_render::{Gpu, Renderer, View};
+use specter_render::{Gpu, Renderer, Shot, View};
 use std::path::Path;
 use std::time::Instant;
 
@@ -65,13 +65,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?)?;
     println!("card ready in {:?}", start.elapsed());
     let start = Instant::now();
-    renderer.load(&scene)?;
+    let scene = renderer.store().load(&scene)?;
+    renderer.show(Some(scene));
     println!("scene on the card in {:?}", start.elapsed());
     for stop in stops(&std::fs::read_to_string(list)?) {
         let camera = world::camera(stop.position, stop.angles, 90.0, width, height);
         let start = Instant::now();
-        let picture = renderer.still(&camera, width, height, view)?;
-        println!("{}: {:?}", stop.name, start.elapsed());
+        let picture = renderer.still(&Shot { camera, width, height, view })?;
+        let (all, card) = (start.elapsed(), renderer.card_time());
+        println!("{}: {all:?}, on the card {card:.2} ms", stop.name);
         let path = Path::new(out).join(format!("{}.png", stop.name));
         specter_testbed::save_png(&path, width, height, &picture)?;
     }
