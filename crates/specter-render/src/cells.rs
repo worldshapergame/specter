@@ -12,7 +12,7 @@ const LAMPS: u64 = 16;
 pub const GROUPS: u32 = CELLS as u32 / 64;
 
 /// How many bytes each of the lists in `Cells` in shaders/scene.slang has for one patch.
-const EACH: [u64; 10] = [4, 4, 4, 24, 96, 56, 4 * LAMPS, 4 * LAMPS, 8 * LAMPS, 4];
+const EACH: [u64; 10] = [4, 4, 4, 24, 96, 64, 4 * LAMPS, 4 * LAMPS, 8 * LAMPS, 4];
 
 /// `Cells` there: where those lists are.
 pub type Lists = [u64; EACH.len()];
@@ -28,6 +28,8 @@ struct Count {
 /// Which of the counts is for what, as bytes into them.
 pub const LEARN: u64 = 0;
 pub const LATER: u64 = size_of::<Count>() as u64;
+pub const SHINE: u64 = 2 * LATER;
+const COUNTS: u64 = 3;
 
 pub struct Cells {
     buffer: Buffer,
@@ -42,7 +44,7 @@ impl Cells {
         let size = EACH.iter().sum::<u64>() * CELLS;
         let buffer = gpu.buffer("cells", size, usage, MemoryLocation::GpuOnly)?;
         let usage = usage | vk::BufferUsageFlags::INDIRECT_BUFFER;
-        let counts = gpu.buffer("counts", 2 * LATER, usage, MemoryLocation::GpuOnly)?;
+        let counts = gpu.buffer("counts", COUNTS * LATER, usage, MemoryLocation::GpuOnly)?;
         Ok(Cells { buffer, counts, stale: true })
     }
 
@@ -69,7 +71,7 @@ impl Cells {
                 gpu::full_barrier(&gpu.device, commands);
                 gpu.device.cmd_fill_buffer(commands, self.buffer.raw, 0, vk::WHOLE_SIZE, 0);
             }
-            let bytes = [none; 2];
+            let bytes = [none; COUNTS as usize];
             let bytes = bytemuck::bytes_of(&bytes);
             gpu.device.cmd_update_buffer(commands, self.counts.raw, 0, bytes);
         }

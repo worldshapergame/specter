@@ -5,6 +5,7 @@ use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
+use specter_core::gloss;
 use specter_core::scene::{Beam, Lamp, Scene, Sun};
 use specter_core::spectral::{self, Bands};
 
@@ -152,40 +153,50 @@ pub fn table(gpu: &Gpu) -> Result<[Image; 2]> {
     let steps = spectral::STEPS as u32;
     let extent = vk::Extent3D { width: steps, height: steps, depth: steps };
     let make = |half: usize| {
+        let number = |band: f32| (band.clamp(0.0, 1.0) * 65535.0).round() as u16;
         let numbers: Vec<[u16; 4]> = spectral::table()
             .iter()
-            .map(|bands| {
-                std::array::from_fn(|i| {
-                    (bands[half * 4 + i].clamp(0.0, 1.0) * 65535.0).round() as u16
-                })
-            })
+            .map(|bands| std::array::from_fn(|i| number(bands[half * 4 + i])))
             .collect();
-        let format = vk::Format::R16G16B16A16_UNORM;
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let image = gpu.volume("surfaces", extent, format, usage)?;
-        gpu.once(|work| {
-            let staging = gpu.staging("surfaces staging", bytemuck::cast_slice(&numbers))?;
-            let from = staging.raw;
-            work.held.buffers.push(staging);
-            let copy = vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(extent);
-            let write = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-            let (device, commands) = (&gpu.device, work.commands);
-            gpu::transition(device, commands, image.raw, 1, vk::ImageLayout::UNDEFINED, write);
-            // SAFETY: the buffer holds the whole volume, and both live until `once` returns.
-            unsafe {
-                device.cmd_copy_buffer_to_image(commands, from, image.raw, write, &[copy]);
-            }
-            let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-            gpu::transition(device, commands, image.raw, 1, write, read);
-            Ok(())
-        })?;
-        Ok::<_, Error>(image)
+        let image = gpu.volume("surfaces", extent, vk::Format::R16G16B16A16_UNORM, usage)?;
+        fill(gpu, image, extent, bytemuck::cast_slice(&numbers))
     };
     Ok([make(0)?, make(1)?])
+}
+
+/// The one of [`gloss::table`].
+pub fn gloss(gpu: &Gpu) -> Result<Image> {
+    let steps = gloss::STEPS as u32;
+    let extent = vk::Extent2D { width: steps, height: steps };
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+    let image = gpu.image("gloss", extent, vk::Format::R16G16_UNORM, 1, usage)?;
+    let number = |part: f32| (part.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let numbers: Vec<_> = gloss::table().iter().map(|both| both.map(number)).collect();
+    fill(gpu, image, extent.into(), bytemuck::cast_slice(&numbers))
+}
+
+/// Puts all there is into an image, and makes it ready to be read.
+fn fill(gpu: &Gpu, image: Image, extent: vk::Extent3D, bytes: &[u8]) -> Result<Image> {
+    gpu.once(|work| {
+        let staging = gpu.staging("table staging", bytes)?;
+        let from = staging.raw;
+        work.held.buffers.push(staging);
+        let copy = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(extent);
+        let write = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let (device, commands) = (&gpu.device, work.commands);
+        gpu::transition(device, commands, image.raw, 1, vk::ImageLayout::UNDEFINED, write);
+        // SAFETY: the buffer holds the whole image, and both live until `once` returns.
+        unsafe { device.cmd_copy_buffer_to_image(commands, from, image.raw, write, &[copy]) };
+        let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        gpu::transition(device, commands, image.raw, 1, write, read);
+        Ok(())
+    })?;
+    Ok(image)
 }

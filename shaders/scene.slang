@@ -56,9 +56,9 @@ struct Material
     uint flags;
     float half; // how far into a medium half of the light gets
     float3 tintByAlpha; // how much more of both there is where the texture's alpha is full
-    uint spare;
+    uint gloss; // how it mirrors, a byte each: how rough, how much it reflects, how rough where polished, what says where
     float3 glowByAlpha;
-    uint spareToo;
+    int polish; // the texture that says where it is polished, or -1
 };
 
 struct Eye
@@ -131,8 +131,10 @@ struct Gist
     Bands all;  // the light that falls there
     uint2 rest; // that of it which is neither straight from the sun nor from a lamp it knows
     uint2 moving; // that of it which comes from lamps that move
-    uint flags;
+    uint flags; // and in the upper half how much of what is straight from there comes from about one side
     float trend; // how much of it is about to be another
+    uint towards; // that side
+    uint unused;
 };
 
 static const uint GIST_READY = 1;
@@ -175,10 +177,18 @@ struct Seen
 {
     float3 place;
     uint flat;
-    uint2 color; // how much of the light that falls there comes to the eye, of each wavelength; all 0: nothing does
+    uint2 color; // how much of the light that falls there comes to the eye, of each wavelength; all 0: none does evenly
     uint normal;
     uint layer;  // LAYER_ it belongs to, and over that what is said where it is used
+    uint2 clear; // and how much of what it gives back as from a mirror does
+    uint view;   // the way from there to the eye
+    uint gloss;  // how it mirrors: as a Gloss is packed
 };
+
+// For Seen, where it is for later: it is seen as sharply as in a mirror, and what a whole patch remembers will not do.
+static const uint LATER_SHARP = 64;
+// For Seen, in what mirrors: it is seen in a mirror itself
+static const uint SEEN_TURNED = 128;
 
 // What the card keeps from frame to frame, for itself.
 struct State
@@ -215,8 +225,9 @@ struct Frame
     float sunRadius;
     Bands skyPlain; // the sky's light, where there is no picture of it
     Cells cells;
-    Count* counts;  // of the patches to look at, then of the places light is still to be found for
-    Seen* later;    // those: with the pixel each is for over its layer
+    Count* counts;  // of the patches to look at, the places light is still to be found for, and what mirrors
+    Seen* later;   // those places
+    Seen* shines;   // what mirrors: with the pixel each is for over its layer
     uint lampsFixed; // the lamps from there on come, go and move
     float sunFading; // by how much of itself the sun was another a few frames ago
 };
@@ -245,7 +256,8 @@ static const uint LAYER_OPENING = 16; // where the world ends in sky
 [[vk::binding(6, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> normalGuide; // and the roughness
 [[vk::binding(7, 0)]] [[vk::image_format("r32f")]] RWTexture2D<float> depthGuide;
 [[vk::binding(8, 0)]] [[vk::image_format("rg16f")]] RWTexture2D<float2> motionGuide;
-[[vk::binding(9, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> clean;
+[[vk::binding(9, 0)]] [[vk::image_format("rg16f")]] RWTexture2D<float2> mirroredGuide; // motion of what is mirrored
+[[vk::binding(10, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> clean;
 [[vk::binding(0, 1)]] Texture2D textures[];
 
 [[vk::push_constant]] ConstantBuffer<Frame*> frame;
@@ -390,6 +402,41 @@ Shown shownAt(Material m, Surface s, float footprint)
     shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0);
     shown.alpha = m.alpha * ((m.flags & MATERIAL_EVEN) != 0 ? s.paint.a : byAlpha);
     return shown;
+}
+
+// How a place on a surface gives back light as from a mirror, or many tiny ones that lean a little.
+struct Gloss
+{
+    float rough;    // from 0, as a mirror, to 1
+    float reflects; // how much of the light that falls straight on it; 0: none from nowhere
+
+    uint pack()
+    {
+        return uint(round(saturate(rough) * 65535)) | uint(round(saturate(reflects) * 65535)) << 16;
+    }
+
+    static Gloss unpack(uint packed)
+    {
+        Gloss gloss;
+        gloss.rough = float(packed & 0xffff) / 65535;
+        gloss.reflects = float(packed >> 16) / 65535;
+        return gloss;
+    }
+};
+
+Gloss glossAt(Material m, Surface s, float footprint)
+{
+    Gloss gloss;
+    gloss.rough = float(m.gloss & 0xff) / 255;
+    gloss.reflects = float(m.gloss >> 8 & 0xff) / 255;
+    uint by = m.gloss >> 24;
+    if (by != 0 && m.polish >= 0)
+    {
+        float4 says = texel(m.polish, s.uv, footprint, m.flags);
+        float polished = by == 1 ? says.a : by == 2 ? 1 - says.a : dot(says.rgb, float3(0.2126, 0.7152, 0.0722));
+        gloss.rough = lerp(gloss.rough, float(m.gloss >> 16 & 0xff) / 255, saturate(polished));
+    }
+    return gloss;
 }
 
 // The light from behind everything. The six pictures look along +x, +y, +z above and -x, -y, -z below; in each the next

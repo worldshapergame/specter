@@ -1,6 +1,7 @@
 //! What every part of Specter shares.
 
 pub mod game;
+pub mod gloss;
 pub mod home;
 pub mod known;
 pub mod log;

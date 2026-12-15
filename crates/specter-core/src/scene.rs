@@ -66,6 +66,49 @@ pub enum Glow {
     ByAlpha,
 }
 
+/// What a surface gives back as from a mirror, besides what it gives back evenly to all sides.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Gloss {
+    /// How much of the light that falls straight on it; from the side there is more. 0: none from nowhere.
+    pub reflects: f32,
+    /// From 0, as smooth as a mirror, to 1.
+    pub rough: f32,
+    /// It is as rough as [`Polish::rough`] where this says so.
+    pub polish: Option<Polish>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Polish {
+    /// The place in [`Scene::textures`] of the one that says where.
+    pub texture: u32,
+    pub by: Says,
+    pub rough: f32,
+}
+
+/// What of a texture says how much of something there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Says {
+    Alpha,
+    /// What its alpha lacks to 1.
+    AlphaLess,
+    Color,
+}
+
+impl Gloss {
+    /// What nearly everything that is no metal gives back of light falling straight on it, glass too.
+    const PLAIN: f32 = 0.04;
+
+    /// Until surfaces are looked at more closely: something solid, in which the game shows mirrored things by as much as
+    /// `shown` says, from 0 to 1.
+    pub fn solid(shown: f32) -> Self {
+        let dull = 1.0 - shown.clamp(0.0, 1.0);
+        Gloss { reflects: Self::PLAIN, rough: (0.85 * dull * dull).max(0.02), polish: None }
+    }
+
+    pub const GLASS: Gloss = Gloss { reflects: Self::PLAIN, rough: 0.02, polish: None };
+    pub const WATER: Gloss = Gloss { reflects: 0.02, rough: 0.02, polish: None };
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Material {
     /// For logs only; nothing is decided by it.
@@ -84,6 +127,7 @@ pub struct Material {
     pub glow: Glow,
     /// The surface itself is clear, and this begins or ends there.
     pub medium: Option<Medium>,
+    pub gloss: Gloss,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

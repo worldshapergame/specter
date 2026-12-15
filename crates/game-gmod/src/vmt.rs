@@ -35,6 +35,20 @@ pub struct Vmt {
     pub unlit: bool,
     pub invisible: bool,
     pub medium: Option<Medium>,
+    /// How much of what the engine shows mirrored in it, at most; `None`: it shows nothing like that.
+    pub mirrored: Option<f32>,
+    /// And where, if not everywhere.
+    pub mirrored_by: Option<Mirrored>,
+}
+
+/// What says where a surface shows mirrored things.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mirrored {
+    /// What the base texture's alpha lacks.
+    BaseAlphaLess,
+    NormalAlpha,
+    /// The colour of one of its own.
+    Texture(String),
 }
 
 /// Reads `materials/<name>.vmt` and what it patches.
@@ -119,8 +133,15 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         half,
         leaving: number("$abovewater") == Some(0.0),
     });
+    let mirrored = text("$envmap").map(|_| color("$envmaptint").into_iter().fold(0.0, f32::max));
     Vmt {
         medium,
+        mirrored: mirrored.filter(|tint| *tint > 0.0),
+        mirrored_by: match texture("$envmapmask") {
+            Some(own) => Some(Mirrored::Texture(own)),
+            None if on("$normalmapalphaenvmapmask") => Some(Mirrored::NormalAlpha),
+            None => on("$basealphaenvmapmask").then_some(Mirrored::BaseAlphaLess),
+        },
         base: texture("$basetexture"),
         base2: texture("$basetexture2"),
         normal: texture("$bumpmap").or_else(|| texture("$normalmap")),
@@ -154,6 +175,9 @@ mod tests {
         assert_eq!(glass.base.as_deref(), Some("glass/a"));
         assert_eq!(glass.blend, Blend::Alpha);
         assert_eq!(glass.color, [1.0, 0.0, 0.2]);
+        assert_eq!(glass.mirrored, None);
+        let pane = read("LightmappedGeneric { $envmap env_cubemap $envmaptint \"[.1 .3 .2]\" }");
+        assert_eq!((pane.mirrored, pane.mirrored_by), (Some(0.3), None));
         let fence = read("VertexLitGeneric { $alphatest 1 $alphatestreference .3 }");
         assert_eq!(fence.blend, Blend::Cutout(0.3));
         let lake = read(

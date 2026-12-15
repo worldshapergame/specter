@@ -5,7 +5,7 @@ use crate::dxvk;
 use crate::shader::{Alpha, Code, Look, Matrices, Meaning, Share, layer, look};
 use specter_core::game::{Constants, Drawing};
 use specter_core::known::{Corner, Known};
-use specter_core::scene::{Blend, Camera, Layer, Transform};
+use specter_core::scene::{Blend, Camera, Gloss, Layer, Transform};
 use specter_core::view;
 use specter_render::{Captured, Drawn, FOLDED, Finish, Shape, Shown};
 use std::collections::{HashMap, HashSet};
@@ -642,6 +642,12 @@ impl Catcher {
         };
         let mut finish = self.finish(look.as_ref());
         finish.clamped = clamped(stage);
+        let shines = look.as_ref().map_or(0.0, |look| look.mirrored);
+        finish.gloss = match blend {
+            Blend::None | Blend::Cutout(_) if finish.lit() => Gloss::solid(shines),
+            Blend::Alpha | Blend::Premultiplied if shines > 0.0 => Gloss::GLASS,
+            _ => Gloss::default(),
+        };
         if let Some(shader) = self.shaders.get(&self.pixel_shader)
             && let Some(camera) = self.haul.cameras.last()
         {

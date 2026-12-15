@@ -15,7 +15,10 @@ void main(uint3 id : SV_DispatchThreadID)
     uint number = later.layer >> 8;
     uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
     Random random = Random(pixel, frame->number, 3);
-    Lit lit = litAt(later);
+    Lit lit = litAt(later.place, later.flat, later.normal, later.layer);
     float away = distance(lit.place, frame->seen[number].place);
-    light[pixel].rgb += (unpackBands(later.color) * falling(lit, away, random).all).color();
+    bool sharp = (later.layer & LATER_SHARP) != 0;
+    Given given = giving(lit, unpackDirection(later.view), Gloss.unpack(later.gloss), unpackBands(later.color),
+        unpackBands(later.clear), away, sharp, random);
+    light[pixel].rgb += given.all.color();
 }

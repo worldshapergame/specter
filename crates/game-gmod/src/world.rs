@@ -2,7 +2,7 @@
 
 use crate::bsp::{self, LampKind, Map};
 use crate::files::Files;
-use crate::vmt::{self, Vmt};
+use crate::vmt::{self, Mirrored, Vmt};
 use crate::vtf::{self, Format};
 use crate::{Result, mdl};
 use specter_core::scene::*;
@@ -111,11 +111,42 @@ impl Builder<'_> {
                 _ => Glow::None,
             },
             medium: vmt.medium,
+            gloss: self.gloss(&vmt),
         };
         self.scene.materials.push(material);
         let place = self.scene.materials.len() as u32 - 1;
         self.materials.insert(name.to_owned(), place);
         place
+    }
+
+    /// How a surface mirrors, as far as the way the engine draws it tells.
+    fn gloss(&mut self, vmt: &Vmt) -> Gloss {
+        let shown = vmt.mirrored.unwrap_or(0.0);
+        match (&vmt.medium, vmt.blend) {
+            (Some(medium), _) if medium.leaving => Gloss::default(),
+            (Some(_), _) => Gloss::WATER,
+            _ if vmt.unlit => Gloss::default(),
+            (_, vmt::Blend::Add) => Gloss::default(),
+            (_, vmt::Blend::Alpha) if shown == 0.0 => Gloss::default(),
+            (_, vmt::Blend::Alpha) => Gloss::GLASS,
+            _ => {
+                let place = match &vmt.mirrored_by {
+                    None => return Gloss::solid(shown),
+                    Some(Mirrored::BaseAlphaLess) => vmt.base.as_deref().map(|n| (n, true)),
+                    Some(Mirrored::NormalAlpha) => vmt.normal.as_deref().map(|n| (n, false)),
+                    Some(Mirrored::Texture(own)) => Some((own.as_str(), false)),
+                };
+                let by = match &vmt.mirrored_by {
+                    Some(Mirrored::BaseAlphaLess) => Says::AlphaLess,
+                    Some(Mirrored::Texture(_)) => Says::Color,
+                    _ => Says::Alpha,
+                };
+                let texture = place.and_then(|(name, color)| self.texture(name, color));
+                let rough = Gloss::solid(shown).rough;
+                let polish = texture.map(|texture| Polish { texture, by, rough });
+                Gloss { polish, ..Gloss::solid(0.0) }
+            }
+        }
     }
 
     /// Adds a mesh made of pieces with one material each.

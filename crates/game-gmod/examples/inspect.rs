@@ -64,6 +64,12 @@ fn main() {
                 );
                 *shaders.entry(read.shader).or_insert(0) += 1;
                 *blends.entry(format!("{:?}", read.blend)).or_insert(0) += 1;
+                if let Some(tint) = read.mirrored {
+                    println!(
+                        "  {name} mirrors up to {tint}, by {:?}, {:?}",
+                        read.mirrored_by, read.blend
+                    );
+                }
             }
             None => println!("  no material {name}"),
         }

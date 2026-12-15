@@ -32,7 +32,7 @@ struct SpecterSizes {
 };
 
 struct SpecterInputs {
-    SpecterImage color, diffuse, specular, normals, depth, motion, out;
+    SpecterImage color, diffuse, specular, normals, depth, motion, mirrored, out;
     float jitter[2];
     uint32_t reset;
     float milliseconds;
@@ -133,7 +133,8 @@ uint32_t specter_ngx_run(VkCommandBuffer commands, SpecterFeature* feature, cons
     };
     NVSDK_NGX_Resource_VK color = resource(in->color, false), diffuse = resource(in->diffuse, false),
                           specular = resource(in->specular, false), normals = resource(in->normals, false),
-                          depth = resource(in->depth, false), motion = resource(in->motion, false), out = resource(in->out, true);
+                          depth = resource(in->depth, false), motion = resource(in->motion, false), mirrored = resource(in->mirrored, false),
+                          out = resource(in->out, true);
     NVSDK_NGX_VK_DLSSD_Eval_Params run{};
     run.pInColor = &color;
     run.pInOutput = &out;
@@ -143,6 +144,7 @@ uint32_t specter_ngx_run(VkCommandBuffer commands, SpecterFeature* feature, cons
     run.pInRoughness = &normals;
     run.pInDepth = &depth;
     run.pInMotionVectors = &motion;
+    run.pInMotionVectorsReflections = &mirrored;
     run.InJitterOffsetX = in->jitter[0];
     run.InJitterOffsetY = in->jitter[1];
     run.InRenderSubrectDimensions = {in->color.width, in->color.height};

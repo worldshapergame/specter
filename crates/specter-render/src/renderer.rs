@@ -89,6 +89,7 @@ struct Frame {
     cells: cells::Lists,
     counts: u64,
     later: u64,
+    shines: u64,
     /// The lamps from there on come, go and move.
     lamps_fixed: u32,
     /// By how much of itself the sun was another a few frames ago.
@@ -102,7 +103,9 @@ const LATELY: f32 = 0.1;
 const CLOSED: u32 = 1;
 
 /// `Seen` in shaders/scene.slang: so many bytes for each pixel traced.
-const SEEN: u64 = 32;
+const SEEN: u64 = 48;
+/// Those of them that are for later: each pixel may ask for two.
+const LATER: u64 = 2 * SEEN;
 /// And what the slow way adds up there.
 const SUM: u64 = 16;
 /// `State` there, with room to grow.
@@ -179,13 +182,16 @@ struct Slot {
 
 /// The images a picture is made in, all as large as the traced one: its light, and what is known of the surface seen.
 struct Traced {
-    /// The light, what comes back evenly, what as from a mirror, the normal and roughness, the depth, the motion.
-    images: [Image; 6],
+    /// The light, what comes back evenly, what as from a mirror, the normal and roughness, the depth, the motion, and
+    /// the motion of what is mirrored.
+    images: [Image; 7],
     fresh: bool,
     /// What light falls on in each pixel.
     seen: Buffer,
     /// And where it comes from, if that is not known.
     later: Buffer,
+    /// What mirrors in some pixels.
+    shines: Buffer,
     /// For the slow way, what it has come to so far.
     sum: Option<Buffer>,
 }
@@ -193,21 +199,22 @@ struct Traced {
 impl Traced {
     fn retire(self, held: &mut Held) {
         held.images.extend(self.images);
-        held.buffers.extend([self.seen, self.later]);
+        held.buffers.extend([self.seen, self.later, self.shines]);
         held.buffers.extend(self.sum);
     }
 }
 
-const TRACED: [(&str, vk::Format); 6] = [
+const TRACED: [(&str, vk::Format); 7] = [
     ("light", vk::Format::R16G16B16A16_SFLOAT),
     ("diffuse", vk::Format::B10G11R11_UFLOAT_PACK32),
     ("specular", vk::Format::B10G11R11_UFLOAT_PACK32),
     ("normals", vk::Format::R16G16B16A16_SFLOAT),
     ("depth", vk::Format::R32_SFLOAT),
     ("motion", vk::Format::R16G16_SFLOAT),
+    ("mirrored motion", vk::Format::R16G16_SFLOAT),
 ];
-/// Where the table of what surfaces give back is bound, with its sampler behind it.
-const SURFACES: u32 = 10;
+/// Where the table of what surfaces give back is bound, with its sampler behind it, and then that of their gloss.
+const SURFACES: u32 = 11;
 const CLEAN: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 /// The last frame's, for the next one.
@@ -227,6 +234,7 @@ pub struct Renderer {
     bounce: Kernel,
     keep: Kernel,
     learn: Kernel,
+    shine: Kernel,
     later: Kernel,
     light: Kernel,
     truth: Kernel,
@@ -275,7 +283,7 @@ impl Renderer {
             vec![vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, vk::DescriptorType::SAMPLER];
         kinds.resize(2 + 1 + TRACED.len() + 1, vk::DescriptorType::STORAGE_IMAGE);
         kinds.extend([vk::DescriptorType::SAMPLED_IMAGE; 2]);
-        kinds.push(vk::DescriptorType::SAMPLER);
+        kinds.extend([vk::DescriptorType::SAMPLER, vk::DescriptorType::SAMPLED_IMAGE]);
         let bindings: Vec<_> = (0..)
             .zip(&kinds)
             .map(|(number, kind)| {
@@ -323,6 +331,8 @@ impl Renderer {
             let keep = Kernel::new(device, layout, keep)?;
             let learn = include_bytes!(concat!(env!("OUT_DIR"), "/learn.spv"));
             let learn = Kernel::new(device, layout, learn)?;
+            let shine = include_bytes!(concat!(env!("OUT_DIR"), "/shine.spv"));
+            let shine = Kernel::new(device, layout, shine)?;
             let later = include_bytes!(concat!(env!("OUT_DIR"), "/later.spv"));
             let later = Kernel::new(device, layout, later)?;
             let light = include_bytes!(concat!(env!("OUT_DIR"), "/light.spv"));
@@ -351,6 +361,7 @@ impl Renderer {
                     (SURFACES, image(&store.surfaces[0])),
                     (SURFACES + 1, image(&store.surfaces[1])),
                     (SURFACES + 2, sampler(store.within)),
+                    (SURFACES + 3, image(&store.gloss)),
                 ];
                 let writes = infos.each_ref().map(|(binding, info)| {
                     vk::WriteDescriptorSet::default()
@@ -380,6 +391,7 @@ impl Renderer {
                 bounce,
                 keep,
                 learn,
+                shine,
                 later,
                 light,
                 truth,
@@ -510,7 +522,8 @@ impl Renderer {
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let buffer =
                 |name, size| gpu.buffer(name, pixels * size, storage, MemoryLocation::GpuOnly);
-            let [seen, later] = [buffer("seen", SEEN)?, buffer("later", SEEN)?];
+            let [seen, later] = [buffer("seen", SEEN)?, buffer("later", LATER)?];
+            let shines = buffer("shines", SEEN)?;
             let slow = self.options.light == Light::Truth;
             let sum = slow.then(|| buffer("sum", SUM)).transpose()?;
             let mut images = Vec::new();
@@ -524,7 +537,7 @@ impl Renderer {
                 }
             }
             if let Ok(images) = images.try_into() {
-                self.traced = Some(Traced { images, fresh: true, seen, later, sum });
+                self.traced = Some(Traced { images, fresh: true, seen, later, shines, sum });
             }
         }
         // (without a cleaner there is still something to name in its place, as small as can be)
@@ -654,7 +667,8 @@ impl Renderer {
 
             let camera = &shot.camera;
             let before = self.before.as_ref().filter(|_| !cut).map_or(camera, |last| &last.camera);
-            let jitter = if cleaned { jitter(number, self.options.scale) } else { [0.0; 2] };
+            let moved = cleaned || self.options.jitter;
+            let jitter = if moved { jitter(number, self.options.scale) } else { [0.0; 2] };
             let mut frame = Frame {
                 eye: Eye::of(camera),
                 before: Eye::of(before),
@@ -688,6 +702,7 @@ impl Renderer {
                 cells: self.cells.lists(),
                 counts: self.cells.counts.address,
                 later: images.later.address,
+                shines: images.shines.address,
                 lamps_fixed: of_map.len() as u32,
                 sun_fading: sun.map_or(0.0, |(sun, _)| {
                     (lately(sun.style) - flicker(sun.style)).abs() / flicker(sun.style).max(0.01)
@@ -768,6 +783,8 @@ impl Renderer {
                 if shot.view == View::Color {
                     run(&self.bounce, traced);
                     slot.clock.part(gpu, commands, "bounce");
+                    run_counted(&self.shine, cells::SHINE);
+                    slot.clock.part(gpu, commands, "shine");
                     ready(&self.keep);
                     device.cmd_dispatch(commands, cells::GROUPS, 1, 1);
                     gpu::full_barrier(device, commands);
@@ -783,7 +800,7 @@ impl Renderer {
             if cleaned {
                 let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 gpu::transitions(device, commands, &list, general, read);
-                let [color, diffuse, specular, normals, depth, motion] =
+                let [color, diffuse, specular, normals, depth, motion, mirrored] =
                     images.images.each_ref().map(resource);
                 let before = self.before.as_ref().map_or(now, |before| before.when);
                 let inputs = Inputs {
@@ -793,6 +810,7 @@ impl Renderer {
                     normals,
                     depth,
                     motion,
+                    mirrored,
                     out: resource(clean),
                     // (it asks how far the picture was moved, which is the other way round)
                     jitter: jitter.map(|part| -part),
@@ -1005,6 +1023,7 @@ impl Drop for Renderer {
                 &self.bounce,
                 &self.keep,
                 &self.learn,
+                &self.shine,
                 &self.later,
                 &self.light,
                 &self.truth,

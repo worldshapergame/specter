@@ -119,8 +119,9 @@ pub struct Code {
     /// What its inputs and outputs are for, where it says so.
     inputs: HashMap<(u32, usize), Meaning>,
     outputs: HashMap<usize, Meaning>,
-    /// Samplers of flat textures.
+    /// Samplers of flat textures, and of pictures of all that is around.
     flat: Vec<usize>,
+    around: Vec<usize>,
     /// The constants it reads, apart from its own.
     reads: Vec<usize>,
 }
@@ -147,6 +148,7 @@ impl Code {
     pub fn read(tokens: &[u32]) -> Option<Code> {
         const RELATIVE: u32 = 1 << 13;
         const FLAT: u32 = 2;
+        const AROUND: u32 = 3;
         let version = *tokens.first()?;
         let mut code = Code {
             pixel: match version >> 16 {
@@ -181,8 +183,11 @@ impl Code {
                     let meaning = (meaning as u8, (usage >> 16 & 15) as u8);
                     let number = (to & 0x7ff) as usize;
                     match kind(to) {
-                        register::SAMPLER if usage >> 27 & 15 == FLAT => code.flat.push(number),
-                        register::SAMPLER => {}
+                        register::SAMPLER => match usage >> 27 & 15 {
+                            FLAT => code.flat.push(number),
+                            AROUND => code.around.push(number),
+                            _ => {}
+                        },
                         register::OUTPUT => {
                             code.outputs.insert(number, meaning);
                         }
@@ -515,6 +520,8 @@ pub struct Look {
     pub alpha: Alpha,
     /// The value between the shaders that has the colour of the vertices.
     pub paint: Option<Meaning>,
+    /// How much of a picture of what is around it shows, from 0 to 1, where it shows most.
+    pub mirrored: f32,
     /// Something else is laid over it, as far as that is solid.
     covered: bool,
 }
@@ -542,7 +549,21 @@ pub fn look(code: &Code, constants: &[[f32; 4]], paints: &[Meaning]) -> Option<L
     let mut bound: Vec<usize> = code.flat.clone();
     bound.sort_unstable();
     let textured = bound.iter().find_map(|sampler| shown(code, constants, paints, Some(*sampler)));
-    textured.or_else(|| shown(code, constants, paints, None))
+    let mut found = textured.or_else(|| shown(code, constants, paints, None))?;
+    found.mirrored = mirrored(code, constants);
+    Some(found)
+}
+
+/// How much of a picture of what is around a shader adds to what it shows.
+fn mirrored(code: &Code, constants: &[[f32; 4]]) -> f32 {
+    // Where something unknown has a say in it, that is mostly a texture which is dark in most places
+    const PARTLY: f32 = 0.4;
+    let most = |share: Share| {
+        (0..3).map(|i| share.plain[i].max(share.plain[i] + share.by_alpha[i])).fold(0.0, f32::max)
+    };
+    let looks = code.around.iter().filter_map(|at| shown(code, constants, &[], Some(*at)));
+    let each = looks.map(|look| most(look.glow).max(most(look.tint) * PARTLY));
+    each.fold(0.0, f32::max).min(1.0)
 }
 
 /// A second texture that the same draw lays over the one in `under`, as solid as its own alpha says.
@@ -698,6 +719,7 @@ fn shown(
         glow: Share::default(),
         alpha: Alpha::Texture(1.0),
         paint: None,
+        mirrored: 0.0,
         covered: false,
     };
     const LEAST: f32 = 1e-6;
@@ -863,6 +885,46 @@ mod tests {
         assert_eq!(flame.glow, Share { plain: [0.0; 3], by_alpha: [4.0; 3] });
         assert_eq!(flame.tint, Share::default());
         assert_eq!((flame.alpha, flame.paint), (Alpha::Texture(1.0), Some((COLOR, 0))));
+    }
+
+    #[test]
+    fn what_is_around() {
+        use register::*;
+        let [declare, sample] = texture();
+        // The texture under light, and over it a picture of what is around in a tint, in places or everywhere
+        let code = |everywhere: bool| {
+            let by = if everywhere { from(CONSTANT, 2, PLAIN) } else { from(TEMPORARY, 0, W) };
+            let [first, second] = [1, 2].map(|number| from(TEMPORARY, number, PLAIN));
+            shader(
+                PIXEL,
+                &[
+                    declare.clone(),
+                    step(op::DCL, &[1 << 31 | 3 << 27, to(SAMPLER, 1, ALL)]),
+                    sample.clone(),
+                    step(
+                        op::TEX,
+                        &[to(TEMPORARY, 1, ALL), from(ADDRESS, 1, PLAIN), from(SAMPLER, 1, PLAIN)],
+                    ),
+                    step(op::MUL, &[to(TEMPORARY, 1, RGB), first, from(CONSTANT, 1, PLAIN)]),
+                    step(op::MUL, &[to(TEMPORARY, 1, RGB), first, by]),
+                    step(
+                        op::MAD,
+                        &[
+                            to(TEMPORARY, 2, RGB),
+                            from(TEMPORARY, 0, PLAIN),
+                            from(ADDRESS, 2, PLAIN),
+                            first,
+                        ],
+                    ),
+                    step(op::MOV, &[to(PIXEL_OUT, 0, ALL), second]),
+                ],
+            )
+        };
+        let constants = [[0.0; 4], [0.5, 0.25, 0.25, 0.0], [1.0; 4]];
+        let pane = look(&code(true), &constants, &[]).expect("a look");
+        assert_eq!((pane.texture, pane.tint, pane.mirrored), (Some(0), plain([1.0; 3]), 0.5));
+        let partly = look(&code(false), &constants, &[]).expect("a look");
+        assert!((partly.mirrored - 0.2).abs() < 1e-6);
     }
 
     #[test]

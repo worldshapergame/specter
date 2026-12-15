@@ -2,6 +2,7 @@
 import scene;
 import spectral;
 import random;
+import surface;
 import rays;
 
 // What a pixel shows most of. What is seen in a mirror is where it seems to be, behind the mirror.
@@ -11,6 +12,8 @@ struct Guide
     bool any;     // false: it is the sky
     Hit hit;
     float3 color;
+    float mirrors; // how much of evenly bright surroundings it gives back as from a mirror, and how rough that one is
+    float rough;
     float3x3 turn; // from the world to where it seems to be
     float3 shift;
 };
@@ -34,14 +37,22 @@ struct Sight
     // The one surface in the pixel that light is gathered for, picked by how much of the pixel it is, for all there are
     Seen lit;
     Bands share;
+    Bands shareClear;
     float weights;
+    // And the one that mirrors by itself
+    Seen shine;
+    Bands shineClear;
+    float shineWeights;
+    // The most any of them does, and how rough that one is
+    float shineMost;
+    float shineRough;
     // From the world to where what the ray meets now seems to be
     float3x3 turn;
     float3 shift;
     Guide guide;
 
     [mutating]
-    void see(Hit hit, float3 shown, float share)
+    void see(Hit hit, float3 shown, float mirrors, float rough, float share)
     {
         float weight = clear.brightness() * share;
         if (weight <= guide.weight)
@@ -49,28 +60,50 @@ struct Sight
         guide.weight = weight;
         guide.any = true;
         guide.hit = hit;
-        guide.color = shown;
+        guide.color = shown * (1 - mirrors);
+        guide.mirrors = mirrors;
+        guide.rough = rough;
         guide.turn = turn;
         guide.shift = shift;
     }
 
-    // A surface that gives back this much of the light that falls on it
+    // A surface that gives back this much of the light that falls on it evenly, and `mirrors` as from many tiny mirrors
     [mutating]
-    void offer(Seen here, float3 color, float share)
+    void offer(Seen here, float3 color, float mirrors, float share)
     {
-        Bands part = clear * surfaceBands(color) * share;
         if (frame->view != VIEW_COLOR)
         {
             found = found + clear * lightBands(color) * share;
             return;
         }
-        float weight = part.brightness();
+        Bands part = clear * surfaceBands(color) * (share * (1 - mirrors));
+        float weight = part.brightness() + clear.brightness() * share * mirrors;
         weights += weight;
         if (weight > 0 && random.next() * weights < weight)
         {
             lit = here;
             this.share = part * (1 / weight);
+            shareClear = mirrors > 0 ? clear * (share / weight) : Bands(0);
         }
+    }
+
+    // A surface that mirrors by itself, so much of evenly bright surroundings
+    [mutating]
+    void mirror(Seen here, float mirrors, float rough)
+    {
+        float weight = clear.brightness() * mirrors;
+        shineWeights += weight;
+        if (weight > 0 && random.next() * shineWeights < weight)
+        {
+            shine = here;
+            shineClear = clear * (1 / weight);
+        }
+        if (weight > shineMost)
+        {
+            shineMost = weight;
+            shineRough = rough;
+        }
+        clear = clear * (1 - mirrors);
     }
 
     // Looks through so much of the water: what does not get through comes from its surface, as if it lay there
@@ -78,7 +111,7 @@ struct Sight
     void fade(float length)
     {
         float gone = 1 - exp2(-length / half);
-        offer(water, within, gone);
+        offer(water, within, 0, gone);
         clear = clear * (1 - gone);
     }
 
@@ -106,10 +139,23 @@ struct Sight
             here.flat = packDirection(s.flat);
             here.color = 0;
             here.normal = packDirection(s.normal);
-            here.layer = layer & ~LAYER_OPENING;
+            here.layer = layer & ~LAYER_OPENING | (own != 0 ? SEEN_TURNED : 0);
+            here.clear = 0;
+            here.view = packDirection(-along);
+            here.gloss = 0;
+            float upright = max(dot(s.normal, -along), 0.002);
             if ((m.flags & MATERIAL_MEDIUM) != 0)
             {
                 bool leaves = (m.flags & MATERIAL_LEAVING) != 0;
+                Gloss gloss = glossAt(m, s, 0);
+                if (!leaves && gloss.reflects > 0 && frame->view == VIEW_COLOR)
+                {
+                    here.gloss = gloss.pack();
+                    float mirrors = givenBack(gloss, upright);
+                    see(hit, m.glow, mirrors, gloss.rough, mirrors);
+                    mirror(here, mirrors, gloss.rough);
+                    here.gloss = 0;
+                }
                 water = here;
                 within = m.glow;
                 half = m.half;
@@ -126,7 +172,8 @@ struct Sight
             if (half > 0)
                 fade(hit.distance - since);
             since = hit.distance;
-            Shown shown = shownAt(m, s, footprint(s, along, hit.distance, spread));
+            float wide = footprint(s, along, hit.distance, spread);
+            Shown shown = shownAt(m, s, wide);
             if (frame->view == VIEW_NORMAL || frame->view == VIEW_MATERIAL)
             {
                 shown.color = 0;
@@ -159,13 +206,25 @@ struct Sight
             }
             float a = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
             float amount = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : a;
+            Gloss gloss = glossAt(m, s, wide);
+            bool pane = (m.flags & MATERIAL_ALPHA) != 0;
+            float mirrors = pane ? givenBackByPane(gloss, upright) : givenBack(gloss, upright);
+            here.gloss = gloss.pack();
+            bool add = (m.flags & MATERIAL_ADD) != 0;
+            if (!add)
+                see(hit, shown.color, mirrors, gloss.rough, mirrors + (1 - mirrors) * a);
+            if (mirrors > 0 && gloss.rough < POLISHED && frame->view == VIEW_COLOR)
+            {
+                mirror(here, mirrors, gloss.rough);
+                here.gloss = 0;
+                mirrors = 0;
+            }
             if (any(shown.glow > 0))
-                found = found + clear * lightBands(shown.glow) * amount;
-            if (any(shown.color > 0))
-                offer(here, shown.color, amount);
-            if ((m.flags & MATERIAL_ADD) != 0)
+                found = found + clear * lightBands(shown.glow) * (amount * (1 - mirrors));
+            if (any(shown.color > 0) || mirrors > 0)
+                offer(here, shown.color, mirrors, amount);
+            if (add)
                 continue;
-            see(hit, shown.color, a);
             if (a >= 1)
                 return false;
             clear = clear * (1 - a);
@@ -211,8 +270,16 @@ void main(uint3 id : SV_DispatchThreadID)
             sight.guide.any = false;
     }
     light[pixel] = float4(sight.found.color(), 1);
+    uint number = pixel.y * frame->size.x + pixel.x;
     sight.lit.color = pack(sight.share * sight.weights, sight.random.next());
-    frame->seen[pixel.y * frame->size.x + pixel.x] = sight.lit;
+    sight.lit.clear = pack(sight.shareClear * sight.weights, sight.random.next());
+    frame->seen[number] = sight.lit;
+    if (sight.shineWeights > 0)
+    {
+        sight.shine.clear = pack(sight.shineClear * sight.shineWeights, sight.random.next());
+        sight.shine.layer |= number << 8;
+        frame->shines[Count.add(frame->counts + 2)] = sight.shine;
+    }
 
     Guide guide = sight.guide;
     if (!guide.any)
@@ -222,16 +289,22 @@ void main(uint3 id : SV_DispatchThreadID)
         specularGuide[pixel] = 0;
         normalGuide[pixel] = float4(-along, 1);
         depthGuide[pixel] = 0;
-        motionGuide[pixel] = frame->before.findAlong(along, size) - eye.findAlong(along, size);
+        float2 motion = frame->before.findAlong(along, size) - eye.findAlong(along, size);
+        motionGuide[pixel] = motion;
+        mirroredGuide[pixel] = motion;
         return;
     }
     Places places = guide.hit.places();
     float3 now = mul(guide.turn, places.now) + guide.shift;
     float3 before = mul(guide.turn, places.before) + guide.shift;
     diffuseGuide[pixel] = guide.color;
-    specularGuide[pixel] = 0.04;
-    normalGuide[pixel] = float4(mul(guide.turn, guide.hit.surface.normal), 1);
+    // (what one that is not the one shown most of mirrors, too)
+    bool rather = sight.shineMost > guide.weight * guide.mirrors;
+    specularGuide[pixel] = max(sight.shineMost, guide.mirrors);
+    normalGuide[pixel] = float4(mul(guide.turn, guide.hit.surface.normal), rather ? sight.shineRough : guide.rough);
     // 1 a unit away from the eye, 0 at no end
     depthGuide[pixel] = 1 / max(dot(now - eye.position, eye.forward), 1);
-    motionGuide[pixel] = frame->before.find(before, size) - eye.find(now, size);
+    float2 motion = frame->before.find(before, size) - eye.find(now, size);
+    motionGuide[pixel] = motion;
+    mirroredGuide[pixel] = motion;
 }

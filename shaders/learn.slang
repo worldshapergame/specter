@@ -2,6 +2,7 @@
 import scene;
 import spectral;
 import random;
+import surface;
 import rays;
 import cells;
 
@@ -20,7 +21,7 @@ float reachAround(Lit lit, uint which)
     if (dot(way, lit.flat) <= 0)
         return 0;
     other.normal = normalize(lit.normal + 0.3 * normalize(way));
-    return lamp.usual * reach(other, lamp);
+    return lamp.usual * reach(other, Skin.matt(other.normal), lamp);
 }
 
 [shader("compute")]
@@ -128,8 +129,11 @@ void main(uint3 id : SV_DispatchThreadID)
     float usual = allTests.x / max(allTests.y, 1);
 
     // What they bring
+    Skin skin = Skin.matt(lit.normal);
     Bands direct = Bands(0);
     float mixed = 0, change = 0;
+    float3 aims = 0; // which way that comes from, the brighter the more
+    float straight = 0;
     uint at = 0;
     for (i = 0; i < LAMPS; i++)
     {
@@ -137,10 +141,13 @@ void main(uint3 id : SV_DispatchThreadID)
             continue;
         float often = tally[i].y > 0 ? tally[i].x / tally[i].y : usual;
         Lamp lamp = frame->lamps[which[i] - 1];
-        change += lamp.fading * reach(lit, frame->lamps + (which[i] - 1)) * often;
+        change += lamp.fading * reach(lit, skin, frame->lamps + (which[i] - 1)) * PI * often;
         Bands light = arriving(lit, lamp, lamp.place).light;
         direct = direct + light * often;
-        mixed += light.brightness() * often * (1 - often);
+        float bright = light.brightness() * often;
+        mixed += bright * (1 - often);
+        aims += bright * normalize(lamp.place - lit.place);
+        straight += bright;
         lamps[at] = which[i] | uint(round((tally[i].y > 0 ? often : 1) * 65535)) << 16;
         tallies[at] = tally[i];
         at++;
@@ -158,13 +165,16 @@ void main(uint3 id : SV_DispatchThreadID)
         known.sun += (through - known.sun) / known.suns;
         Bands light = frame->sun * upright;
         direct = direct + light * known.sun;
-        change += light.brightness() * known.sun * frame->sunFading;
-        mixed += light.brightness() * known.sun * (1 - known.sun);
+        float bright = light.brightness() * known.sun;
+        change += bright * frame->sunFading;
+        mixed += bright * (1 - known.sun);
+        aims += bright * frame->sunTowards;
+        straight += bright;
     }
 
     // And all the rest: one lamp of those it does not know, for all of them, and what comes over other surfaces
     Bands rest = Bands(0);
-    Fall fall = {};
+    Given given = {};
     if (frame->lampsFixed > LAMPS)
     {
         uint other = min(uint(random.next() * frame->lampsFixed), frame->lampsFixed - 1);
@@ -172,28 +182,20 @@ void main(uint3 id : SV_DispatchThreadID)
             if (which[i] == other + 1)
                 other = NONE;
         float through;
-        if (other != NONE && reach(lit, frame->lamps + other) > 0)
+        if (other != NONE && reach(lit, skin, frame->lamps + other) > 0)
             rest = lampOn(lit, other, random, through) * frame->lampsFixed;
     }
-    Way way;
-    way.from = lit.start();
-    way.along = leaving(lit.normal, random.both());
-    way.spread = 0.2;
-    way.layers = lit.far ? LAYER_FAR : LAYER_WORLD | LAYER_OPENING;
-    way.own = LAYER_OWN;
-    way.carried = Bands(1);
-    way.found = Bands(0);
+    Way way = Way.on(lit, leaving(lit.normal, random.both()));
     if (dot(way.along, lit.flat) > 0)
     {
         Lit there;
         Bands color;
-        if (way.next(random, there, color))
+        Gloss gloss;
+        if (way.next(NoGlints(), random, there, color, gloss))
         {
-            Bands carried = way.carried * color;
-            fall = falling(there, distance(there.place, lit.place), random);
-            fall.moving = carried * fall.moving;
-            fall.change *= carried.brightness();
-            rest = rest + carried * fall.all + fall.moving * -1;
+            given = giving(there, -way.along, gloss, way.carried * color, way.carried * PI,
+                distance(there.place, lit.place), false, random);
+            rest = rest + given.all + given.moving * -1;
         }
         rest = rest + way.found * PI;
     }
@@ -201,13 +203,13 @@ void main(uint3 id : SV_DispatchThreadID)
     // Where a light just changed, what was found before soon counts for nothing. That news goes from patch to patch, and
     // gets old on the way
     known.count = min(known.count + 1, MEMORY);
-    float trend = 0.98 * fall.change / max(rest.brightness() + fall.moving.brightness(), 1e-9);
+    float trend = 0.98 * given.change / max(rest.brightness() + given.moving.brightness(), 1e-9);
     known.trend += (saturate(trend) - known.trend) * 0.5;
     if (known.trend < 0.001)
         known.trend = 0;
     float share = max(1 / known.count, known.trend);
     known.rest = known.rest + (rest + known.rest * -1) * share;
-    known.moving = known.moving + (fall.moving + known.moving * -1) * max(1 / known.count, 1 / SHORT);
+    known.moving = known.moving + (given.moving + known.moving * -1) * max(1 / known.count, 1 / SHORT);
     if (known.moving.most() < 1e-5)
         known.moving = Bands(0);
     frame->cells.known[cell] = known;
@@ -220,6 +222,9 @@ void main(uint3 id : SV_DispatchThreadID)
     gist.trend = saturate((change + over.brightness() * known.trend)
         / max(max(gist.all.brightness(), change + over.brightness()), 1e-9));
     gist.flags = GIST_READY | (known.split > 0 ? GIST_SPLIT : 0)
-        | (mixed > 0.05 * gist.all.brightness() ? GIST_MIXED : 0);
+        | (mixed > 0.05 * gist.all.brightness() ? GIST_MIXED : 0)
+        | uint(round(saturate(length(aims) / max(straight, 1e-20)) * 65535)) << 16;
+    gist.towards = packDirection(straight > 0 ? aims : lit.normal);
+    gist.unused = 0;
     frame->cells.gists[cell] = gist;
 }

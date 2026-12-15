@@ -9,7 +9,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::say;
-use specter_core::scene::{Blend, Glow, Material, Scene, Texture};
+use specter_core::scene::{Blend, Gloss, Glow, Material, Says, Scene, Texture};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,9 +28,11 @@ pub struct GpuMaterial {
     half: f32,
     /// What the two above have more where the texture's alpha is full.
     tint_by_alpha: [f32; 3],
-    spare: u32,
+    /// How it mirrors, a byte each: how rough, how much it reflects, how rough where it is polished, what says where.
+    gloss: u32,
     glow_by_alpha: [f32; 3],
-    spare_too: u32,
+    /// The texture that says where it is polished, or -1.
+    polish: i32,
 }
 
 /// A texture of the game's, and the layout it is in.
@@ -55,6 +57,15 @@ pub struct Finish {
     pub linear_paint: bool,
     /// It shows what it reflects, and the game has drawn a picture of that.
     pub mirror: bool,
+    /// (with nothing that says it is smoother in places)
+    pub gloss: Gloss,
+}
+
+impl Finish {
+    /// Light that falls on it comes back.
+    pub fn lit(&self) -> bool {
+        (0..3).any(|i| self.tint[i].max(self.tint[i] + self.tint_by_alpha[i]) > 0.0)
+    }
 }
 
 impl Default for Finish {
@@ -69,6 +80,7 @@ impl Default for Finish {
             clamped: [false; 2],
             linear_paint: false,
             mirror: false,
+            gloss: Gloss::default(),
         }
     }
 }
@@ -105,6 +117,20 @@ fn blend_flags(blend: Blend) -> u32 {
     }
 }
 
+/// `gloss` of a material.
+fn pack_gloss(gloss: &Gloss) -> u32 {
+    let byte = |part: f32| (part.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let (polished, by) = gloss.polish.map_or((0.0, 0), |polish| {
+        let by = match polish.by {
+            Says::Alpha => 1,
+            Says::AlphaLess => 2,
+            Says::Color => 3,
+        };
+        (polish.rough, by)
+    });
+    u32::from_le_bytes([byte(gloss.rough), byte(gloss.reflects), byte(polished), by])
+}
+
 /// The number that goes with a way to blend.
 fn strength(blend: Blend) -> f32 {
     match blend {
@@ -138,7 +164,9 @@ impl GpuMaterial {
             flags,
             tint_by_alpha: finish.tint_by_alpha,
             glow_by_alpha: finish.glow_by_alpha,
-            ..GpuMaterial::zeroed()
+            gloss: pack_gloss(&Gloss { polish: None, ..finish.gloss }),
+            polish: -1,
+            half: 0.0,
         }
     }
 }
@@ -205,6 +233,8 @@ pub struct Store {
     /// One that stays inside, and the table of what surfaces of each colour give back.
     pub(crate) within: vk::Sampler,
     pub(crate) surfaces: [Image; 2],
+    /// And that of how much of it comes back as from a mirror.
+    pub(crate) gloss: Image,
     pub(crate) texture_layout: vk::DescriptorSetLayout,
     pub(crate) texture_set: vk::DescriptorSet,
     pub(crate) materials_address: u64,
@@ -251,6 +281,7 @@ impl Store {
                 None,
             )?;
             let surfaces = light::table(&gpu)?;
+            let gloss = light::gloss(&gpu)?;
             let bindings = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
@@ -301,6 +332,7 @@ impl Store {
                 sampler,
                 within,
                 surfaces,
+                gloss,
                 texture_layout,
                 texture_set,
                 materials_address,
@@ -497,7 +529,8 @@ impl Store {
                 half: material.medium.map_or(0.0, |medium| medium.half),
                 tint_by_alpha: glow_by_alpha.map(|glow| -glow),
                 glow_by_alpha,
-                ..GpuMaterial::zeroed()
+                gloss: pack_gloss(&material.gloss),
+                polish: place(material.gloss.polish.map(|polish| polish.texture)),
             })?);
         }
         let part_material = |number: u32| {
@@ -559,7 +592,9 @@ impl Drop for Store {
             device.destroy_sampler(self.sampler, None);
             device.destroy_sampler(self.within, None);
         }
-        std::mem::take(&mut self.surfaces).into_iter().for_each(|image| self.gpu.free_image(image));
+        let surfaces = std::mem::take(&mut self.surfaces);
+        let gloss = std::mem::take(&mut self.gloss);
+        surfaces.into_iter().chain([gloss]).for_each(|image| self.gpu.free_image(image));
         if let Ok(pictures) = self.pictures.get_mut() {
             let images = pictures.drain().filter_map(|(_, made)| made);
             images.for_each(|(_, image)| self.gpu.free_image(image));

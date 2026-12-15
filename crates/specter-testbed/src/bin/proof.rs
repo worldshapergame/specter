@@ -5,9 +5,10 @@
 //! - A lamp over a grey floor: less by the square of the distance.
 //! - The same over a floor in a colour, by the eight wavelengths.
 //! - A sealed room under the open sky at noon: nothing at all gets in.
+//! - Rooms that shine, mirror and have panes in them: as the slow way shows them.
 
 use specter_core::scene::*;
-use specter_render::{Game, Gpu, Options, Renderer, Shot, View};
+use specter_render::{Game, Gpu, Light, Options, Renderer, Shot, View};
 use std::sync::Arc;
 
 const WIDTH: u32 = 480;
@@ -142,6 +143,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mean = mean(furnace.iter().copied());
         say(&format!("white room, {shines}/255 of it shining"), mean, [1.0; 3], within);
     }
+    // Nor does it matter how much of that comes back as from a mirror
+    // (with much of it, what that table is off by adds up)
+    for (reflects, rough, within) in [
+        (0.04, 0.85, 0.01),
+        (0.04, 0.02, 0.01),
+        (0.5, 0.5, 0.01),
+        (0.8, 0.2, 0.02),
+        (0.95, 0.02, 0.01),
+    ] {
+        let mut white = room([255; 3], 128, 6);
+        white.materials[0].gloss = Gloss { reflects, rough, polish: None };
+        let mean = mean(light(&mut renderer, &white, ahead)?.iter().copied());
+        say(&format!("the same, mirroring {reflects}, rough {rough}"), mean, [1.0; 3], within);
+    }
 
     // Looking down from beside the lamp at the spot below it, which is 120 away
     let down = Camera {
@@ -170,6 +185,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dark = light(&mut renderer, &sealed, ahead)?;
     let lit = dark.iter().filter(|pixel| pixel.iter().any(|value| *value != 0.0)).count();
     say(&format!("sealed room, pixels not black: {lit}"), [lit as f32; 3], [0.0; 3], 0.0);
+
+    // Whatever mirrors, beside the slow way
+    let mut slow = Renderer::new(
+        Gpu::new(specter_testbed::device()?)?,
+        Options { light: Light::Truth, model: None, ..Options::from_env() },
+    )?;
+    // (of light that comes over another surface, only for what is straight from a lamp is it known which way it goes on)
+    for (what, reflects, rough, within) in [
+        ("dull room", 0.04, 0.85, 0.02),
+        ("satin room", 0.3, 0.4, 0.02),
+        ("polished room", 0.04, 0.1, 0.02),
+        ("room of mirrors", 0.9, 0.02, 0.02),
+    ] {
+        let mut scene = room([90, 140, 200], 0, 6);
+        scene.materials[0].gloss = Gloss { reflects, rough, polish: None };
+        scene.lamps = vec![Lamp { radius: 4.0, ..lamp(40.0, 14_400.0) }];
+        let found = light(&mut renderer, &scene, ahead)?;
+        let right = light(&mut slow, &scene, ahead)?;
+        say(what, mean(found.iter().copied()), mean(right.iter().copied()), within);
+        // (the worst of 16 by 9 parts of the picture)
+        let part = |pixels: &[[f32; 3]], x: u32, y: u32| {
+            let (wide, high) = (WIDTH / 16, HEIGHT / 9);
+            let spots =
+                (0..high).flat_map(|b| (0..wide).map(move |a| (x * wide + a, y * high + b)));
+            mean(spots.map(|(x, y)| pixels[(y * WIDTH + x) as usize]))[1]
+        };
+        let parts = (0..9).flat_map(|y| (0..16).map(move |x| (x, y)));
+        let off = parts.map(|(x, y)| part(&found, x, y) / part(&right, x, y).max(1e-3) - 1.0);
+        let worst = off.max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
+        println!("      its worst part is {:+.1}% off", worst * 100.0);
+    }
 
     // A lamp goes out, in a room that gives back most of its light: how much is left so many pictures later
     let mut room = room([230; 3], 0, 6);

@@ -1,0 +1,85 @@
+// What mirrors by itself: the sun and lamps in it, and what a ray meets that goes on from there.
+import scene;
+import spectral;
+import random;
+import surface;
+import rays;
+import cells;
+
+// What is less bright than this in a pixel is mostly left out, and counts for more when it is not
+static const float FAINT = 0.02;
+
+struct KnownGlints : Glints
+{
+    Bands shown(Lit lit, Skin skin, inout Random random)
+    {
+        Bands all = Bands(0);
+        float mirrored;
+        float bright = skin.worth(frame->sunTowards, frame->sunRadius) * max(dot(lit.normal, frame->sunTowards), 0)
+            * frame->sun.brightness();
+        float kept = min(bright / FAINT, 1);
+        if (random.next() < kept)
+        {
+            Bands falls = sunOn(lit, skin, random, mirrored);
+            all = falls * (mirrored / kept);
+        }
+        bool moves;
+        Bands falls = lampsFrom(lit, skin, wantCell(lit), true, FAINT, random, moves, mirrored);
+        return all + falls * mirrored;
+    }
+};
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= frame->counts[2].items)
+        return;
+    Seen seen = frame->shines[id.x];
+    uint number = seen.layer >> 8;
+    uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
+    Random random = Random(pixel, frame->number, 7);
+    Lit lit = litAt(seen);
+    Bands clear = unpackBands(seen.clear);
+    float3 view = unpackDirection(seen.view);
+    Skin skin = Skin.of(lit.normal, view, Gloss.unpack(seen.gloss), 0, clear.brightness());
+    Bands found = clear * KnownGlints().shown(lit, skin, random);
+
+    float share;
+    Way way = Way.on(lit, glanced(skin, lit.flat, random.both(), share));
+    way.spread = max(skin.lean, frame->spread);
+    way.carried = clear * share;
+    way.follows = true;
+    Lit there;
+    Bands color;
+    Gloss gloss;
+    bool on = way.next(KnownGlints(), random, there, color, gloss);
+    if (on)
+    {
+        Seen later;
+        later.place = there.place;
+        later.flat = packDirection(there.flat);
+        later.color = pack(way.carried * color * (1 / PI), random.next());
+        later.normal = packDirection(there.normal);
+        later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | LATER_SHARP | number << 8;
+        later.clear = pack(way.carried, random.next());
+        later.view = packDirection(-way.along);
+        later.gloss = gloss.pack();
+        if (any(later.color != 0) || gloss.reflects > 0)
+            frame->later[Count.add(frame->counts + 1)] = later;
+    }
+    light[pixel].rgb += (found + way.found).color();
+
+    // Where what is mirrored seems to be, behind the surface, and was a frame ago
+    if ((seen.layer & SEEN_TURNED) != 0)
+        return;
+    float2 size = float2(frame->size);
+    if (way.met)
+    {
+        float3 now = way.places.now - 2 * dot(way.places.now - lit.place, lit.normal) * lit.normal;
+        float3 before = way.places.before - 2 * dot(way.places.before - lit.place, lit.normal) * lit.normal;
+        mirroredGuide[pixel] = frame->before.find(before, size) - frame->eye.find(now, size);
+    }
+    else
+        mirroredGuide[pixel] = frame->before.findAlong(-view, size) - frame->eye.findAlong(-view, size);
+}

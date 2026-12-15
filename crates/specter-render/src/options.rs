@@ -17,17 +17,19 @@ pub struct Options {
     /// How many pixels are traced for each one shown, across and down. Only a picture that is cleaned can be smaller.
     pub scale: f32,
     pub light: Light,
+    /// Whether each picture is moved by a part of a pixel even if it is not cleaned, for adding many of them up.
+    pub jitter: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { model: Some(Model::Usual), scale: 2.0 / 3.0, light: Light::Live }
+        Options { model: Some(Model::Usual), scale: 2.0 / 3.0, light: Light::Live, jitter: false }
     }
 }
 
 impl Options {
-    /// From `SPECTER_MODEL` (off, d, e or f), `SPECTER_SCALE` (0.33 to 1) and `SPECTER_LIGHT` (truth), for trying things
-    /// out.
+    /// From `SPECTER_MODEL` (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth) and `SPECTER_JITTER`
+    /// (1), for trying things out.
     pub fn from_env() -> Self {
         Self::read(|name| std::env::var(name).ok())
     }
@@ -49,7 +51,13 @@ impl Options {
         };
         // (what is true already is neither cleaned nor made larger)
         let model = model.filter(|_| light == Light::Live);
-        Options { model, scale: scale.map_or(usual.scale, |scale| scale.clamp(0.33, 1.0)), light }
+        let jitter = find("SPECTER_JITTER").is_some_and(|jitter| jitter == "1");
+        Options {
+            model,
+            scale: scale.map_or(usual.scale, |scale| scale.clamp(0.33, 1.0)),
+            light,
+            jitter,
+        }
     }
 
     /// The size of the traced picture for one that is shown.

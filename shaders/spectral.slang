@@ -43,9 +43,9 @@ Bands operator*(Bands a, Bands b) { return Bands(a.low * b.low, a.high * b.high)
 Bands operator*(Bands a, float b) { return Bands(a.low * b, a.high * b); }
 
 // What a surface of each colour gives back of each wavelength. A step is even on the square root of the light.
-[[vk::binding(10, 0)]] Texture3D<float4> surfacesLow;
-[[vk::binding(11, 0)]] Texture3D<float4> surfacesHigh;
-[[vk::binding(12, 0)]] SamplerState within;
+[[vk::binding(11, 0)]] Texture3D<float4> surfacesLow;
+[[vk::binding(12, 0)]] Texture3D<float4> surfacesHigh;
+[[vk::binding(13, 0)]] SamplerState within;
 
 static const float STEPS = 32;
 

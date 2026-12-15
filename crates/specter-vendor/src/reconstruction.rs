@@ -59,6 +59,8 @@ pub struct Inputs {
     pub depth: Image,
     /// From where a thing is seen now to where it was seen a frame ago, in traced pixels, without the jitter.
     pub motion: Image,
+    /// The same of what is seen mirrored in it.
+    pub mirrored: Image,
     pub out: Image,
     /// How far the picture was moved this frame, in traced pixels.
     pub jitter: [f32; 2],
@@ -259,6 +261,6 @@ mod tests {
     fn layouts() {
         assert_eq!(size_of::<Sizes>(), 20);
         assert_eq!(size_of::<Image>(), 32);
-        assert_eq!(size_of::<Inputs>(), 7 * 32 + 16);
+        assert_eq!(size_of::<Inputs>(), 8 * 32 + 16);
     }
 }

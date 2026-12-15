@@ -2,6 +2,7 @@
 import scene;
 import spectral;
 import random;
+import surface;
 import rays;
 import cells;
 
@@ -13,12 +14,20 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(pixel >= frame->size))
         return;
     Seen seen = frame->seen[pixel.y * frame->size.x + pixel.x];
-    if (all(seen.color == 0))
+    if (all(seen.color == 0) && all(seen.clear == 0))
         return;
     Lit lit = litAt(seen);
     uint cell = (seen.layer >> 8) - 1;
     Random random = Random(pixel, frame->number, 4);
+    Bands even = unpackBands(seen.color) * (1 / PI);
+    Bands clear = unpackBands(seen.clear);
+    Skin skin = Skin.of(lit.normal, unpackDirection(seen.view), Gloss.unpack(seen.gloss), even.brightness() * PI,
+        clear.brightness());
+    float mirrored;
+    Bands falls = sunOn(lit, skin, random, mirrored);
+    Bands shows = falls * (even + clear * mirrored);
     bool moves;
-    Bands falls = sunOn(lit, random) + lampsFrom(lit, cell, true, random, moves);
-    light[pixel].rgb += (unpackBands(seen.color) * falls).color() / PI;
+    falls = lampsFrom(lit, skin, cell, true, 0, random, moves, mirrored);
+    shows = shows + falls * (even + clear * mirrored);
+    light[pixel].rgb += shows.color();
 }

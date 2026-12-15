@@ -2,6 +2,7 @@
 import scene;
 import spectral;
 import random;
+import surface;
 
 struct Hit
 {
@@ -60,10 +61,18 @@ Hit trace(float3 from, float3 along, float nearest, uint layers, float spread)
 }
 
 // How much gets through what a shadow ray may have met, and what has no holes for light stops it.
-float lets(Surface s, Material m)
+float lets(Surface s, Material m, float3 along)
 {
+    // What glass and water mirror away does not get through
+    float by = 1;
+    if ((m.flags & (MATERIAL_MEDIUM | MATERIAL_ALPHA)) != 0 && (m.gloss >> 8 & 0xff) != 0)
+    {
+        Gloss gloss = glossAt(m, s, 0.05 * s.texelSpread);
+        float upright = abs(dot(s.normal, along));
+        by = 1 - ((m.flags & MATERIAL_MEDIUM) != 0 ? givenBack(gloss, upright) : givenBackByPane(gloss, upright));
+    }
     if ((m.flags & MATERIAL_MEDIUM) != 0)
-        return 1;
+        return by;
     // (what is only there to shine does not stop light)
     if ((m.flags & MATERIAL_ADD) != 0)
         return 1;
@@ -73,7 +82,7 @@ float lets(Surface s, Material m)
     if ((m.flags & MATERIAL_MULTIPLY) != 0)
         return min(m.cutout * dot(shown.color + shown.glow, float3(0.2126, 0.7152, 0.0722)), 1);
     if ((m.flags & MATERIAL_ALPHA) != 0)
-        return 1 - saturate(shown.alpha);
+        return by * (1 - saturate(shown.alpha));
     return 0;
 }
 
@@ -94,7 +103,7 @@ float passage(float3 from, float3 along, float distance, uint layers)
             continue;
         Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
             query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
-        through *= lets(s, frame->materials[s.material]);
+        through *= lets(s, frame->materials[s.material], along);
         if (through < 0.003)
             query.CommitNonOpaqueTriangleHit();
     }
@@ -122,7 +131,7 @@ float passageOfSky(float3 from, float3 along, uint layers)
             continue;
         Surface s = surfaceAt(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
             query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4());
-        through *= lets(s, frame->materials[s.material]);
+        through *= lets(s, frame->materials[s.material], along);
         if (through < 0.003)
             query.Abort();
     }
@@ -169,19 +178,35 @@ struct Lit
     }
 };
 
-Lit litAt(Seen seen)
+Lit litAt(float3 place, uint flat, uint normal, uint layer)
 {
     Lit lit;
-    lit.place = seen.place;
-    lit.flat = unpackDirection(seen.flat);
-    lit.normal = unpackDirection(seen.normal);
-    lit.far = (seen.layer & LAYER_FAR) != 0;
+    lit.place = place;
+    lit.flat = unpackDirection(flat);
+    lit.normal = unpackDirection(normal);
+    lit.far = (layer & LAYER_FAR) != 0;
     return lit;
 }
 
-// The sun's light on a surface.
-Bands sunOn(Lit lit, inout Random random)
+Lit litAt(Seen seen)
 {
+    return litAt(seen.place, seen.flat, seen.normal, seen.layer);
+}
+
+// Which way light goes on that came along a way to a surface that gives it back as from a mirror, for each that comes
+// evenly from all around; and how much of it does.
+float3 glanced(Skin skin, float3 flat, float2 random, out float share)
+{
+    float3 along = skin.glance(random, share);
+    // (a normal between corners may lean so far that this goes into the surface)
+    float into = dot(along, flat);
+    return into < 0 ? normalize(along - (2 * into - 1e-3) * flat) : along;
+}
+
+// The sun's light on a surface. `mirrored`: how bright that is for each of it, as from a mirror.
+Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored)
+{
+    mirrored = skin.mirrors(frame->sunTowards, frame->sunRadius);
     float3 along = normalize(frame->sunTowards
         + mul(float3(onDisc(random.both()) * frame->sunRadius, 0), around(frame->sunTowards)));
     float upright = dot(along, lit.normal);
@@ -231,8 +256,9 @@ Arriving arriving(Lit lit, Lamp lamp, float3 place)
 static const float OWN_LIGHT = 48;
 
 // All lamps' light on a surface: one of them, picked by how much it would bring, for all.
-Bands lampsOn(Lit lit, inout Random random)
+Bands lampsOn(Lit lit, Skin skin, inout Random random, out float mirrored)
 {
+    mirrored = 0;
     float sum = 0;
     Arriving picked = {};
     float picks = 0;
@@ -243,12 +269,19 @@ Bands lampsOn(Lit lit, inout Random random)
         Lamp lamp = frame->lamps[i];
         Arriving a = arriving(lit, lamp, lamp.place + at * lamp.radius);
         float much = (lamp.far != 0) == lit.far ? a.light.brightness() : 0;
+        if (much <= 0)
+            continue;
+        float3 way = lamp.place - lit.place;
+        float away = length(way);
+        float wide = lamp.radius / max(away, lamp.radius);
+        much *= skin.worth(way / max(away, 1e-3), wide);
         sum += much;
         if (much > 0 && random.next() * sum < much)
         {
             picked = a;
             picks = much;
             which = i;
+            mirrored = skin.mirrors(way / max(away, 1e-3), wide);
         }
     }
     if (picks <= 0)
@@ -271,6 +304,29 @@ Bands skyBands(float3 along)
     return lightBands(skyAt(along) * fit);
 }
 
+// The sun and lamps as they show in what mirrors by itself, where a ray comes by.
+interface Glints
+{
+    // How bright, for each that is carried from there
+    Bands shown(Lit lit, Skin skin, inout Random random);
+};
+
+struct NoGlints : Glints
+{
+    Bands shown(Lit lit, Skin skin, inout Random random) { return Bands(0); }
+};
+
+struct AllGlints : Glints
+{
+    Bands shown(Lit lit, Skin skin, inout Random random)
+    {
+        float sun, lamps;
+        Bands a = sunOn(lit, skin, random, sun);
+        Bands b = lampsOn(lit, skin, random, lamps);
+        return a * sun + b * lamps;
+    }
+};
+
 // A ray on its way through the scene, against the light's.
 struct Way
 {
@@ -281,12 +337,66 @@ struct Way
     uint own;      // LAYER_OWN, once the ray does not come straight from the eye
     Bands carried; // how much of what comes from further on gets back to its start
     Bands found;   // and what light already has been found
+    bool follows;  // it is kept where the first thing it met is, and was
+    bool met;
+    Places places;
+
+    // Along a way that light came from to a surface, against it.
+    static Way on(Lit lit, float3 along)
+    {
+        Way way;
+        way.from = lit.start();
+        way.along = along;
+        way.spread = 0.2;
+        way.layers = lit.far ? LAYER_FAR : LAYER_WORLD | LAYER_OPENING;
+        way.own = LAYER_OWN;
+        way.carried = Bands(1);
+        way.found = Bands(0);
+        way.follows = false;
+        way.met = false;
+        way.places = {};
+        return way;
+    }
+
+    [mutating]
+    void meet(Hit hit)
+    {
+        if (follows && !met)
+            places = hit.places();
+        met = true;
+    }
+
+    // Whether it is mirrored by a surface that does so by itself. If so it goes on from there, unless it `ends`.
+    [mutating]
+    bool mirrors<G : Glints>(Lit here, Gloss gloss, bool pane, G glints, inout Random random, out bool ends)
+    {
+        ends = false;
+        if (gloss.reflects <= 0 || gloss.rough >= POLISHED)
+            return false;
+        Skin skin = Skin.of(here.normal, -along, gloss, 0, carried.brightness());
+        found = found + carried * glints.shown(here, skin, random);
+        float part = pane ? givenBackByPane(gloss, skin.upright) : givenBack(gloss, skin.upright);
+        if (random.next() >= part)
+            return false;
+        float share;
+        along = glanced(skin, here.flat, random.both(), share);
+        carried = carried * (share / givenBack(gloss, skin.upright));
+        from = here.start();
+        spread = max(spread, skin.lean);
+        own = LAYER_OWN;
+        // However many mirror it, chance ends it, and the sooner the less is left
+        float left = min(carried.most(), 0.98);
+        ends = random.next() >= left;
+        carried = carried * (1 / max(left, 1e-6));
+        return true;
+    }
 
     // Goes on to the next surface that light falls on, and gathers what shines on the way. False: there is none.
     [mutating]
-    bool next(inout Random random, out Lit lit, out Bands color)
+    bool next<G : Glints>(G glints, inout Random random, out Lit lit, out Bands color, out Gloss gloss)
     {
         lit = {};
+        gloss = {};
         color = Bands(0);
         float nearest = 0;
         // The water it is in: its surface, where it gets stuck, and its colour
@@ -331,6 +441,15 @@ struct Way
             if ((m.flags & MATERIAL_MEDIUM) != 0)
             {
                 bool leaves = (m.flags & MATERIAL_LEAVING) != 0;
+                bool ends = false;
+                if (!leaves && mirrors(here, glossAt(m, s, 0), false, glints, random, ends))
+                {
+                    meet(hit);
+                    if (ends)
+                        return false;
+                    nearest = 0;
+                    continue;
+                }
                 water = here;
                 if (leaves)
                 {
@@ -348,9 +467,11 @@ struct Way
                 stuck = leaves ? -1 : hit.distance + depth;
                 continue;
             }
-            Shown shown = shownAt(m, s, footprint(s, along, hit.distance, spread));
+            float wide = footprint(s, along, hit.distance, spread);
+            Shown shown = shownAt(m, s, wide);
             if ((m.flags & MATERIAL_MIRROR) != 0)
             {
+                meet(hit);
                 from = outOf(here.place, s.flat);
                 along = reflect(along, s.flat);
                 nearest = 0;
@@ -367,15 +488,32 @@ struct Way
                 carried = carried * surfaceBands(min(m.cutout * (shown.color + shown.glow), 1));
                 continue;
             }
+            Gloss polish = glossAt(m, s, wide);
+            bool ends;
+            if (mirrors(here, polish, (m.flags & MATERIAL_ALPHA) != 0, glints, random, ends))
+            {
+                meet(hit);
+                if (ends)
+                    return false;
+                nearest = 0;
+                continue;
+            }
             float alpha = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
             float share = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : alpha;
             if (any(shown.glow > 0))
-                found = found + carried * lightBands(shown.glow) * share;
+            {
+                // (it comes from under what mirrors)
+                float through = polish.rough < POLISHED ? 1 : 1 - givenBack(polish, max(dot(s.normal, -along), 0.002));
+                found = found + carried * lightBands(shown.glow) * (share * through);
+            }
             if ((m.flags & MATERIAL_ADD) != 0)
                 continue;
             if (alpha < 1 && random.next() >= alpha)
                 continue;
+            meet(hit);
             lit = here;
+            if (polish.rough >= POLISHED)
+                gloss = polish;
             color = surfaceBands(shown.color * (share / max(alpha, 1e-3)));
             return true;
         }
