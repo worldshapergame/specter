@@ -133,8 +133,10 @@ float reach(Lit lit, Skin skin, Lamp* lamp)
     if (lamp.throws != 0)
     {
         float ahead = dot(-along, lamp.along);
-        float2 at = float2(dot(along, lamp.right), dot(along, lamp.up)) / max(ahead, 1e-4);
-        strength *= ahead > 0 && all(abs(at) < 1) ? 1 : 0;
+        float2 at = float2(dot(-along, lamp.right), dot(along, lamp.up)) / max(ahead, 1e-4);
+        // (dark parts of the picture matter little, but are not left out)
+        strength *= ahead > 0 && all(abs(at) < 1) ? 0.01 + dot(textures[NonUniformResourceIndex(lamp.picture)]
+            .SampleLevel(smooth, at * 0.5 + 0.5, 0).rgb, float3(0.2126, 0.7152, 0.0722)) : 0;
     }
     return strength > 0 ? strength * skin.worth(along, lamp.radius * rsqrt(square)) : 0;
 }
@@ -155,12 +157,7 @@ Bands lampOn(Lit lit, uint which, inout Random random, out float through)
     through = 0;
     if (a.light.most() <= 0)
         return Bands(0);
-    uint layers = lit.layers();
-    // (a light at the player's own head does not stand in that head's shadow)
-    float3 apart = lamp.place - frame->eye.position;
-    if (lamp.throws != 0 && dot(apart, apart) < OWN_LIGHT * OWN_LIGHT)
-        layers &= ~LAYER_OWN;
-    through = passage(lit.start(), a.along, max(a.distance - lamp.holder, 0), layers);
+    through = passage(lit.start(), a.along, max(a.distance - lamp.holder, 0), lit.layers());
     return a.light * through;
 }
 

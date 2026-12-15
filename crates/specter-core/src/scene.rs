@@ -196,6 +196,22 @@ pub struct Lamp {
     pub beam: Beam,
     /// It lights the far surroundings, and nothing else.
     pub far: bool,
+    /// The viewer holds it out in front of them, there or as far towards there as there is room.
+    pub carried: bool,
+}
+
+impl Lamp {
+    /// None: a place in a list where there is no lamp now.
+    pub const DARK: Lamp = Lamp {
+        position: [0.0; 3],
+        strength: [0.0; 3],
+        radius: 1.0,
+        holder: HOLDER,
+        style: 0,
+        beam: Beam::AllRound,
+        far: false,
+        carried: false,
+    };
 }
 
 /// As far as the things go that lamps usually stand in.

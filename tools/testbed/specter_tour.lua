@@ -1,5 +1,6 @@
 -- The test tour. tools/testbed/tour.py puts this in the GMod test copy's lua/autorun and writes data/specter/tour.json;
 -- without that file it does nothing. At each stop it waits for the picture to settle, saves it, and times frames.
+-- A stop with `play` is seen through the player's own eyes, hands and panels included, and `press` holds keys down there.
 local PLAN = "specter/tour.json"
 if not file.Exists(PLAN, "DATA") then return end
 local plan = util.JSONToTable(file.Read(PLAN, "DATA"))
@@ -69,10 +70,21 @@ if SERVER then
         ply:SetMoveType(MOVETYPE_NOCLIP)
         ply:SetNoTarget(true)
         ply:SetVelocity(-ply:GetVelocity())
+        -- So near to what is ahead
+        if s.near then
+            local ahead = util.TraceLine({ start = pos, endpos = pos + ang:Forward() * 4096, filter = ply })
+            pos = ahead.HitPos - ang:Forward() * s.near
+        end
         ply:SetPos(pos - Vector(0, 0, 64))
         ply:SetEyeAngles(ang)
         ply:StripWeapons()
-        if s.weapon then ply:Give(s.weapon) end
+        if s.weapon then
+            local weapon = ply:Give(s.weapon)
+            if IsValid(weapon) then
+                if weapon:GetPrimaryAmmoType() >= 0 then ply:GiveAmmo(9999, weapon:GetPrimaryAmmoType(), true) end
+                ply:SelectWeapon(s.weapon)
+            end
+        end
         if ply:FlashlightIsOn() ~= (s.flashlight or false) then ply:Flashlight(s.flashlight or false) end
         -- Switches of the map's own, such as { "ColourRoomLights", "TurnOn" }
         for _, switch in ipairs(s.switches or {}) do
@@ -141,14 +153,24 @@ local function go(n)
 end
 
 hook.Add("CalcView", "specter_tour", function()
-    if stop > 0 and plan.stops[stop] then
+    if stop > 0 and plan.stops[stop] and not plan.stops[stop].play then
         -- A stop that turns ends where it would stand
         local left = plan.settle + plan.frames + 1 - (frame + 1)
         local turned = Angle(angles.p, angles.y - (plan.stops[stop].turn or 0) * left, 0)
         return { origin = origin, angles = turned, fov = plan.fov or 90, drawviewer = false }
     end
 end)
-hook.Add("HUDShouldDraw", "specter_tour", function() return false end)
+hook.Add("HUDShouldDraw", "specter_tour", function()
+    local s = plan.stops[stop]
+    if not (s and s.play) then return false end
+end)
+hook.Add("CreateMove", "specter_tour", function(cmd)
+    local s = plan.stops[stop]
+    if not (s and s.play) then return end
+    cmd:SetViewAngles(angles)
+    -- (a key that is down already when a weapon comes to hand does nothing)
+    if frame > 30 then cmd:SetButtons(bit.bor(cmd:GetButtons(), s.press or 0)) end
+end)
 
 -- The sandbox's hints would lie over the pictures
 hook.Add("InitPostEntity", "specter_tour_hints", function()
@@ -179,7 +201,15 @@ hook.Add("PostRender", "specter_tour", function()
         file.Write(out .. s.name .. ".png", render.Capture({
             format = "png", x = 0, y = 0, w = ScrW(), h = ScrH(), alpha = false,
         }))
-        go(stop + 1)
+        if not s.film then go(stop + 1) end
+    elseif frame > plan.settle + plan.frames + 1 then
+        -- And as many pictures more, one after the other
+        local s = plan.stops[stop]
+        local number = frame - plan.settle - plan.frames - 1
+        file.Write(string.format("%s%s_%02d.png", out, s.name, number), render.Capture({
+            format = "png", x = 0, y = 0, w = ScrW(), h = ScrH(), alpha = false,
+        }))
+        if number >= s.film then go(stop + 1) end
     end
     last = now
 end)

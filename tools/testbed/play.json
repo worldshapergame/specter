@@ -1,0 +1,110 @@
+{
+ "wait": 6,
+ "settle": 150,
+ "frames": 64,
+ "fov": 90,
+ "things": [
+  {
+   "kind": "prop",
+   "model": "models/props_c17/oildrum001.mdl",
+   "pos": [
+    880,
+    131,
+    -60
+   ]
+  }
+ ],
+ "stops": [
+  {
+   "name": "grab",
+   "pos": [
+    1010,
+    131,
+    -79
+   ],
+   "ang": [
+    16,
+    180
+   ],
+   "play": true,
+   "weapon": "weapon_physgun",
+   "press": 1,
+   "film": 4
+  },
+  {
+   "name": "fire",
+   "pos": [
+    -2600,
+    -1700,
+    -300
+   ],
+   "ang": [
+    0,
+    40
+   ],
+   "play": true,
+   "weapon": "weapon_smg1",
+   "press": 1,
+   "film": 24
+  },
+  {
+   "name": "wall100",
+   "pos": [
+    -2600,
+    -1700,
+    -290
+   ],
+   "ang": [
+    0,
+    85
+   ],
+   "play": true,
+   "flashlight": true,
+   "near": 100
+  },
+  {
+   "name": "wall40",
+   "pos": [
+    -2600,
+    -1700,
+    -290
+   ],
+   "ang": [
+    0,
+    85
+   ],
+   "play": true,
+   "flashlight": true,
+   "near": 40
+  },
+  {
+   "name": "wall20",
+   "pos": [
+    -2600,
+    -1700,
+    -290
+   ],
+   "ang": [
+    0,
+    85
+   ],
+   "play": true,
+   "flashlight": true,
+   "near": 20
+  },
+  {
+   "name": "feet",
+   "pos": [
+    -2600,
+    -1700,
+    -290
+   ],
+   "ang": [
+    62,
+    85
+   ],
+   "play": true,
+   "flashlight": true
+  }
+ ]
+}

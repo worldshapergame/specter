@@ -55,6 +55,21 @@ pub fn camera(rows: &[[f32; 4]; 4]) -> Option<Camera> {
     Some(Camera { position, forward, right, up, tangent: [width, height] })
 }
 
+/// Whether what is drawn with this matrix is given as the eye sees it already: how far to the right, up and away from it,
+/// as games make the cards of their smoke and sparks. All that is left for the matrix to do is the perspective.
+pub fn in_eye(rows: &[[f32; 4]; 4]) -> bool {
+    let nothing = |row: usize, at: usize| {
+        let most = rows[row].iter().fold(0.0_f32, |most, v| most.max(v.abs()));
+        rows[row][at].abs() <= most * 1e-6
+    };
+    let depth = rows[3][2];
+    depth.is_finite()
+        && depth != 0.0
+        && [(0, 1), (0, 3), (1, 0), (1, 3), (3, 0), (3, 1), (3, 3)]
+            .into_iter()
+            .all(|(row, at)| nothing(row, at))
+}
+
 /// Whether `other` sees what `camera` would see in a mirror, wherever that stands.
 pub fn mirrored(camera: &Camera, other: &Camera) -> bool {
     let apart = sum(camera.position, scaled(other.position, -1.0));
@@ -103,6 +118,18 @@ mod tests {
         assert!(near(&back.position, &eye.position, 0.01), "{back:?}");
         assert!(near(&back.forward, &eye.forward, 1e-5) && near(&back.right, &eye.right, 1e-5));
         assert!(near(&back.up, &eye.up, 1e-5) && near(&back.tangent, &eye.tangent, 1e-4));
+        assert!(!in_eye(&rows));
+        // Straight from the eye, also with the picture moved by half a pixel
+        let own = Camera {
+            position: [0.0; 3],
+            forward: [0.0, 0.0, -1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            ..eye
+        };
+        let mut bare = matrix(&own, 7.0, 30000.0);
+        bare[0][2] += 1.0 / 1366.0;
+        assert!(in_eye(&bare));
         // The picture moved by half a pixel, and everything twice as large: the same camera
         let w = rows[3];
         rows[0].iter_mut().zip(w).for_each(|(x, w)| *x += w / 1366.0);

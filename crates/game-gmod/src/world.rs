@@ -223,7 +223,7 @@ fn lamp(from: &bsp::Lamp) -> Option<Lamp> {
         holder: HOLDER,
         style,
         beam,
-        far: false,
+        ..Lamp::DARK
     })
 }
 

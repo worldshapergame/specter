@@ -34,6 +34,8 @@ pub struct GpuLamp {
     usual: f32,
     /// By how much that was another a few frames ago.
     fading: f32,
+    /// Not 0: the viewer holds it, and it only gets as far from them as there is room.
+    carried: u32,
 }
 
 impl GpuLamp {
@@ -44,6 +46,7 @@ impl GpuLamp {
             radius: lamp.radius.max(0.01),
             strength: spectral::light(lamp.strength),
             far: lamp.far.into(),
+            carried: lamp.carried.into(),
             holder: lamp.holder,
             bright: spectral::brightness(lamp.strength),
             usual: spectral::brightness(lamp.strength),
@@ -60,12 +63,14 @@ impl GpuLamp {
                     let square = side.iter().map(|part| part * part).sum::<f32>().max(1e-12);
                     side.map(|part| part / square)
                 };
-                let picture = picture.map_or(-1, |number| number as i32);
-                all =
-                    GpuLamp { along, right: over(right), up: over(up), picture, throws: 1, ..all };
-                if picture < 0 {
-                    all = all.dimmed(0.0);
-                }
+                let (right, up) = (over(right), over(up));
+                all = match picture {
+                    Some(number) => {
+                        GpuLamp { along, right, up, picture: number as i32, throws: 1, ..all }
+                    }
+                    // (as long as it throws nothing, no kernel may look for what that is)
+                    None => all.dimmed(0.0),
+                };
             }
         }
         all

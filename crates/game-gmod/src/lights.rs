@@ -164,7 +164,7 @@ unsafe fn thrown(state: &Flashlight) -> Option<(Lamp, String)> {
             up: up.map(|part| part * down),
             picture: None,
         },
-        far: false,
+        ..Lamp::DARK
     };
     Some((lamp, picture))
 }
@@ -216,21 +216,12 @@ fn picture(root: &Path, name: &str) -> Option<Arc<Texture>> {
 
 /// The projectors and flares there are now. Each keeps its place in the list.
 pub fn lamps(root: &Path, into: &mut Vec<Lamp>) {
-    const DARK: Lamp = Lamp {
-        position: [0.0; 3],
-        strength: [0.0; 3],
-        radius: 1.0,
-        holder: HOLDER,
-        style: 0,
-        beam: Beam::AllRound,
-        far: false,
-    };
     let first = into.len();
-    into.resize(first + FLARES, DARK);
+    into.resize(first + FLARES, Lamp::DARK);
     flares(&mut into[first..]);
     let Ok(thrown) = THROWN.lock() else { return };
     into.extend(thrown.iter().map(|place| {
-        let Some(thrown) = place else { return DARK };
+        let Some(thrown) = place else { return Lamp::DARK };
         let mut lamp = thrown.lamp.clone();
         if let Beam::Picture { picture: shown, .. } = &mut lamp.beam {
             *shown = picture(root, &thrown.picture);
@@ -287,7 +278,7 @@ fn lamp(flare: &Flare) -> Lamp {
         holder: HOLDER,
         style: u32::try_from(flare.style).unwrap_or(0),
         beam,
-        far: false,
+        ..Lamp::DARK
     }
 }
 

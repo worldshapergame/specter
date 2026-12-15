@@ -1,8 +1,8 @@
 //! Takes from the game's draws what is not in the still scene: whatever moves, and whatever nobody knew of.
 
 use crate::com::{ADD_REF, Com, Unary};
-use crate::dxvk;
 use crate::shader::{Alpha, Code, Look, Matrices, Meaning, Share, layer, look};
+use crate::{dxvk, trace};
 use specter_core::game::{Constants, Drawing};
 use specter_core::known::{Corner, Known};
 use specter_core::scene::{Blend, Camera, Gloss, Layer, Transform};
@@ -122,7 +122,8 @@ impl Seen {
 /// All that was caught for one picture, in the order DXVK has it.
 #[derive(Default)]
 pub struct Haul {
-    cameras: Vec<Camera>,
+    /// Each with whether what it saw was given as the eye sees it already.
+    cameras: Vec<(Camera, bool)>,
     caught: Vec<Caught>,
     /// One more texture comes after them all: the sky.
     sky: bool,
@@ -144,9 +145,21 @@ impl Haul {
         };
         (captured.len() == self.caught.len() + usize::from(self.sky)).then(|| {
             let (mut now, mut lasting) = (Vec::new(), Vec::new());
+            let mut last = *world;
+            // What is in the eye's own space is seen from wherever the eye was just before
+            let cameras: Vec<Camera> = self
+                .cameras
+                .iter()
+                .map(|(camera, in_eye)| {
+                    if !in_eye {
+                        last = *camera;
+                    }
+                    last
+                })
+                .collect();
             for (caught, captured) in self.caught.iter().zip(captured) {
                 const FOUR_BYTES: u32 = 5;
-                let camera = self.cameras[caught.camera];
+                let camera = cameras[caught.camera];
                 let mut captured = *captured;
                 if self.folded_normals && captured.normal_type == FOUR_BYTES {
                     captured.normal_type = FOLDED;
@@ -612,7 +625,7 @@ impl Catcher {
         let matrix = self.matrix();
         if self.matrix != matrix || self.haul.cameras.is_empty() {
             let Some(camera) = view::camera(&matrix) else { return Ok(false) };
-            self.haul.cameras.push(camera);
+            self.haul.cameras.push((camera, view::in_eye(&matrix)));
             self.matrix = matrix;
         }
         // Once more over the same triangles is the game's way of adding light
@@ -649,7 +662,7 @@ impl Catcher {
             _ => Gloss::default(),
         };
         if let Some(shader) = self.shaders.get(&self.pixel_shader)
-            && let Some(camera) = self.haul.cameras.last()
+            && let Some((camera, _)) = self.haul.cameras.last()
         {
             let mut shown = shader.code.textures().iter().filter_map(|at| textures.bound.get(*at));
             finish.mirror = shown.any(|texture| textures.mirror(*texture, camera));
@@ -674,6 +687,7 @@ impl Catcher {
             names: self.names(call, corners, texture),
             place: std::array::from_fn(|row| place[row][3]),
         };
+        trace::note(|| format!("as {blend:?}, {finish:?}, painted by {:#x}", wanted.paint));
         self.haul.caught.push(caught);
         if let Some(over) = over.filter(|over| bound(over.texture) != 0) {
             wanted.textures[0] = bound(over.texture) as *mut c_void;

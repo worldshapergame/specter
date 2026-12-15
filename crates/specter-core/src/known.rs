@@ -22,6 +22,7 @@ const NEAR_TURN: f32 = 0.002;
 pub struct Known {
     corners: Vec<(u64, [f32; 2])>,
     places: Vec<(u64, Transform)>,
+    pub units_per_meter: f32,
 }
 
 fn cell(at: [i64; 3]) -> u64 {
@@ -55,7 +56,7 @@ fn unmoved(place: &Transform) -> bool {
 
 impl Known {
     pub fn of(scene: &Scene) -> Self {
-        let mut known = Known::default();
+        let mut known = Known { units_per_meter: scene.units_per_meter, ..Known::default() };
         for instance in &scene.instances {
             let Some(mesh) = scene.meshes.get(instance.mesh as usize) else { continue };
             let mut place = instance.transform;

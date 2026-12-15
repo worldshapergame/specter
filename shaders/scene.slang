@@ -101,6 +101,7 @@ struct Lamp
     float bright;   // how bright an eye finds its strength
     float usual;    // and that of a lamp that comes and goes, while it is there
     float fading;   // by how much that was another a few frames ago
+    uint carried;   // not 0: the viewer holds it, and it only gets as far from them as there is room
 };
 
 // A place on a patch of the scene, where its light is looked at.
@@ -195,7 +196,10 @@ struct State
 {
     float skyMean; // the brightness of what the picture of the sky sends down
     uint2 used;    // how many patches were asked for, in frames of even and of odd number
+    float held[HANDS]; // how far from the eye the lamps are that the viewer holds
 };
+
+static const uint HANDS = 8;
 
 struct Frame
 {

@@ -252,9 +252,6 @@ Arriving arriving(Lit lit, Lamp lamp, float3 place)
     return a;
 }
 
-// A lamp this near the eye is taken to be the player's own.
-static const float OWN_LIGHT = 48;
-
 // All lamps' light on a surface: one of them, picked by how much it would bring, for all.
 Bands lampsOn(Lit lit, Skin skin, inout Random random, out float mirrored)
 {
@@ -287,12 +284,7 @@ Bands lampsOn(Lit lit, Skin skin, inout Random random, out float mirrored)
     if (picks <= 0)
         return Bands(0);
     Lamp lamp = frame->lamps[which];
-    uint layers = lit.layers();
-    // (a light at the player's own head does not stand in that head's shadow)
-    float3 apart = lamp.place - frame->eye.position;
-    if (lamp.throws != 0 && dot(apart, apart) < OWN_LIGHT * OWN_LIGHT)
-        layers &= ~LAYER_OWN;
-    float through = passage(lit.start(), picked.along, max(picked.distance - lamp.holder, 0), layers);
+    float through = passage(lit.start(), picked.along, max(picked.distance - lamp.holder, 0), lit.layers());
     return picked.light * (through * sum / picks);
 }
 

@@ -8,6 +8,7 @@ first, so the same tour shows the plain game. Ray Reconstruction is there where 
 the game, so they are saved before the run and put back after it.
 """
 import argparse
+import atexit
 import json
 import os
 import pathlib
@@ -24,6 +25,8 @@ PLACE = GAME / "bin/win64"
 OURS = {"d3d9.dll": ROOT / "target/release/d3d9.dll", "specter_dxvk.dll": ROOT / "build/dxvk/specter_dxvk.dll"}
 NVIDIA = "nvngx_dlssd.dll"
 LOGS = ["bin/win64/specter.log", "bin/win64/gmod_win64_d3d9.log", "garrysmod/console.log"]
+# What Specter's log says once the card no longer answers: the game stands still from then on
+LOST = "the card does not finish"
 SETTINGS = r"HKCU\Software\Valve\Source\garrysmod\Settings"
 
 
@@ -96,10 +99,13 @@ def main():
     width, height = args.size.split("x")
     saved = out / "video-settings.reg"
     subprocess.run(["reg", "export", SETTINGS, str(saved), "/y"], check=True, capture_output=True)
+    # (however this ends)
+    atexit.register(subprocess.run, ["reg", "import", str(saved)], capture_output=True)
     command = [str(GAME / "gmod_win64.exe"), "-game", "garrysmod", "-insecure", "-noworkshop", "-novid", "-condebug",
                "-windowed", "-noborder", "-w", width, "-h", height, "+volume", "0", "+fps_max", "0", "+mat_vsync", "0",
                "+engine_no_focus_sleep", "0", "+cl_showhints", "0", "+sv_cheats", "1", "+maxplayers", "1", *args.extra, "+map", args.map]
     start = time.time()
+    log = GAME / LOGS[0]
     game = subprocess.Popen(command, cwd=GAME, env={**os.environ, "SPECTER_TIMES": "1"})
     done = data / "out" / "done.txt"
     verdict = "timeout"
@@ -110,6 +116,10 @@ def main():
         if game.poll() is not None:
             verdict = f"the game ended early (code {game.returncode & 0xffffffff:#x})"
             break
+        if log.exists() and LOST in log.read_text(encoding="utf-8", errors="replace"):
+            verdict = "the card was lost"
+            game.kill()
+            break
         time.sleep(0.5)
     if game.poll() is None:
         subprocess.run(["taskkill", "/pid", str(game.pid)], capture_output=True)  # asks its window to close
@@ -118,7 +128,6 @@ def main():
         except subprocess.TimeoutExpired:
             game.kill()
             game.wait()
-    subprocess.run(["reg", "import", str(saved)], capture_output=True)
     if (data / "out").exists():
         shutil.copytree(data / "out", out, dirs_exist_ok=True)
     for log in [GAME / log for log in LOGS] + list(PLACE.glob("trace-*")):

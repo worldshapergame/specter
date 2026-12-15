@@ -5,6 +5,7 @@ use crate::com::{self, ADD_REF, Com, Guid, QUERY_INTERFACE, SURFACE_GET_DESC, Un
 use crate::sky::Sky;
 use crate::{dxvk, trace};
 use ash::vk;
+use specter_core::carried::Carried;
 use specter_core::game::{Drawing, Game};
 use specter_core::known::Known;
 use specter_core::say;
@@ -84,10 +85,15 @@ pub struct Live {
     copies: Vec<usize>,
     /// Surfaces this frame's picture was copied to straight from the back buffer, and how.
     straight: Vec<(usize, Stretch)>,
+    /// The copies there were when the game wiped a picture of the world, and whether one was drawn back since.
+    wiped: Option<(Vec<usize>, bool)>,
+    /// This game wipes what it copied to draw the world itself after it, not to bring the copy back.
+    starts_over: bool,
     /// The world was drawn with this, and Specter's picture of it is not down yet.
     world: Option<[[f32; 4]; 4]>,
     /// The picture is down; what follows is drawn over it.
     down: bool,
+    carried: Carried,
     surface: Option<Com>,
     frame: u64,
     /// After how many frames the log says what they took.
@@ -224,8 +230,11 @@ impl Live {
             textures: Textures::default(),
             copies: Vec::new(),
             straight: Vec::new(),
+            wiped: None,
+            starts_over: false,
             world: None,
             down: false,
+            carried: Carried::default(),
             surface: None,
             frame: 0,
             tell_every: if std::env::var_os("SPECTER_TIMES").is_some() { 64 } else { 2048 },
@@ -296,6 +305,7 @@ impl Live {
         self.world = None;
         self.copies.clear();
         self.straight.clear();
+        self.wiped = None;
         self.textures = Textures::default();
         self.catcher.reset();
     }
@@ -431,6 +441,31 @@ impl Live {
         }
     }
 
+    /// The game is about to wipe all colours of what it draws to. A picture of the world it has a copy of is to come back
+    /// from there: between the two it draws an effect, such as the glow around a thing that is held. So the picture has
+    /// to be whole by now, and in the copies too.
+    pub fn wipe(&mut self) {
+        if self.target != self.back || !self.whole || self.down || self.world.is_none() {
+            return;
+        }
+        if self.straight.is_empty() {
+            return;
+        }
+        self.wiped = Some((self.copies.clone(), false));
+        if self.starts_over {
+            self.catcher.forget();
+            self.world = None;
+            return;
+        }
+        self.put_down();
+        if self.down && self.on {
+            for (to, how) in &self.straight {
+                // SAFETY: the same copies the game made this frame, between the same live surfaces.
+                unsafe { self.stretch(self.back, *to, *how) };
+            }
+        }
+    }
+
     /// # Safety
     /// Both are live surfaces of the device's, and the copy is one Direct3D 9 allows.
     unsafe fn stretch(&self, from: usize, to: usize, how: Stretch) -> i32 {
@@ -477,6 +512,9 @@ impl Live {
         }
         let matrix = self.catcher.matrix();
         if matrix[3][..3] == [0.0; 3] {
+            if let Some((copies, back)) = &mut self.wiped {
+                *back |= self.textures.bound.iter().any(|at| *at != 0 && copies.contains(at));
+            }
             if !from_copy && !self.down {
                 // The first flat thing after the world that is not made of the picture itself: the game's panels begin
                 self.put_down();
@@ -486,7 +524,7 @@ impl Live {
         if !self.whole || self.down {
             return false;
         }
-        if !self.in_front {
+        if !self.in_front && !view::in_eye(&matrix) {
             self.world = Some(matrix);
         }
         if let Some(call) = call
@@ -531,8 +569,11 @@ impl Live {
     /// The game shows its frame.
     pub fn present(&mut self) {
         const LOOK_EVERY: u64 = 16;
-        if self.target == self.back {
+        if self.target == self.back && !self.down {
             self.put_down();
+        }
+        if let Some((_, back)) = self.wiped.take() {
+            self.starts_over = !back;
         }
         self.world = None;
         self.down = false;
@@ -651,6 +692,8 @@ impl Live {
                 game.lamps(&mut lamps);
                 game.flickers(&mut flickers);
             }
+            let meter = self.known.as_ref().map_or(1.0, |known| known.units_per_meter);
+            self.carried.mark(&shot.camera, meter, &mut lamps);
             let shared = self.shared.clone();
             let job = Job { shared, shot, target: (width, height), haul, lamps, flickers };
             let job = Box::into_raw(Box::new(job));

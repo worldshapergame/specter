@@ -74,9 +74,7 @@ fn lamp(height: f32, strength: f32) -> Lamp {
         strength: [strength; 3],
         radius: 0.01,
         holder: 0.0,
-        style: 0,
-        beam: Beam::AllRound,
-        far: false,
+        ..Lamp::DARK
     }
 }
 

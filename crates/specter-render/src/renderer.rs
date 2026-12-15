@@ -230,6 +230,7 @@ pub struct Renderer {
     layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
     sky: Kernel,
+    hand: Kernel,
     primary: Kernel,
     bounce: Kernel,
     keep: Kernel,
@@ -323,6 +324,8 @@ impl Renderer {
             )?;
             let sky = include_bytes!(concat!(env!("OUT_DIR"), "/sky.spv"));
             let sky = Kernel::new(device, layout, sky)?;
+            let hand = include_bytes!(concat!(env!("OUT_DIR"), "/hand.spv"));
+            let hand = Kernel::new(device, layout, hand)?;
             let primary = include_bytes!(concat!(env!("OUT_DIR"), "/primary.spv"));
             let primary = Kernel::new(device, layout, primary)?;
             let bounce = include_bytes!(concat!(env!("OUT_DIR"), "/bounce.spv"));
@@ -387,6 +390,7 @@ impl Renderer {
                 layout,
                 pool,
                 sky,
+                hand,
                 primary,
                 bounce,
                 keep,
@@ -774,6 +778,9 @@ impl Renderer {
             if sky.is_some() {
                 run(&self.sky, [1, 1]);
             }
+            if game.lamps.iter().any(|lamp| lamp.carried) {
+                run(&self.hand, [1, 1]);
+            }
             if images.sum.is_some() && shot.view == View::Color {
                 run(&self.truth, traced);
                 slot.clock.part(gpu, commands, "truth");
@@ -1019,6 +1026,7 @@ impl Drop for Renderer {
             let device = &gpu.device;
             let kernels = [
                 &self.sky,
+                &self.hand,
                 &self.primary,
                 &self.bounce,
                 &self.keep,

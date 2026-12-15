@@ -164,6 +164,9 @@ seen! {
         |live| live.copy(from, to, unsafe { Stretch { from: a.as_ref().copied(), to: b.as_ref().copied(), filter } });
     37 set_render_target(index: u32, surface: *mut c_void)
         |live| live.render_target(index, surface);
+    43 clear(count: u32, areas: *const [i32; 4], what: u32, color: u32, depth: f32, stencil: u32)
+        // D3DCLEAR_TARGET 1
+        |live| if what & 1 != 0 && (count == 0 || areas.is_null()) { live.wipe() };
     47 set_viewport(to: *const Viewport)
         // SAFETY: null, or the game's viewport.
         |live| if let Some(to) = unsafe { to.as_ref() } { live.viewport(to.area, to.depth) };
