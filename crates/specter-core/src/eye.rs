@@ -7,25 +7,34 @@ pub const STEPS: usize = 128;
 pub const DARKEST: f32 = -22.0;
 pub const BRIGHTEST: f32 = 20.0;
 
-/// What an eye used to daylight makes of the usual brightness in the brighter half of what it sees, 1 being white; and how
-/// much less of it the darker that is: an eye never gets used to the dark so well that night looks like day.
+/// What an eye used to daylight makes of the usual brightness of what it sees, 1 being white; and how much less of it the
+/// darker that is: an eye never gets used to the dark so well that night looks like day.
 const KEY: f32 = 0.36;
 const DAY: f32 = 5000.0;
 const DIMMER: f32 = 0.11;
-/// Where nearly all that is darker is a spot of light, that is not to be more than so much over white.
-const HIGHEST: f32 = 4.0;
 /// Darker than this, an eye gets no more used to it.
 const FAINTEST: f32 = 1e-4;
 
-/// Seconds it takes for most of it to get used to more and to less light. (Really it is minutes to all of the latter.)
-const TO_BRIGHT: f32 = 0.25;
-const TO_DARK: f32 = 0.8;
+/// Seconds until most of it is used to more light, and to less: what it sees with, and its pupil. (Really it is minutes
+/// to all of the dark.)
+const NERVES: [f32; 2] = [1.5, 3.0];
+const PUPIL: [f32; 2] = [1.0, 3.0];
 /// It leaves things as they are up to this many powers of two away, and stops this close.
 const ENOUGH: f32 = 0.2;
 const THERE: f32 = 0.02;
 
-/// What the brightness of things is multiplied by to be shown, as a power of two.
-fn wanted(counts: &[u32]) -> f32 {
+/// How wide the pupil is open where so many candela per square meter fill what one sees: how much light it lets in, as a
+/// power of two. The formula is Stanley and Davies' of 1995.
+fn pupil(brightness: f32) -> f32 {
+    /// Square degrees a screen stands for.
+    const SEEN: f32 = 5000.0;
+    let closes = (brightness * SEEN / 846.0).powf(0.41);
+    2.0 * (7.75 - 5.75 * closes / (closes + 2.0)).log2()
+}
+
+/// What the brightness of things is multiplied by to be shown, as powers of two: by what the eye sees with, and by its
+/// pupil. A spot of light moves only the pupil, and that has not far to go.
+fn wanted(counts: &[u32]) -> [f32; 2] {
     let each = (BRIGHTEST - DARKEST) / (STEPS - 2) as f32;
     let middle = |step: usize| DARKEST + (step as f32 - 0.5) * each;
     let all: f32 = counts.iter().map(|count| *count as f32).sum();
@@ -42,23 +51,54 @@ fn wanted(counts: &[u32]) -> f32 {
         }
         if weight > 0.0 { sum / weight } else { darkest }
     };
-    let level = between(0.5, 0.95);
+    let level = between(0.4, 0.8);
     let key = KEY.log2() + DIMMER * (level - DAY.log2());
-    (key - level).min(HIGHEST.log2() - between(0.97, 0.99))
+    let light = counts.iter().enumerate().skip(1);
+    let mean =
+        light.map(|(step, count)| *count as f32 * middle(step).exp2()).sum::<f32>() / all.max(1.0);
+    [key - level - pupil(level.exp2()), pupil(mean.max(FAINTEST))]
+}
+
+/// Something that goes where it has to be: slowly at first, then fast, then slowly again.
+#[derive(Debug, Clone, Copy, Default)]
+struct Slow {
+    at: f32,
+    speed: f32,
+    moves: bool,
+}
+
+impl Slow {
+    fn go(&mut self, to: f32, seconds: f32, takes: [f32; 2]) {
+        let way = self.at - to;
+        self.moves = way.abs() > if self.moves { THERE } else { ENOUGH };
+        if !self.moves {
+            self.speed = 0.0;
+            return;
+        }
+        // As a weight on a spring that does not swing: 63% of the way is done after 2.15 of this
+        let pace = 2.15 / takes[usize::from(way < 0.0)];
+        let passed = pace * seconds.max(0.0);
+        let left = (-passed).exp();
+        let push = (self.speed + pace * way) * seconds.max(0.0);
+        self.speed = (self.speed - pace * push) * left;
+        self.at = to + (way + push) * left;
+    }
 }
 
 /// An eye, from frame to frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Eye {
-    used_to: f32,
-    moves: bool,
+    nerves: Slow,
+    pupil: Slow,
     /// It has not seen anything yet of what it looks at now.
     opens: bool,
 }
 
 impl Default for Eye {
     fn default() -> Self {
-        Eye { used_to: (KEY / DAY).log2(), moves: false, opens: true }
+        let pupil = Slow { at: pupil(DAY), ..Slow::default() };
+        let nerves = Slow { at: (KEY / DAY).log2() - pupil.at, ..Slow::default() };
+        Eye { nerves, pupil, opens: true }
     }
 }
 
@@ -70,24 +110,25 @@ impl Eye {
 
     /// It sees so much of each brightness, for so many seconds. True if that is all new to it.
     pub fn see(&mut self, counts: &[u32], seconds: f32) -> bool {
-        let wanted = wanted(counts);
+        let [nerves, pupil] = wanted(counts);
         if std::mem::take(&mut self.opens) {
-            let far = (wanted - self.used_to).abs() > 0.5;
-            (self.used_to, self.moves) = (wanted, false);
-            return far;
+            let before = self.used_to();
+            self.nerves = Slow { at: nerves, ..Slow::default() };
+            self.pupil = Slow { at: pupil, ..Slow::default() };
+            return (self.used_to() - before).abs() > 0.5;
         }
-        let way = wanted - self.used_to;
-        self.moves = way.abs() > if self.moves { THERE } else { ENOUGH };
-        if self.moves {
-            let takes = if way < 0.0 { TO_BRIGHT } else { TO_DARK };
-            self.used_to += way * (1.0 - (-seconds.max(0.0) / takes).exp());
-        }
+        self.nerves.go(nerves, seconds, NERVES);
+        self.pupil.go(pupil, seconds, PUPIL);
         false
+    }
+
+    fn used_to(&self) -> f32 {
+        self.nerves.at + self.pupil.at
     }
 
     /// What brightness is multiplied by for the screen, where 1 is white.
     pub fn exposure(&self) -> f32 {
-        self.used_to.exp2()
+        self.used_to().exp2()
     }
 }
 
@@ -122,8 +163,23 @@ mod tests {
     }
 
     #[test]
-    fn a_spot_of_light_is_not_lost_in_white() {
-        assert!(200.0 * opened(&[(0.01, 90), (200.0, 10)]) < 4.5);
+    fn a_flame_leaves_the_room_as_it_is() {
+        let room = picture(&[(10.0, 100)]);
+        let flame = picture(&[(10.0, 96), (10000.0, 4)]);
+        let close = picture(&[(10.0, 60), (10000.0, 40)]);
+        let mut eye = Eye::default();
+        eye.see(&room, 0.0);
+        let before = eye.exposure();
+        // As long as one looks at it the pupil gets smaller, and not at once
+        let mut after = |counts: &[u32], seconds: f32| {
+            (0..(seconds * 150.0) as u32).for_each(|_| _ = eye.see(counts, 1.0 / 150.0));
+            (eye.exposure() / before).log2()
+        };
+        assert!(after(&flame, 0.1) > -0.05);
+        assert!((-1.6..-0.4).contains(&after(&flame, 10.0)));
+        assert!(after(&room, 20.0).abs() < 0.25);
+        // A glance at one that is close
+        assert!(after(&close, 0.2) > -0.6);
     }
 
     #[test]
@@ -133,7 +189,7 @@ mod tests {
         assert!(!eye.see(&day, 0.0));
         let start = eye.exposure();
         let mut last = start;
-        for _ in 0..1200 {
+        for _ in 0..3000 {
             assert!(!eye.see(&room, 1.0 / 150.0));
             assert!(eye.exposure() >= last);
             last = eye.exposure();

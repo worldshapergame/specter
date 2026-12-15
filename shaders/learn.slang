@@ -194,7 +194,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (way.next(NoGlints(), random, there, color, gloss))
         {
             given = giving(there, -way.along, gloss, way.carried * color, way.carried * PI,
-                distance(there.place, lit.place), false, random);
+                distance(there.place, lit.place), false, false, random);
             rest = rest + given.all + given.moving * -1;
         }
         rest = rest + way.found * PI;

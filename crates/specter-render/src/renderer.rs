@@ -4,6 +4,7 @@ use crate::cells::{self, Cells};
 use crate::clean::{Cleaner, resource};
 use crate::clock::{Clock, Times};
 use crate::geometry::{Placed, Top};
+use crate::glow::{self, Glows};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
 use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
@@ -105,14 +106,29 @@ struct Frame {
     spare: u32,
     /// How much of the picture is how bright.
     meter: u64,
+    shiners: u64,
+    embers: u64,
+    glows: u64,
+    groups: u64,
+    shiner_count: u32,
+    ember_count: u32,
+    /// How bright a flame is where the game shows it white, and whether it is as bright as one anywhere else.
+    flame: f32,
+    burns: u32,
 }
+
+/// Where in `State` the number of things that glow is.
+const GLOWS: u64 = 44;
 
 /// How much of a lamp's brightness in a frame goes into what it was lately.
 const LATELY: f32 = 0.1;
 
-/// How much brighter than to the eye light is in the traced picture at first. (The cleaning does not mind, and an eye
-/// that comes out of the light opens much further than one that comes out of the dark closes.)
-const HELD: f32 = 64.0;
+/// How much brighter than to the eye light is in the traced picture at first, and at least and at most. (The cleaning
+/// does not mind, and an eye that comes out of the light opens much further than one that comes out of the dark closes.
+/// But a half float ends at 65504, and flames are some thousand times as bright as white in a dark room.)
+const HELD: f32 = 8.0;
+const HELD_LEAST: f32 = 1.0 / 64.0;
+const HELD_MOST: f32 = 64.0;
 
 /// For `Frame::flags`.
 const CLOSED: u32 = 1;
@@ -124,6 +140,9 @@ const LATER: u64 = 2 * SEEN;
 /// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
 const METER: u64 = 4 * eye::STEPS as u64;
 const METERED: u32 = 4;
+/// `SPOT_COUNT` in shaders/spots.slang: they come after that, twice two numbers for each.
+const SPOTS: u32 = 32 * 18 * 16;
+const SPOTTED: u64 = 8 * SPOTS as u64;
 /// And what the slow way adds up there.
 const SUM: u64 = 16;
 /// `State` there, with room to grow.
@@ -198,6 +217,8 @@ struct Slot {
     frame: u32,
     /// How much of its picture was how bright.
     metered: Buffer,
+    /// Which of the game's draws shine.
+    shiners: Buffer,
     /// When that is of any use: how long after the frame before, in seconds, and whether that one was of something else.
     look: Option<(f32, bool)>,
 }
@@ -261,9 +282,13 @@ pub struct Renderer {
     later: Kernel,
     light: Kernel,
     truth: Kernel,
+    glow: Kernel,
+    gather: Kernel,
     meter: Kernel,
+    spread: Kernel,
     finish: Kernel,
     cells: Cells,
+    glows: Glows,
     /// How bright the lamps that follow each flicker were lately.
     flickers: Vec<f32>,
     /// What the card keeps for itself from frame to frame.
@@ -373,8 +398,14 @@ impl Renderer {
             let light = Kernel::new(device, layout, light)?;
             let truth = include_bytes!(concat!(env!("OUT_DIR"), "/truth.spv"));
             let truth = Kernel::new(device, layout, truth)?;
+            let glow = include_bytes!(concat!(env!("OUT_DIR"), "/glow.spv"));
+            let glow = Kernel::new(device, layout, glow)?;
+            let gather = include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv"));
+            let gather = Kernel::new(device, layout, gather)?;
             let meter = include_bytes!(concat!(env!("OUT_DIR"), "/eye.spv"));
             let meter = Kernel::new(device, layout, meter)?;
+            let spread = include_bytes!(concat!(env!("OUT_DIR"), "/spread.spv"));
+            let spread = Kernel::new(device, layout, spread)?;
             let finish = include_bytes!(concat!(env!("OUT_DIR"), "/finish.spv"));
             let finish = Kernel::new(device, layout, finish)?;
             let vertices = include_bytes!(concat!(env!("OUT_DIR"), "/moving_vertices.spv"));
@@ -415,7 +446,8 @@ impl Renderer {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
             let state = gpu.buffer("state", STATE, usage, MemoryLocation::GpuOnly)?;
             let both = usage | vk::BufferUsageFlags::TRANSFER_SRC;
-            let meter_counts = gpu.buffer("meter", METER, both, MemoryLocation::GpuOnly)?;
+            let size = METER + 2 * SPOTTED;
+            let meter_counts = gpu.buffer("meter", size, both, MemoryLocation::GpuOnly)?;
             gpu.once(|work| {
                 device.cmd_fill_buffer(work.commands, state.raw, 0, vk::WHOLE_SIZE, 0);
                 Ok(())
@@ -434,9 +466,13 @@ impl Renderer {
                 later,
                 light,
                 truth,
+                glow,
+                gather,
                 meter,
+                spread,
                 finish,
                 cells: Cells::new(gpu)?,
+                glows: Glows::new(gpu)?,
                 flickers: Vec::new(),
                 state,
                 summed: (0, None),
@@ -660,9 +696,13 @@ impl Renderer {
         }
         self.summed.0 += 1;
         let cut = self.cut(&shot.camera);
-        let exposure = if shot.view == View::Color { self.eye.exposure() } else { 1.0 };
+        let exposure = match shot.view {
+            View::Color => self.options.exposure.unwrap_or_else(|| self.eye.exposure()),
+            _ => 1.0,
+        };
+        let (flame, burns) = self.store.levels.flame();
         let mut other = cut || new_to_eye;
-        if new_to_eye || !(exposure / 4.0..=exposure * 256.0).contains(&self.held) {
+        if new_to_eye || !(exposure * HELD_LEAST..=exposure * HELD_MOST).contains(&self.held) {
             (self.held, other) = (exposure * HELD, true);
         }
         let store = self.store.clone();
@@ -720,16 +760,19 @@ impl Renderer {
             let mut work = Work { gpu, commands, held: &mut slot.held };
             let lamps_by = lights.map_or(1.0, |lights| lights.lamps_by);
             let mut moving = Vec::with_capacity(game.lamps.len());
-            for lamp in game.lamps {
+            for (number, lamp) in game.lamps.iter().enumerate() {
                 let picture = match &lamp.beam {
                     Beam::Picture { picture: Some(picture), .. } => {
                         store.picture(&mut work, picture)
                     }
                     _ => None,
                 };
-                let lamp_now = GpuLamp::new(lamp, picture).stronger(lamps_by);
+                let lamp_now = GpuLamp::new(lamp, picture).numbered(number).stronger(lamps_by);
                 moving.push(lamp_now.dimmed(flicker(lamp.style)));
             }
+            moving.retain(GpuLamp::shines);
+            let shiners = slot.moving.shiners().iter().chain(self.lasting.shiners()).copied();
+            let shiners = self.glows.write(&mut work, &mut slot.shiners, shiners)?;
             let (lamps, lamp_count) = slot.lamps.write(&mut work, lamps.chain(moving))?;
             if images.sum.is_some() {
                 let now: &[u8] = bytemuck::cast_slice(slot.lamps.list());
@@ -792,6 +835,14 @@ impl Renderer {
                 ),
                 spare: 0,
                 meter: self.meter_counts.address,
+                shiners: shiners.shiners,
+                embers: shiners.embers,
+                glows: shiners.glows,
+                groups: shiners.groups,
+                shiner_count: shiners.shiner_count,
+                ember_count: shiners.ember_count,
+                flame,
+                burns: burns.into(),
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -855,13 +906,24 @@ impl Renderer {
             self.cells.begin(gpu, commands);
             // (how many patches were asked for in this frame: after `skyMean`)
             device.cmd_fill_buffer(commands, self.state.raw, 4 + 4 * u64::from(number & 1), 4, 0);
-            device.cmd_fill_buffer(commands, self.meter_counts.raw, 0, METER, 0);
+            device.cmd_fill_buffer(commands, self.state.raw, GLOWS, 4, 0);
+            device.cmd_fill_buffer(commands, self.meter_counts.raw, 0, METER + SPOTTED, 0);
             gpu::full_barrier(device, commands);
             if sky.is_some() {
                 run(&self.sky, [1, 1]);
             }
             if game.lamps.iter().any(|lamp| lamp.carried) {
                 run(&self.hand, [1, 1]);
+            }
+            if shiners.ember_count > 0 {
+                for (kernel, count) in
+                    [(&self.glow, shiners.ember_count), (&self.gather, glow::GROUPS)]
+                {
+                    ready(kernel);
+                    device.cmd_dispatch(commands, count.div_ceil(64), 1, 1);
+                    gpu::full_barrier(device, commands);
+                }
+                slot.clock.part(gpu, commands, "glow");
             }
             if images.sum.is_some() && shot.view == View::Color {
                 run(&self.truth, traced);
@@ -914,7 +976,6 @@ impl Renderer {
             let bytes = slot.numbers.bytes();
             let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
             bytes[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
-            run(&self.finish, shown);
             let passed = self.before.as_ref().map_or(now, |before| before.when);
             slot.look = (shot.view == View::Color).then(|| ((now - passed).as_secs_f32(), cut));
             if slot.look.is_some() {
@@ -922,7 +983,11 @@ impl Renderer {
                 run(&self.meter, size.map(|size| size / METERED));
                 let all = [vk::BufferCopy::default().size(METER)];
                 device.cmd_copy_buffer(commands, self.meter_counts.raw, slot.metered.raw, &all);
+                ready(&self.spread);
+                device.cmd_dispatch(commands, SPOTS.div_ceil(64), 1, 1);
+                gpu::full_barrier(device, commands);
             }
+            run(&self.finish, shown);
             if let Some(target) = target {
                 copy_over(device, commands, (picture.raw, shown[0], shown[1]), target);
                 gpu::full_barrier(device, commands);
@@ -1076,6 +1141,7 @@ impl Slot {
                 held: Held::default(),
                 frame: 0,
                 metered,
+                shiners: Buffer::default(),
                 look: None,
             })
         }
@@ -1090,6 +1156,7 @@ impl Drop for Renderer {
             return;
         }
         self.show(None);
+        self.glows.retire(&mut self.leaving);
         self.leaving.images.extend(self.picture.take());
         if let Some(traced) = self.traced.take() {
             traced.retire(&mut self.leaving);
@@ -1101,7 +1168,7 @@ impl Drop for Renderer {
         for mut slot in self.slots.drain(..) {
             slot.top.retire(&mut slot.held);
             slot.moving.retire(&mut slot.held);
-            slot.held.buffers.extend([slot.numbers, slot.metered]);
+            slot.held.buffers.extend([slot.numbers, slot.metered, slot.shiners]);
             slot.held.buffers.extend(slot.lamps.retire());
             store.free(&mut slot.held);
             // SAFETY: the card is done with every frame.
@@ -1130,7 +1197,10 @@ impl Drop for Renderer {
                 &self.later,
                 &self.light,
                 &self.truth,
+                &self.glow,
+                &self.gather,
                 &self.meter,
+                &self.spread,
                 &self.finish,
             ];
             let kernels = kernels.map(|kernel| kernel.pipeline);

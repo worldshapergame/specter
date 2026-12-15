@@ -6,6 +6,11 @@ import surface;
 import rays;
 import cells;
 
+// What is less than such a part of the light on a patch, or less bright, white being 1, is mostly left out, and counts
+// for more when it is not
+static const float MATTERS = 0.25;
+static const float BARELY = 0.002;
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -43,22 +48,31 @@ void main(uint3 id : SV_DispatchThreadID)
         even = way.carried * color * (1 / PI);
         uint other = meetCell(there);
         Gist gist = {};
+        float asked = 1;
+        uint how = 0;
         if (other != NONE)
             gist = frame->cells.gists[other];
         if ((gist.flags & (GIST_READY | GIST_SPLIT)) == GIST_READY
-            && hasDirect(gist, there, distance(there.place, lit.place)) && !anyMoving(there))
+            && hasDirect(gist, there, distance(there.place, lit.place)))
         {
             Skin back = Skin.of(there.normal, -way.along, gloss, 0, 1);
             way.found = way.found + givenOn(gist, back, givenBack(gloss, back.upright), even, way.carried);
+            // What moving lamps bring there is looked for as often as that matters beside the rest
+            float most = movingOn(there);
+            float least = max(MATTERS * gist.all.brightness(), BARELY * PI / frame->exposure);
+            asked = min(most / least, 1);
+            how = LATER_MOVING;
         }
-        else
+        if (random.next() < asked)
         {
+            even = even * (1 / asked);
+            way.carried = way.carried * (1 / asked);
             Seen later;
             later.place = there.place;
             later.flat = packDirection(there.flat);
             later.color = pack(even, random.next());
             later.normal = packDirection(there.normal);
-            later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | number << 8;
+            later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | how | number << 8;
             later.clear = pack(way.carried, random.next());
             later.view = packDirection(-way.along);
             later.gloss = gloss.pack();

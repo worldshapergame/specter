@@ -22,6 +22,7 @@ void main(uint3 id : SV_DispatchThreadID)
     way.spread = frame->spread;
     way.layers = LAYER_HELD;
     way.own = 0;
+    way.glows = true;
     way.carried = Bands(1);
     way.found = Bands(0);
     Lit lit;
@@ -39,7 +40,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float mirrored;
         Bands falls = sunOn(lit, skin, random, mirrored);
         way.found = way.found + way.carried * falls * (color * (1 / PI) + Bands(mirrored));
-        falls = lampsOn(lit, skin, random, mirrored);
+        falls = lampsOn(lit, skin, true, random, mirrored);
         way.found = way.found + way.carried * falls * (color * (1 / PI) + Bands(mirrored));
         float glance = part / max(part + skin.even, 1e-6);
         float3 along;
@@ -64,6 +65,7 @@ void main(uint3 id : SV_DispatchThreadID)
         way.spread = 0.2;
         way.layers = lit.far ? LAYER_FAR : LAYER_WORLD | LAYER_OPENING;
         way.own = LAYER_OWN;
+        way.glows = false;
     }
     float4* sum = frame->sum + pixel.y * frame->size.x + pixel.x;
     float4 all = float4(way.found.color(), 1);

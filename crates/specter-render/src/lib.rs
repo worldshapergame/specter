@@ -4,6 +4,7 @@ mod cells;
 mod clean;
 mod clock;
 mod geometry;
+mod glow;
 mod gpu;
 mod kernel;
 mod light;

@@ -2,6 +2,7 @@
 //! turned back from the picture into the world, and made into one structure for each layer, anew for each frame.
 
 use crate::geometry::{GpuPart, GpuVertex, NOT_SEEN, Placed, Structure, mask};
+use crate::glow::Shiner;
 use crate::gpu::{Buffer, Held, Work, full_barrier};
 use crate::store::{Finish, GpuMaterial, MOVING_MATERIALS, MOVING_TEXTURES, Store};
 use crate::{Error, Result};
@@ -31,7 +32,7 @@ pub struct Captured {
     pub position_type: u32,
     pub normal_stride: u32,
     pub normal_type: u32,
-    /// Not 0: the game gives each vertex a colour.
+    /// The game gives each vertex a colour: 1, and an alpha: 2.
     pub painted: u32,
     pub spare: u32,
     pub textures: [vk::ImageView; 2],
@@ -73,6 +74,17 @@ pub struct Drawn {
     pub clockwise: Option<bool>,
     /// It lies on something else, and is meant to be seen over it.
     pub on_top: bool,
+    /// It is seen through everything: light that is strewn in the eye, and no thing in the world.
+    pub glare: bool,
+}
+
+impl Drawn {
+    /// Whether it has light of its own.
+    pub fn shines(&self) -> bool {
+        let Finish { glow, glow_by_alpha, .. } = &self.finish;
+        let some = glow.iter().zip(glow_by_alpha).any(|(a, b)| *a > 0.0 || a + b > 0.0);
+        some && !matches!(self.blend, Blend::Multiply(_))
+    }
 }
 
 /// What the kernels read of a draw: `Moved` in shaders/moving.slang.
@@ -111,6 +123,8 @@ const PAINTED: u32 = 2;
 const LINEAR: u32 = 4;
 /// Its triangles are written twice, once each way round.
 const TWO_SIDED: u32 = 8;
+/// Its vertices' alpha counts.
+const PAINTED_ALPHA: u32 = 16;
 
 /// In place of [`Captured::normal_type`]: two bytes, as Source packs a normal into them.
 pub const FOLDED: u32 = 100;
@@ -181,6 +195,8 @@ pub struct Moving {
     lists: Buffer,
     scratch: Buffer,
     structures: [Option<Structure>; LAYERS.len()],
+    /// Those of them whose light is looked for by itself.
+    shiners: Vec<Shiner>,
 }
 
 const LAYERS: [Layer; 4] = [Layer::World, Layer::Held, Layer::Far, Layer::Own];
@@ -205,7 +221,7 @@ fn left_handed(camera: &Camera) -> bool {
 }
 
 /// Makes room for at least `size` bytes. The card may still be reading the old ones for the frame after theirs.
-fn room(
+pub fn room(
     work: &mut Work,
     buffer: &mut Buffer,
     name: &str,
@@ -221,7 +237,12 @@ fn room(
 }
 
 impl Moving {
+    pub fn shiners(&self) -> &[Shiner] {
+        &self.shiners
+    }
+
     pub fn retire(&mut self, held: &mut Held) {
+        self.shiners.clear();
         for buffer in [&mut self.vertices, &mut self.indices, &mut self.lists, &mut self.scratch] {
             held.buffers.push(std::mem::take(buffer));
         }
@@ -244,6 +265,7 @@ impl Moving {
         trail: &mut Trail,
     ) -> Result<Vec<Placed>> {
         let gpu = work.gpu;
+        self.shiners.clear();
         let mut before = std::mem::take(trail);
         let triangles = |draw: &Drawn| {
             let captured = &draw.captured;
@@ -301,7 +323,8 @@ impl Moving {
             let mut flags = 0;
             for (on, bit) in [
                 (flipped, FLIPPED),
-                (captured.painted != 0, PAINTED),
+                (captured.painted & 1 != 0, PAINTED),
+                (captured.painted & 2 != 0, PAINTED_ALPHA),
                 (draw.finish.linear_paint, LINEAR),
                 (draw.clockwise.is_none(), TWO_SIDED),
             ] {
@@ -349,13 +372,19 @@ impl Moving {
             };
             materials.push(GpuMaterial::moving(
                 texture.map(|number| Store::moving_texture(slot, number)),
-                &draw.finish,
-                draw.blend,
+                draw,
                 store.levels,
             ));
+            let material = Store::moving_material(slot, number as u32);
+            let shines = draw.shines() && !draw.glare;
+            if shines && matches!(draw.layer, Layer::World | Layer::Held) {
+                let lists =
+                    (self.indices.address + u64::from(first_triangle) * 12, self.vertices.address);
+                self.shiners.push(Shiner::new(lists, material, count, draw.layer == Layer::Held));
+            }
             parts.push(GpuPart {
                 first_index: first_triangle * 3,
-                material: Store::moving_material(slot, number as u32),
+                material,
                 shift: before
                     .find(draw)
                     .map_or(NOT_SEEN, |first| first as i32 - first_vertex as i32),

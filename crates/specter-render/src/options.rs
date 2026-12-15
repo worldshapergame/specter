@@ -21,6 +21,8 @@ pub struct Options {
     pub levels: Levels,
     /// Whether each picture is moved by a part of a pixel even if it is not cleaned, for adding many of them up.
     pub jitter: bool,
+    /// What light is multiplied by to be shown, 1 being white; `None`: as the eye gets used to it.
+    pub exposure: Option<f32>,
 }
 
 impl Default for Options {
@@ -31,13 +33,15 @@ impl Default for Options {
             light: Light::Live,
             levels: Levels::Real,
             jitter: false,
+            exposure: None,
         }
     }
 }
 
 impl Options {
     /// From `SPECTER_LEVELS` (game: lights as bright as the game has them), and for trying things out, `SPECTER_MODEL`
-    /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth) and `SPECTER_JITTER` (1).
+    /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth), `SPECTER_JITTER` (1) and
+    /// `SPECTER_EXPOSURE` (what light is multiplied by).
     pub fn from_env() -> Self {
         Self::read(|name| std::env::var(name).ok())
     }
@@ -64,7 +68,9 @@ impl Options {
         // (what is true already is neither cleaned nor made larger)
         let model = model.filter(|_| light == Light::Live);
         let jitter = find("SPECTER_JITTER").is_some_and(|jitter| jitter == "1");
+        let exposure = find("SPECTER_EXPOSURE").and_then(|exposure| exposure.parse::<f32>().ok());
         Options {
+            exposure: exposure.filter(|exposure| exposure.is_normal() && *exposure > 0.0),
             model,
             scale: scale.map_or(usual.scale, |scale| scale.clamp(0.33, 1.0)),
             light,

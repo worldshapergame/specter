@@ -82,7 +82,12 @@ float lets(Surface s, Material m, float3 along)
     if ((m.flags & MATERIAL_MULTIPLY) != 0)
         return min(m.cutout * dot(shown.color + shown.glow, float3(0.2126, 0.7152, 0.0722)), 1);
     if ((m.flags & MATERIAL_ALPHA) != 0)
-        return by * (1 - saturate(shown.alpha));
+    {
+        // Flames are clear, however much of what is behind them they outshine: only what hides more of it than it shines,
+        // as smoke does that is drawn with them, stops light
+        float shines = flames(m) ? max(shown.glow.x, max(shown.glow.y, shown.glow.z)) / m.bright : 0;
+        return by * (1 - saturate(saturate(shown.alpha) - shines));
+    }
     return 0;
 }
 
@@ -252,8 +257,46 @@ Arriving arriving(Lit lit, Lamp lamp, float3 place)
     return a;
 }
 
-// All lamps' light on a surface: one of them, picked by how much it would bring, for all.
-Bands lampsOn(Lit lit, Skin skin, inout Random random, out float mirrored)
+// How much of the strength of something that glows there would be on a surface with nothing in between, about; and how
+// much that matters.
+float reach(Lit lit, Skin skin, Glow* glow)
+{
+    float3 way = glow.middle - lit.place;
+    float square = max(dot(way, way), 1e-6);
+    float less = rsqrt(square);
+    float3 along = way * less;
+    // (some of it may be over the horizon where its middle is not)
+    float wide = glow.radius * less;
+    if (lit.far || dot(along, lit.flat) <= -wide)
+        return 0;
+    return saturate(dot(along, lit.normal) + wide) / max(square, glow.square) * skin.worth(along, wide);
+}
+
+// How much of its light there is on a surface, shadows included: from one place on it, for all.
+Bands glowOn(Lit lit, Skin skin, uint which, inout Random random, out float mirrored)
+{
+    Glow* glow = frame->glows + which;
+    Spark spark = glow.sparks[min(uint(random.next() * SPARKS), SPARKS - 1)];
+    float3 way = spark.place - lit.place;
+    float square = max(dot(way, way), 1e-6);
+    float away = sqrt(square);
+    float3 along = way / away;
+    mirrored = skin.mirrors(along, sqrt(glow.square) / away);
+    float strength = dot(along, lit.flat) > 0 ? max(dot(along, lit.normal), 0) / max(square, glow.square) : 0;
+    if (spark.flat != 0)
+        strength *= max(-dot(along, unpackDirection(spark.flat)), 0);
+    if (strength <= 0)
+        return Bands(0);
+    // (neither does what shines stop its own light, nor who holds it)
+    float before = 0.1 + 0.001 * away + (glow.held != 0 ? HOLD * frame->unitsPerMeter : 0);
+    return glow.strength * (strength * passage(lit.start(), along, max(away - before, 0), lit.layers()));
+}
+
+// How far what the viewer holds is from whatever of them could be in its light, in meters.
+static const float HOLD = 0.4;
+
+// All lamps' light on a surface: one of them, picked by how much it would bring, for all; and so that of what else `glows`.
+Bands lampsOn(Lit lit, Skin skin, bool glows, inout Random random, out float mirrored)
 {
     mirrored = 0;
     float sum = 0;
@@ -281,6 +324,19 @@ Bands lampsOn(Lit lit, Skin skin, inout Random random, out float mirrored)
             mirrored = skin.mirrors(way / max(away, 1e-3), wide);
         }
     }
+    uint glowing = NONE;
+    for (uint i = 0; glows && i < frame->state->glows; i++)
+    {
+        float much = frame->glows[i].bright * reach(lit, skin, frame->glows + i);
+        sum += much;
+        if (much > 0 && random.next() * sum < much)
+        {
+            picks = much;
+            glowing = i;
+        }
+    }
+    if (glowing != NONE)
+        return glowOn(lit, skin, glowing, random, mirrored) * (sum / picks);
     if (picks <= 0)
         return Bands(0);
     Lamp lamp = frame->lamps[which];
@@ -315,7 +371,7 @@ struct AllGlints : Glints
     {
         float sun, lamps;
         Bands a = sunOn(lit, skin, random, sun);
-        Bands b = lampsOn(lit, skin, random, lamps);
+        Bands b = lampsOn(lit, skin, false, random, lamps);
         return a * sun + b * lamps;
     }
 };
@@ -330,6 +386,7 @@ struct Way
     uint own;      // LAYER_OWN, once the ray does not come straight from the eye
     Bands carried; // how much of what comes from further on gets back to its start
     Bands found;   // and what light already has been found
+    bool glows;    // it comes straight from the eye, or a mirror: so it meets even what is looked for otherwise
     bool follows;  // it is kept where the first thing it met is, and was
     bool met;
     Places places;
@@ -345,6 +402,7 @@ struct Way
         way.own = LAYER_OWN;
         way.carried = Bands(1);
         way.found = Bands(0);
+        way.glows = false;
         way.follows = false;
         way.met = false;
         way.places = {};
@@ -374,6 +432,7 @@ struct Way
         float share;
         along = glanced(skin, here.flat, random.both(), share);
         carried = carried * (share / givenBack(gloss, skin.upright));
+        glows = true;
         from = here.start();
         spread = max(spread, skin.lean);
         own = LAYER_OWN;
@@ -387,6 +446,19 @@ struct Way
     // Goes on to the next surface that light falls on, and gathers what shines on the way. False: there is none.
     [mutating]
     bool next<G : Glints>(G glints, inout Random random, out Lit lit, out Bands color, out Gloss gloss)
+    {
+        Bands flamed = Bands(0);
+        float onScreen = 0;
+        bool on = follow(glints, random, lit, color, gloss, flamed, onScreen);
+        if (onScreen > 0)
+            found = found + flamed * frame->flaming(onScreen);
+        return on;
+    }
+
+    // The same; `flamed` is what came from flames, and `onScreen` how bright that is on the game's.
+    [mutating]
+    bool follow<G : Glints>(G glints, inout Random random, out Lit lit, out Bands color, out Gloss gloss,
+        inout Bands flamed, inout float onScreen)
     {
         lit = {};
         gloss = {};
@@ -467,6 +539,7 @@ struct Way
                 meet(hit);
                 from = outOf(here.place, s.flat);
                 along = reflect(along, s.flat);
+                glows = true;
                 nearest = 0;
                 own = LAYER_OWN;
                 carried = carried * SILVER;
@@ -493,11 +566,18 @@ struct Way
             }
             float alpha = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
             float share = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : alpha;
-            if (any(shown.glow > 0))
+            if (any(shown.glow > 0) && (glows || (m.flags & MATERIAL_FOUND) == 0))
             {
                 // (it comes from under what mirrors)
                 float through = polish.rough < POLISHED ? 1 : 1 - givenBack(polish, max(dot(s.normal, -along), 0.002));
-                found = found + carried * lightBands(shown.glow) * (share * through);
+                Bands glow = carried * lightBands(shown.glow) * (share * through);
+                if (flames(m))
+                {
+                    flamed = flamed + glow;
+                    onScreen += max(shown.glow.x, max(shown.glow.y, shown.glow.z)) * share * through / frame->flame;
+                }
+                else
+                    found = found + glow;
             }
             if ((m.flags & MATERIAL_ADD) != 0)
                 continue;

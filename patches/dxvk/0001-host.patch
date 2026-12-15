@@ -12,10 +12,10 @@ index 96ae240f..4cb9a074 100644
 +  specter_capture @42
 +  specter_sample @43
 diff --git a/src/d3d9/d3d9_interop.cpp b/src/d3d9/d3d9_interop.cpp
-index 7594eb15..af0b2077 100644
+index 7594eb15..566aced6 100644
 --- a/src/d3d9/d3d9_interop.cpp
 +++ b/src/d3d9/d3d9_interop.cpp
-@@ -253,6 +253,287 @@ namespace dxvk {
+@@ -253,6 +253,291 @@ namespace dxvk {
      m_lock = D3D9DeviceLock();
    }
  
@@ -78,7 +78,6 @@ index 7594eb15..af0b2077 100644
 +
 +    // What is kept of each vertex: 32 bytes
 +    constexpr VkDeviceSize VertexSize = 32u;
-+    bool painted = capture.paint != ~0u;
 +
 +    auto usage = [] (uint32_t output) { return BYTE(output >> 8u); };
 +    auto number = [] (uint32_t output) { return BYTE(output); };
@@ -89,10 +88,15 @@ index 7594eb15..af0b2077 100644
 +      D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 });
 +    elements.emplace_back(D3DVERTEXELEMENT9 { 0, 16,
 +      D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, usage(capture.place), number(capture.place) });
-+    elements.emplace_back(D3DVERTEXELEMENT9 { 0, 24, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT,
-+      painted ? usage(capture.paint) : BYTE(D3DDECLUSAGE_COLOR), painted ? number(capture.paint) : BYTE(0) });
-+    elements.emplace_back(D3DVERTEXELEMENT9 { 0, 28,
-+      D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 1 });
++
++    auto color = [&] (WORD offset, uint32_t output) {
++      uint32_t from = output != ~0u ? output : uint32_t(D3DDECLUSAGE_COLOR) << 8u;
++      elements.emplace_back(D3DVERTEXELEMENT9 { 0, offset,
++        D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, usage(from), number(from) });
++    };
++
++    color(24, capture.paint);
++    color(28, capture.paintAlpha);
 +
 +    // A buffer keeps every view ever made of it, so it is let go now and then
 +    constexpr VkDeviceSize SmallestBuffer = 16u << 20;
@@ -159,7 +163,7 @@ index 7594eb15..af0b2077 100644
 +    draw.vertexCount = capture.vertexCount;
 +    draw.indexCount = capture.indexCount;
 +    draw.lowest = capture.indexCount ? capture.firstVertex : 0u;
-+    draw.painted = painted;
++    draw.painted = (capture.paint != ~0u ? 1u : 0u) | (capture.paintAlpha != ~0u ? 2u : 0u);
 +
 +    pDevice->EmitCs([pDevice,
 +      cElements   = std::move(elements),
@@ -303,7 +307,7 @@ index 7594eb15..af0b2077 100644
    static Rc<DxvkPagedResource> GetDxvkResource(IDirect3DResource9 *pResource) {
      switch (pResource->GetType()) {
        case D3DRTYPE_SURFACE:       return static_cast<D3D9Surface*>     (pResource)->GetCommonTexture()->GetImage();
-@@ -398,3 +679,46 @@ namespace dxvk {
+@@ -398,3 +683,46 @@ namespace dxvk {
    }
  
  }
@@ -351,10 +355,10 @@ index 7594eb15..af0b2077 100644
 +    static_cast<dxvk::D3D9DeviceEx*>(pDevice), *pCapture, count, pCorners);
 +}
 diff --git a/src/d3d9/d3d9_interop.h b/src/d3d9/d3d9_interop.h
-index 9909893f..6773006e 100644
+index 9909893f..eb9b2abd 100644
 --- a/src/d3d9/d3d9_interop.h
 +++ b/src/d3d9/d3d9_interop.h
-@@ -6,6 +6,28 @@
+@@ -6,6 +6,29 @@
  
  #include "../util/sync/sync_scoped.h"
  
@@ -371,6 +375,7 @@ index 9909893f..6773006e 100644
 +  uint32_t                linear = 0u;      ///< A bit for each texture to be read as colours on the screen's curve
 +  uint32_t                place = 0u;       ///< Output to keep as the place on the texture: usage << 8 | its number
 +  uint32_t                paint = 0u;       ///< And as the colour; ~0u: none
++  uint32_t                paintAlpha = 0u;  ///< And as the alpha beside it; ~0u: none
 +  IDirect3DBaseTexture9*  textures[2] = { };
 +};
 +
@@ -383,7 +388,7 @@ index 9909893f..6773006e 100644
  namespace dxvk {
  
    class D3D9InterfaceEx;
-@@ -87,6 +109,30 @@ namespace dxvk {
+@@ -87,6 +110,30 @@ namespace dxvk {
  
    public:
  
@@ -414,7 +419,7 @@ index 9909893f..6773006e 100644
      D3D9VkInteropDevice(
              D3D9DeviceEx*         pInterface);
  
-@@ -144,6 +190,11 @@ namespace dxvk {
+@@ -144,6 +191,11 @@ namespace dxvk {
      D3D9DeviceEx*  m_device;
      D3D9DeviceLock m_lock;
  
@@ -666,7 +671,7 @@ index df247b96..cdd0f6b8 100644
      DxvkImplicitResolveTracker  m_implicitResolves;
 diff --git a/src/dxvk/dxvk_specter.h b/src/dxvk/dxvk_specter.h
 new file mode 100644
-index 00000000..415c4c83
+index 00000000..54948069
 --- /dev/null
 +++ b/src/dxvk/dxvk_specter.h
 @@ -0,0 +1,40 @@
@@ -677,7 +682,7 @@ index 00000000..415c4c83
 +/// Specter: a draw whose vertices were captured as its vertex shader left them, and where the rest of what it draws
 +/// lies. Matches \c Captured in specter-render.
 +struct SpecterDraw {
-+  VkDeviceAddress outputs = 0u;   ///< 32 bytes each: place in the picture, texture coordinate, two colours
++  VkDeviceAddress outputs = 0u;   ///< 32 bytes each: place in the picture, texture coordinate, a colour, one for its alpha
 +  VkDeviceAddress indices = 0u;   ///< The game's own; 0 if the vertices are drawn in order
 +  VkDeviceAddress positions = 0u; ///< The game's own, of the first captured vertex; 0 if there are none
 +  VkDeviceAddress normals = 0u;
@@ -689,7 +694,7 @@ index 00000000..415c4c83
 +  uint32_t positionType = 0u;     ///< D3DDECLTYPE
 +  uint32_t normalStride = 0u;
 +  uint32_t normalType = 0u;
-+  uint32_t painted = 0u;          ///< The game gives each vertex a colour
++  uint32_t painted = 0u;          ///< The game gives each vertex a colour: 1, and an alpha, in the second of them: 2
 +  uint32_t spare = 0u;
 +  VkImageView textures[2] = { };
 +  VkImageLayout layouts[2] = { };

@@ -4,13 +4,14 @@
 use crate::geometry::{self, Geometry, PartMaterial, Placed};
 use crate::gpu::{Buffer, Gpu, Held, Image, Work};
 use crate::light::{self, Lights};
+use crate::moving::Drawn;
 use crate::{Error, Result, textures};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::levels::Levels;
 use specter_core::say;
-use specter_core::scene::{Blend, Gloss, Glow, Material, Says, Scene, Texture};
+use specter_core::scene::{Blend, Gloss, Glow, Layer, Material, Says, Scene, Texture};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -54,6 +55,8 @@ pub struct Finish {
     pub alpha: f32,
     /// The texture's alpha does not say how solid it is.
     pub even: bool,
+    /// Its colours say nothing: it is all white.
+    pub shape: bool,
     /// Across and down, the texture's edge goes on for ever instead of the texture starting again.
     pub clamped: [bool; 2],
     /// The colours of its vertices are light, not on the screen's curve.
@@ -80,6 +83,7 @@ impl Default for Finish {
             glow_by_alpha: [0.0; 3],
             alpha: 1.0,
             even: false,
+            shape: false,
             clamped: [false; 2],
             linear_paint: false,
             mirror: false,
@@ -101,6 +105,9 @@ mod flag {
     pub const MIRROR: u32 = 2048;
     pub const MEDIUM: u32 = 4096;
     pub const LEAVING: u32 = 8192;
+    pub const FOUND: u32 = 16384;
+    pub const DRIFTS: u32 = 32768;
+    pub const SHAPE: u32 = 65536;
 }
 
 /// A colour from the screen's curve to light.
@@ -145,13 +152,18 @@ fn strength(blend: Blend) -> f32 {
 
 impl GpuMaterial {
     /// Of something the game draws, with a texture of its own.
-    pub fn moving(texture: Option<u32>, finish: &Finish, blend: Blend, levels: Levels) -> Self {
-        let mut flags = blend_flags(blend);
+    pub fn moving(texture: Option<u32>, draw: &Drawn, levels: Levels) -> Self {
+        let Drawn { finish, blend, .. } = draw;
+        let mut flags = blend_flags(*blend);
         for (on, bit) in [
             (finish.even, flag::EVEN),
+            (finish.shape, flag::SHAPE),
             (finish.clamped[0], flag::CLAMPED_U),
             (finish.clamped[1], flag::CLAMPED_V),
             (finish.mirror, flag::MIRROR),
+            // (the surroundings are too far away, and too small, to bother)
+            (draw.shines() && draw.layer != Layer::Far, flag::FOUND),
+            (draw.shines() && *blend == Blend::Alpha, flag::DRIFTS),
         ] {
             if on {
                 flags |= bit;
@@ -161,7 +173,7 @@ impl GpuMaterial {
             tint: finish.tint,
             alpha: finish.alpha,
             glow: finish.glow,
-            cutout: strength(blend),
+            cutout: strength(*blend),
             base: texture.map_or(-1, |number| number as i32),
             base2: -1,
             flags,
@@ -169,7 +181,8 @@ impl GpuMaterial {
             glow_by_alpha: finish.glow_by_alpha,
             gloss: pack_gloss(&Gloss { polish: None, ..finish.gloss }),
             polish: -1,
-            bright: levels.glow(blend),
+            // (what is in the eye is as bright as the game has it on the screen)
+            bright: if draw.glare { 0.0 } else { levels.glow(*blend) },
             half: 0.0,
         }
     }

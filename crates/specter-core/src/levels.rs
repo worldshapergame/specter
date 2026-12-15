@@ -40,7 +40,8 @@ const PI: f32 = std::f32::consts::PI;
 const LAMP: f32 = 3350.0 / (4.0 * PI);
 /// What a sign or a screen sends out where it is white, in candela per square meter.
 const SCREEN: f32 = 500.0;
-/// And a flame, as everything is taken to be whose light is added to what is behind it.
+/// And a flame, as everything is taken to be whose light is added to what is behind it, where that is as bright as the
+/// game's screen can be.
 const FLAME: f32 = 10_000.0;
 /// As bright is the game's plain white if all is to stay as it has it: a white wall outside on a dull day.
 pub const GAME_WHITE: f32 = 1000.0;
@@ -118,8 +119,16 @@ impl Levels {
             // (nothing that takes light away sends any out)
             (Blend::Multiply(_), _) => 1.0,
             (_, Levels::Game) => GAME_WHITE,
-            (Blend::Add | Blend::AddByAlpha, _) => FLAME,
+            (Blend::Add | Blend::AddByAlpha | Blend::Premultiplied, _) => FLAME,
             _ => SCREEN,
+        }
+    }
+
+    /// How bright a flame is where the game shows it white, and whether it is as bright as one anywhere else.
+    pub fn flame(self) -> (f32, bool) {
+        match self {
+            Levels::Real => (FLAME, true),
+            Levels::Game => (GAME_WHITE, false),
         }
     }
 }

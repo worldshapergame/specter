@@ -7,7 +7,7 @@ struct Captured
     float4 place; // in the picture, before the division by w
     float2 uv;
     uint color; // blue lowest
-    uint second;
+    uint alpha; // in its highest byte
 };
 
 // Beside the D3DDECLTYPEs: Source's way to put a normal into two bytes
@@ -21,6 +21,7 @@ static const uint MOVED_FLIPPED = 1; // its triangles run the other way round th
 static const uint MOVED_PAINTED = 2; // its vertices' colours count
 static const uint MOVED_LINEAR = 4;  // and are light, not on the screen's curve
 static const uint MOVED_TWO_SIDED = 8; // its triangles are written twice, once each way round
+static const uint MOVED_PAINTED_ALPHA = 16; // its vertices' alpha counts
 
 struct Moved
 {

@@ -27,7 +27,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Bands falls = sunOn(lit, skin, random, mirrored);
     Bands shows = falls * (even + clear * mirrored);
     bool moves;
-    falls = lampsFrom(lit, skin, cell, true, 0, random, moves, mirrored);
+    falls = lampsFrom(lit, skin, cell, true, true, 0, random, moves, mirrored);
     shows = shows + falls * (even + clear * mirrored);
     light[pixel].rgb += exposed(shows);
 }

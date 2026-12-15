@@ -400,6 +400,13 @@ impl Live {
         texture != 0 && self.copies.contains(&texture)
     }
 
+    /// Whether what is drawn now shows colours of a copy of the picture.
+    fn shows_copy(&mut self) -> bool {
+        let Self { textures, copies, catcher, .. } = self;
+        let mut bound = textures.bound.iter().enumerate();
+        bound.any(|(stage, at)| *at != 0 && copies.contains(at) && catcher.shows(stage))
+    }
+
     fn mark(&mut self, surface: usize) {
         let whole = Self::whole_of(surface);
         if !self.copies.contains(&whole) {
@@ -527,8 +534,9 @@ impl Live {
         if !self.in_front && !view::in_eye(&matrix) {
             self.world = Some(matrix);
         }
+        // (many only ask a copy how far away things are there, to end softly before them)
         if let Some(call) = call
-            && !from_copy
+            && !(from_copy && self.shows_copy())
             && self.on
         {
             if self.catcher.behind() && !self.in_front {

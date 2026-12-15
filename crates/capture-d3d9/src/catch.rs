@@ -1,7 +1,7 @@
 //! Takes from the game's draws what is not in the still scene: whatever moves, and whatever nobody knew of.
 
 use crate::com::{ADD_REF, Com, Unary};
-use crate::shader::{Alpha, Code, Look, Matrices, Meaning, Share, layer, look};
+use crate::shader::{Alpha, Code, Look, Matrices, Meaning, Paint, Share, layer, look};
 use crate::{dxvk, trace};
 use specter_core::game::{Constants, Drawing};
 use specter_core::known::{Corner, Known};
@@ -14,11 +14,13 @@ use std::ops::Range;
 
 /// Direct3D 9's render states, by number.
 mod state {
+    pub const Z_TEST: usize = 7;
     pub const Z_WRITE: usize = 14;
     pub const ALPHA_TEST: usize = 15;
     pub const SOURCE_BLEND: usize = 19;
     pub const TARGET_BLEND: usize = 20;
     pub const CULL: usize = 22;
+    pub const Z_FUNCTION: usize = 23;
     pub const ALPHA_LEAST: usize = 24;
     pub const ALPHA_FUNCTION: usize = 25;
     pub const ALPHA_BLEND: usize = 27;
@@ -83,6 +85,7 @@ struct Wanted {
     linear: u32,
     place: u32,
     paint: u32,
+    paint_alpha: u32,
     textures: [*mut c_void; 2],
 }
 
@@ -99,6 +102,8 @@ pub struct Caught {
     finish: Finish,
     clockwise: Option<bool>,
     on_top: bool,
+    /// As in [`Drawn`].
+    glare: bool,
     drawing: Drawing,
     /// As in [`Drawn`].
     names: [u64; 2],
@@ -181,6 +186,7 @@ impl Haul {
                     finish: caught.finish,
                     clockwise: caught.clockwise,
                     on_top: caught.on_top,
+                    glare: caught.glare,
                 };
                 match caught.drawing {
                     Drawing::Lasting => lasting.push(drawn),
@@ -261,7 +267,7 @@ fn number((usage, index): Meaning) -> u32 {
 struct Shader {
     code: Code,
     /// Which of a vertex shader's outputs are the colours of its vertices.
-    paints: Vec<Meaning>,
+    paints: Vec<Paint>,
     /// And where its matrices are.
     matrices: Option<Matrices>,
 }
@@ -285,6 +291,8 @@ pub struct Catcher {
     pixel_shader: usize,
     /// What the two make of a texture, with the constants the second one reads as they are now.
     looks: HashMap<(usize, usize, u64), Looks>,
+    /// Whether a shader's colours are made of those of the texture at a stage.
+    shown: HashMap<(usize, usize), bool>,
     /// The first of the four constants that take the world to the picture.
     picture_at: usize,
     /// And of the three that take a model to the world.
@@ -318,6 +326,7 @@ impl Catcher {
             vertex_shader: 0,
             pixel_shader: 0,
             looks: HashMap::new(),
+            shown: HashMap::new(),
             picture_at: game.map_or(0, |game| game.picture),
             model_at: game.map(|game| game.model),
             game,
@@ -339,10 +348,12 @@ impl Catcher {
     pub fn reset(&mut self) {
         self.states = [0; 256];
         for (at, value) in [
+            (state::Z_TEST, 1),
             (state::Z_WRITE, 1),
             (state::SOURCE_BLEND, 2),
             (state::TARGET_BLEND, 1),
             (state::CULL, 3),
+            (state::Z_FUNCTION, 4),
             (state::ALPHA_FUNCTION, 8),
             (state::COLOR_WRITE, 15),
         ] {
@@ -386,6 +397,7 @@ impl Catcher {
         const MOST: usize = 1 << 18;
         // An address may be given out again
         self.looks.retain(|(vertex, pixel, _), _| *vertex != shader && *pixel != shader);
+        self.shown.retain(|(pixel, _), _| *pixel != shader);
         let mut length = 1;
         // SAFETY: a shader goes on until its end mark; a comment, which may hold anything, says how long it is.
         let tokens = unsafe {
@@ -441,6 +453,13 @@ impl Catcher {
     /// Whether what is drawn now has colours.
     pub fn colors(&self) -> bool {
         self.states[state::COLOR_WRITE] & 7 != 0
+    }
+
+    /// Whether what is drawn now has its colours from the texture at `stage`.
+    pub fn shows(&mut self, stage: usize) -> bool {
+        let Some(pixel) = self.shaders.get(&self.pixel_shader) else { return true };
+        let shown = self.shown.entry((self.pixel_shader, stage));
+        *shown.or_insert_with(|| pixel.code.shows(stage, true))
     }
 
     /// The matrix that takes the world to the picture.
@@ -592,6 +611,7 @@ impl Catcher {
             linear: 1,
             place: number(PLACE),
             paint: u32::MAX,
+            paint_alpha: u32::MAX,
             textures: [std::ptr::null_mut(); 2],
         };
         let place: Transform = match self.model_at {
@@ -610,14 +630,17 @@ impl Catcher {
         let texture = bound(stage);
         wanted.textures[0] = texture as *mut c_void;
         wanted.place = number(look.as_ref().and_then(|look| look.place).unwrap_or(PLACE));
-        let paint = match &look {
-            Some(look) => look.paint,
+        let (paint, paint_alpha) = match &look {
+            Some(look) => (look.paint, look.paint_alpha),
             None => {
-                let shader = self.shaders.get(&self.vertex_shader);
-                shader.filter(|shader| shader.paints.contains(&PAINT)).map(|_| PAINT)
+                let paints = self.shaders.get(&self.vertex_shader).map_or(&[][..], |it| &it.paints);
+                let first = paints.iter().find(|paint| paint.meaning == PAINT && paint.color);
+                let first = first.map(|paint| paint.meaning);
+                (first, first)
             }
         };
         wanted.paint = paint.map_or(u32::MAX, number);
+        wanted.paint_alpha = paint_alpha.map_or(u32::MAX, number);
         // Shadows a game paints itself: the light here casts its own
         if textures.painted.contains(&texture) && matches!(blend, Blend::Multiply(_)) {
             return Ok(false);
@@ -668,6 +691,8 @@ impl Catcher {
             finish.mirror = shown.any(|texture| textures.mirror(*texture, camera));
         }
         let writes_depth = self.states[state::Z_WRITE] != 0;
+        const ALWAYS: u32 = 8;
+        let tested = self.states[state::Z_TEST] != 0 && self.states[state::Z_FUNCTION] != ALWAYS;
         let caught = Caught {
             camera: self.haul.cameras.len() - 1,
             in_front,
@@ -683,11 +708,12 @@ impl Catcher {
             on_top: self.states[state::BIAS] != 0
                 || self.states[state::SLOPE_BIAS] != 0
                 || (blend != Blend::None && !writes_depth),
+            glare: !tested && matches!(blend, Blend::Add | Blend::AddByAlpha),
             drawing,
             names: self.names(call, corners, texture),
             place: std::array::from_fn(|row| place[row][3]),
         };
-        trace::note(|| format!("as {blend:?}, {finish:?}, painted by {:#x}", wanted.paint));
+        trace::note(|| format!("as {blend:?}, {finish:?}, painted by {paint:?}, {paint_alpha:?}"));
         self.haul.caught.push(caught);
         if let Some(over) = over.filter(|over| bound(over.texture) != 0) {
             wanted.textures[0] = bound(over.texture) as *mut c_void;
@@ -767,6 +793,7 @@ impl Catcher {
             glow_by_alpha,
             alpha,
             even,
+            shape: look.shape,
             linear_paint: linear,
             ..Finish::default()
         }
@@ -783,6 +810,7 @@ impl Catcher {
             linear: 0,
             place: 0,
             paint: u32::MAX,
+            paint_alpha: u32::MAX,
             textures: [texture.0, std::ptr::null_mut()],
         })?;
         self.haul.sky = true;

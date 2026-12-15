@@ -11,7 +11,6 @@ static const uint CELLS = 1 << 18;
 // A patch is in one of so many places, one after the other
 static const uint ROW = 8;
 static const uint LAMPS = 16;
-static const uint NONE = 0xffffffff;
 
 // How far from the eye patches begin to get larger, and how wide they are up to there
 static const float NEAR = 256;
@@ -141,12 +140,16 @@ float reach(Lit lit, Skin skin, Lamp* lamp)
     return strength > 0 ? strength * skin.worth(along, lamp.radius * rsqrt(square)) : 0;
 }
 
-bool anyMoving(Lit lit)
+// How bright the light is that falls there from lamps that move and what else glows, with nothing in between.
+float movingOn(Lit lit)
 {
+    Skin skin = Skin.matt(lit.normal);
+    float sum = 0;
     for (uint i = frame->lampsFixed; i < frame->lampCount; i++)
-        if (frame->lamps[i].bright * reach(lit, Skin.matt(lit.normal), frame->lamps + i) > 0)
-            return true;
-    return false;
+        sum += frame->lamps[i].bright * reach(lit, skin, frame->lamps + i);
+    for (uint i = 0; i < frame->state->glows; i++)
+        sum += frame->glows[i].bright * reach(lit, skin, frame->glows + i);
+    return sum * PI;
 }
 
 // How much of one lamp's light there is on a surface, shadows included.
@@ -165,11 +168,12 @@ Bands lampOn(Lit lit, uint which, inout Random random, out float through)
 static const float DOUBT = 0.1;
 
 // All lamps' light on a surface: one of them, for all, picked by how much it would bring and how often it got here.
-// Those its patch knows are all weighed, as are those that move; of the others, one by chance stands for all.
+// Those its patch knows are all weighed, as are those that move, and what else `glows`; of the others, one by chance
+// stands for all.
 // `mirrored`: how bright it is for each of it, as from a mirror. What would be less bright than `least` is mostly left
 // out, and counts for more when it is not.
-Bands lampsFrom(Lit lit, Skin skin, uint cell, bool fixed, float least, inout Random random, out bool moves,
-    out float mirrored)
+Bands lampsFrom(Lit lit, Skin skin, uint cell, bool fixed, bool glows, float least, inout Random random,
+    out bool moves, out float mirrored)
 {
     moves = false;
     mirrored = 0;
@@ -225,6 +229,22 @@ Bands lampsFrom(Lit lit, Skin skin, uint cell, bool fixed, float least, inout Ra
             slot = NONE;
         }
     }
+    uint glowing = NONE;
+    for (uint i = 0; glows && i < frame->state->glows; i++)
+    {
+        float w = frame->glows[i].bright * reach(lit, skin, frame->glows + i);
+        sum += w;
+        if (w > 0 && random.next() * sum < w)
+        {
+            glowing = i;
+            weight = w;
+        }
+    }
+    if (glowing != NONE)
+    {
+        moves = true;
+        return glowOn(lit, skin, glowing, random, mirrored) * (sum / weight);
+    }
     if (picked == NONE)
         return Bands(0);
     if (least > 0)
@@ -275,8 +295,9 @@ struct Given
 
 // What a surface gives back towards `view` of all light that falls on it: of what its patch remembers, as far as that
 // will do, and traced on where not. `even` and `clear` as in `givenOn`. `sharp`: it is seen so sharply that nothing
-// straight from a light will do that is the same for a whole patch.
-Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float distance, bool sharp,
+// straight from a light will do that is the same for a whole patch. `counted`: what its patch remembers is, and only
+// what lamps that move bring there is not.
+Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float distance, bool sharp, bool counted,
     inout Random random)
 {
     Given given = {};
@@ -303,7 +324,7 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
         bool good = (gist.flags & (GIST_READY | GIST_SPLIT)) == GIST_READY;
         bool direct = good && !sharp && hasDirect(gist, lit, distance);
         sharp = false;
-        if (good)
+        if (good && !counted)
         {
             Bands known = direct ? givenOn(gist, skin, part, even, clear) : both * unpackBands(gist.rest);
             given.all = given.all + known;
@@ -311,18 +332,18 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
             given.change += known.brightness() * gist.trend;
         }
         float mirrored;
-        if (!direct)
+        if (!direct && !counted)
         {
             Bands falls = sunOn(lit, skin, random, mirrored);
             given.all = given.all + falls * (matt + clear * mirrored);
         }
         bool moves;
-        Bands lamps = lampsFrom(lit, skin, cell, !direct, 0, random, moves, mirrored);
+        Bands lamps = lampsFrom(lit, skin, cell, !direct && !counted, true, 0, random, moves, mirrored);
         lamps = lamps * (matt + clear * mirrored);
         given.all = given.all + lamps;
         if (moves)
             given.moving = given.moving + lamps;
-        if (good)
+        if (good || counted)
             return given;
         Way way = Way.on(lit, leaving(lit.normal, random.both()));
         if (dot(way.along, lit.flat) <= 0)

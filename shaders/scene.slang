@@ -44,6 +44,9 @@ static const uint MATERIAL_CLAMPED_V = 1024;
 static const uint MATERIAL_MIRROR = 2048;
 static const uint MATERIAL_MEDIUM = 4096;       // clear itself; behind it begins what dims light, its glow the colour
 static const uint MATERIAL_LEAVING = 8192;      // and here that ends
+static const uint MATERIAL_FOUND = 16384;       // where its own light falls is found otherwise than by rays that meet it
+static const uint MATERIAL_SHAPE = 65536;       // the texture's colours say nothing
+static const uint MATERIAL_DRIFTS = 32768;      // where it is turned straight to the eye, it is no light but takes it
 
 struct Material
 {
@@ -59,7 +62,7 @@ struct Material
     uint gloss; // how it mirrors, a byte each: how rough, how much it reflects, how rough where polished, what says where
     float3 glowByAlpha;
     int polish; // the texture that says where it is polished, or -1
-    float bright; // how bright its own light is where that is white
+    float bright; // how bright its own light is where that is white; 0: as bright as white is to the eye now
 };
 
 struct Eye
@@ -102,7 +105,58 @@ struct Lamp
     float bright;   // how bright an eye finds its strength
     float usual;    // and that of a lamp that comes and goes, while it is there
     float fading;   // by how much that was another a few frames ago
-    uint carried;   // not 0: the viewer holds it, and it only gets as far from them as there is room
+    uint carried;   // not 0: the viewer holds it, and it only gets as far from them as there is room; which one it is
+};
+
+// One of the game's draws that shines.
+struct Shiner
+{
+    uint* indices;
+    Vertex* vertices;
+    uint material;
+    uint triangles;
+    uint first; // the number of its first ember
+    uint count; // how many it has
+    uint how;   // into 4 to the power of how many parts each triangle is cut; and 16: the viewer holds it
+    uint spare;
+};
+
+// A place on one of them.
+struct Ember
+{
+    float3 place;
+    uint flat;   // the side it shines to, or 0: to all
+    uint2 light; // what falls from it on a surface facing it one unit away
+    float area;
+    uint spare;
+};
+
+// What shines is one light with what is near it, where it is of the same kind: so many are told apart at once, of which
+// each odd one is held by the viewer, and each second pair of them flames.
+static const uint GROUPS = 1024;
+static const uint GROUP_HELD = 1;
+static const uint GROUP_FLAMES = 2;
+static const uint NONE = 0xffffffff;
+
+struct Spark
+{
+    float3 place;
+    uint flat; // as in Ember
+};
+
+static const uint SPARKS = 8;
+
+// Something that shines in many places near each other, as one light.
+struct Glow
+{
+    Bands strength; // of all of them
+    float3 middle;
+    float radius;   // hardly any of them is further from there
+    float bright;
+    float square;   // of the radius of a ball that is as bright and shines as much
+    uint held;      // the viewer holds it
+    uint spare;
+    Spark sparks[SPARKS]; // some of the places, each for an equal share
 };
 
 // A place on a patch of the scene, where its light is looked at.
@@ -189,6 +243,8 @@ struct Seen
 
 // For Seen, where it is for later: it is seen as sharply as in a mirror, and what a whole patch remembers will not do.
 static const uint LATER_SHARP = 64;
+// And: what its patch remembers is counted already, and what moving lamps bring is not.
+static const uint LATER_MOVING = 32;
 // For Seen, in what mirrors: it is seen in a mirror itself
 static const uint SEEN_TURNED = 128;
 
@@ -198,6 +254,7 @@ struct State
     float skyMean; // the brightness of what the picture of the sky sends down
     uint2 used;    // how many patches were asked for, in frames of even and of odd number
     float held[HANDS]; // how far from the eye the lamps are that the viewer holds
+    uint glows;    // how many of them there are now
 };
 
 static const uint HANDS = 8;
@@ -240,6 +297,22 @@ struct Frame
     float skyOwn;   // how bright white in the sky's picture is, if `skyStrength` does not say
     uint spare;
     uint* meter;    // how much of the picture is how bright
+    Shiner* shiners;
+    Ember* embers;
+    Glow* glows;
+    uint4* groups;  // for each ember whose light it is part of: GROUPS of them, or NONE
+    uint shinerCount;
+    uint emberCount;
+    float flame;    // how bright a flame is where the game shows it white
+    uint burns;     // and whether it is as bright as one anywhere else
+
+    // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
+    // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
+    // is shown as `shown` times white, all that lies over each other together, that is how much there is of it.
+    float flaming(float shown)
+    {
+        return burns != 0 ? 2 * shown * shown / (1 + shown * shown * shown) : 1;
+    }
 };
 
 // The scene says where the world ends in sky: light comes from nowhere else.
@@ -325,9 +398,15 @@ Surface surfaceAt(uint instance, uint part, uint triangle, float2 corner, float3
     Instance m = frame.instances[instance];
     Part p = m.parts[part];
     uint first = p.firstIndex + triangle * 3;
-    Vertex a = m.vertices[m.indices[first]];
-    Vertex b = m.vertices[m.indices[first + 1]];
-    Vertex c = m.vertices[m.indices[first + 2]];
+    Surface s = surfaceOn(m.vertices[m.indices[first]], m.vertices[m.indices[first + 1]],
+        m.vertices[m.indices[first + 2]], corner, toWorld);
+    s.material = m.material == OWN_MATERIAL ? p.material : m.material;
+    return s;
+}
+
+// The same from the triangle's corners, without a word on its material.
+Surface surfaceOn(Vertex a, Vertex b, Vertex c, float2 corner, float3x4 toWorld)
+{
     float3 w = float3(1 - corner.x - corner.y, corner);
     float3 ab = mul((float3x3)toWorld, b.position - a.position);
     float3 ac = mul((float3x3)toWorld, c.position - a.position);
@@ -345,7 +424,7 @@ Surface surfaceAt(uint instance, uint part, uint triangle, float2 corner, float3
     s.uv = a.uv * w.x + b.uv * w.y + c.uv * w.z;
     s.second = a.second * w.x + b.second * w.y + c.second * w.z;
     s.paint = unpackPaint(a.paint) * w.x + unpackPaint(b.paint) * w.y + unpackPaint(c.paint) * w.z;
-    s.material = m.material == OWN_MATERIAL ? p.material : m.material;
+    s.material = 0;
     float2 u = b.uv - a.uv, v = c.uv - a.uv;
     s.texelSpread = sqrt(abs(u.x * v.y - u.y * v.x) / max(area, 1e-20));
     return s;
@@ -411,13 +490,27 @@ Shown shownAt(Material m, Surface s, float footprint)
         color = texel(m.base, uv, footprint, m.flags);
     if (m.base2 >= 0 && second > 0)
         color = lerp(color, texel(m.base2, uv, footprint, m.flags), second);
+    if ((m.flags & MATERIAL_SHAPE) != 0)
+        color.rgb = 1;
     float byAlpha = color.a * s.paint.a;
     color.rgb *= s.paint.rgb;
     Shown shown;
     shown.color = color.rgb * max(m.tint + byAlpha * m.tintByAlpha, 0);
-    shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0) * m.bright;
+    shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0) * (m.bright > 0 ? m.bright : 1 / frame->exposure);
     shown.alpha = m.alpha * ((m.flags & MATERIAL_EVEN) != 0 ? s.paint.a : byAlpha);
+    // Screens and signs stand somewhere in the world. Smoke is drawn on cards, each as flat as the picture itself
+    if ((m.flags & MATERIAL_DRIFTS) != 0 && abs(dot(s.flat, frame->eye.forward)) > 0.99995)
+    {
+        shown.color += shown.glow / m.bright;
+        shown.glow = 0;
+    }
     return shown;
+}
+
+// Whether its own light lies over whatever is behind it: then it is a flame, or a spark, and as bright as one.
+bool flames(Material m)
+{
+    return (m.flags & (MATERIAL_ADD | MATERIAL_PREMULTIPLIED)) != 0 && m.bright > 0;
 }
 
 // How a place on a surface gives back light as from a mirror, or many tiny ones that lean a little.

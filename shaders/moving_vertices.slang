@@ -18,9 +18,10 @@ void main(uint3 id : SV_DispatchThreadID)
     to.normal = 0;
     to.uv = from.uv;
     to.second = 0;
-    uint4 c = from.color >> uint4(16, 8, 0, 24) & 0xff;
+    uint3 c = from.color >> uint3(16, 8, 0) & 0xff;
     if ((moved->flags & MOVED_LINEAR) != 0)
-        c.xyz = uint3(toCurve(c.x), toCurve(c.y), toCurve(c.z));
-    to.paint = (moved->flags & MOVED_PAINTED) != 0 ? c.x | c.y << 8 | c.z << 16 | c.w << 24 : 0xffffffff;
+        c = uint3(toCurve(c.x), toCurve(c.y), toCurve(c.z));
+    to.paint = (moved->flags & MOVED_PAINTED) != 0 ? c.x | c.y << 8 | c.z << 16 : 0xffffff;
+    to.paint |= (moved->flags & MOVED_PAINTED_ALPHA) != 0 ? from.alpha & 0xff000000 : 0xff000000;
     moved->to[moved->firstVertex + id.x] = to;
 }

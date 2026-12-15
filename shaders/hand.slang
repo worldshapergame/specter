@@ -26,7 +26,7 @@ void main()
         float meter = frame->unitsPerMeter;
         float wanted = min(whole, max(space - ROOM * meter, FRONT * meter));
         // A hand takes a moment, but never goes through the wall
-        float* held = &frame->state->held[(i - frame->lampsFixed) % HANDS];
+        float* held = &frame->state->held[(frame->lamps[i].carried - 1) % HANDS];
         float now = *held > 0 ? lerp(*held, wanted, 0.2) : wanted;
         now = clamp(now, 0, max(space - LAST * meter, 0));
         *held = now;

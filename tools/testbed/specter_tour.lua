@@ -20,6 +20,7 @@ if SERVER then
         ent:SetPos(pos)
         ent:SetAngles(ang)
         if thing.color then ent:SetColor(Color(unpack(thing.color))) end
+        for key, value in pairs(thing.keys or {}) do ent:SetKeyValue(key, tostring(value)) end
         if thing.kind == "fire" then
             for key, value in pairs({ health = 1000, firesize = 64, fireattack = 1, damagescale = 0, StartDisabled = 0, spawnflags = 1 + 2 + 4 + 128 }) do
                 ent:SetKeyValue(key, value)

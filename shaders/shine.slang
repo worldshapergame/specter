@@ -25,7 +25,7 @@ struct KnownGlints : Glints
             all = falls * (mirrored / kept);
         }
         bool moves;
-        Bands falls = lampsFrom(lit, skin, wantCell(lit), true, least, random, moves, mirrored);
+        Bands falls = lampsFrom(lit, skin, wantCell(lit), true, false, least, random, moves, mirrored);
         return all + falls * mirrored;
     }
 };
@@ -50,6 +50,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Way way = Way.on(lit, glanced(skin, lit.flat, random.both(), share));
     way.spread = max(skin.lean, frame->spread);
     way.carried = clear * share;
+    way.glows = true;
     way.follows = true;
     Lit there;
     Bands color;

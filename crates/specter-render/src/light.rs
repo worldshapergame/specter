@@ -35,7 +35,8 @@ pub struct GpuLamp {
     usual: f32,
     /// By how much that was another a few frames ago.
     fading: f32,
-    /// Not 0: the viewer holds it, and it only gets as far from them as there is room.
+    /// Not 0: the viewer holds it, and it only gets as far from them as there is room. Then it is the same from frame to
+    /// frame.
     carried: u32,
 }
 
@@ -75,6 +76,19 @@ impl GpuLamp {
             }
         }
         all
+    }
+
+    /// Whether there is any light of it at all.
+    pub fn shines(&self) -> bool {
+        self.bright > 0.0
+    }
+
+    /// The lamp with this number in the game's list, which those held are known by.
+    pub fn numbered(mut self, number: usize) -> Self {
+        if self.carried != 0 {
+            self.carried = number as u32 + 1;
+        }
+        self
     }
 
     /// The same lamp, but as if it always had been this much stronger.

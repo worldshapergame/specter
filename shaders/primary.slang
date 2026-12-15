@@ -26,6 +26,9 @@ struct Sight
     float spread;
     Bands found;
     Bands clear;
+    // What comes from flames, and how bright that is on the game's screen
+    Bands flamed;
+    float onScreen;
     Random random;
     // LAYER_OWN, once it has been turned back
     uint own;
@@ -174,7 +177,7 @@ struct Sight
             since = hit.distance;
             float wide = footprint(s, along, hit.distance, spread);
             Shown shown = shownAt(m, s, wide);
-            if (frame->view == VIEW_PLAIN)
+            if (frame->view == VIEW_PLAIN && m.bright > 0)
                 shown.glow /= m.bright;
             if (frame->view == VIEW_NORMAL || frame->view == VIEW_MATERIAL)
             {
@@ -222,7 +225,17 @@ struct Sight
                 mirrors = 0;
             }
             if (any(shown.glow > 0))
-                found = found + clear * lightBands(shown.glow) * (amount * (1 - mirrors));
+            {
+                Bands glow = clear * lightBands(shown.glow) * (amount * (1 - mirrors));
+                if (flames(m) && frame->view == VIEW_COLOR)
+                {
+                    flamed = flamed + glow;
+                    onScreen += max(shown.glow.x, max(shown.glow.y, shown.glow.z)) * amount * (1 - mirrors)
+                        * clear.most() / frame->flame;
+                }
+                else
+                    found = found + glow;
+            }
             if (any(shown.color > 0) || mirrors > 0)
                 offer(here, shown.color, mirrors, amount);
             if (add)
@@ -271,6 +284,8 @@ void main(uint3 id : SV_DispatchThreadID)
         if (sight.clear.brightness() > sight.guide.weight)
             sight.guide.any = false;
     }
+    if (sight.onScreen > 0)
+        sight.found = sight.found + sight.flamed * frame->flaming(sight.onScreen);
     light[pixel] = float4(exposed(sight.found), 1);
     uint number = pixel.y * frame->size.x + pixel.x;
     sight.lit.color = pack(sight.share * sight.weights, sight.random.next());
