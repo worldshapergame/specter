@@ -192,7 +192,11 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         half,
         leaving: number("$abovewater") == Some(0.0),
     });
+    // With full contrast the engine shows the square of what is mirrored. Rooms are about a fourth as bright as white, so
+    // all but lamps is hardly seen then: that is how plaster and rock are drawn, and nobody takes them for polished
+    let contrast = number("$envmapcontrast").unwrap_or(0.0).clamp(0.0, 1.0);
     let mirrored = text("$envmap").map(|_| color("$envmaptint").into_iter().fold(0.0, f32::max));
+    let mirrored = mirrored.map(|tint| tint * (1.0 - 0.75 * contrast));
     let mirrored = if bends { Some(1.0) } else { mirrored };
     let power = number("$phongexponent").filter(|power| *power > 0.0);
     let highlight = on("$phong") && number("$phongboost") != Some(0.0);

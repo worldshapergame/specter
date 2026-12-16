@@ -255,12 +255,17 @@ struct Sight
             }
             else if ((m.flags & MATERIAL_MIRROR) != 0)
             {
-                // However many mirrors follow each other, chance ends it: the less is left, the sooner
+                // However many mirrors follow each other, chance ends it: the less is left, the sooner. Not while much is,
+                // for a pixel that ends here knows nothing of what its neighbours show, and what clears the noise from
+                // the picture would take it for a hole
                 clear = clear * SILVER;
-                float left = clear.most();
-                if (random.next() >= left)
-                    return false;
-                clear = clear * (1 / left);
+                float left = clear.most() / DIM;
+                if (left < 1)
+                {
+                    if (random.next() >= left)
+                        return false;
+                    clear = clear * (1 / left);
+                }
                 from = outOf(here.place, s.flat);
                 along = reflect(along, s.flat);
                 turn.mirror(s.flat);
@@ -330,6 +335,8 @@ struct Sight
     }
 };
 
+// What mirrors still give back of the light before chance may end a row of them
+static const float DIM = 0.5;
 static const float FAINT = 0.05;
 
 float luminance(float3 color)

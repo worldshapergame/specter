@@ -34,8 +34,10 @@ pub struct Options {
 const CONTRAST: f32 = 1.15;
 
 /// The cleaning puts many pictures together, each moved by a part of a pixel, and finds more in them than one shows. So
-/// textures can be twice as sharp as for a picture that is shown as it is, and shimmer no more than they did.
-const SHARP: f32 = 0.5;
+/// textures can be sharper than for a picture that is shown as it is, and shimmer no more than they did. Not twice: then
+/// what repeats as finely as rows of bricks far away changes from one picture to the next, and the cleaning keeps
+/// none of them (a fifth of the light from pixel to pixel, where the plain game has 0.15%; at three quarters, 0.3%).
+const SHARP: f32 = 0.75;
 
 impl Default for Options {
     fn default() -> Self {

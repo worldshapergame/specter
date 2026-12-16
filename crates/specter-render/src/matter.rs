@@ -1,7 +1,7 @@
 //! Makes the pictures that say, for each place on a surface, which way it leans and what it is like, out of what the game
 //! has of it.
 
-use crate::gpu::{self, Buffer, Gpu, Held, Image, Work, full_barrier};
+use crate::gpu::{self, Buffer, Gpu, Held, Image, Work, full_barrier, to_half};
 use crate::kernel::Kernel;
 use crate::learned::{Fine, Look, MARGIN, Net, Thought};
 use crate::moving::{BASES, Drawn};
@@ -229,7 +229,7 @@ struct Job {
     learned: u64,
     wide: [u32; 2],
     deep: f32,
-    holes: f32,
+    used: u32,
 }
 
 /// `Job` in shaders/deepen.slang.
@@ -332,6 +332,7 @@ impl Matter {
         let number = |texture: Option<u32>| texture.map_or(-1, |number| number as i32);
         let [rough, polished, metal] = from.numbers.map(f32::from_bits);
         let [least, most] = from.powers.map_or([0; 2], |(_, range)| range).map(f32::from_bits);
+        let used = |clue| from.clues.get(clue).unwrap_or(0.0);
         let all = Job {
             last: room + whole.places * PLACE,
             leans: number(from.leans.map(|(texture, _)| texture)),
@@ -348,7 +349,8 @@ impl Matter {
             deep: from.heights.map_or(0.0, |(_, deep)| f32::from_bits(deep)),
             learned: learned.map_or(0, |thought| thought.room),
             wide: learned.map_or([0; 2], |thought| thought.size),
-            holes: from.clues.get(Clue::Cut).unwrap_or(0.0),
+            used: u32::from(to_half(used(Clue::Cut)))
+                | u32::from(to_half(used(Clue::FacesDown))) << 16,
             ..Job::zeroed()
         };
         let (device, commands) = (&gpu.device, work.commands);

@@ -41,7 +41,11 @@ struct Job
     uint64_t learned_; // a `Verdict`, then what the network says of each place: two times four halves; or 0
     uint2 wide;        // so many places there are, `MARGIN` of them beyond each edge
     float deep;        // how far it is from the lowest to the highest that `heights` has, as a share of the texture's width
-    float holes;       // how much of it is cut out along the texture's alpha: leaves one by one, say
+    uint used; // two halves: how much of it is cut out along the texture's alpha, leaves one by one, say; and how much faces down
+
+    float holes() { return f16tof32(used); }
+
+    float down() { return f16tof32(used >> 16); }
 };
 
 // As in shaders/net.slang
@@ -148,6 +152,11 @@ static const uint SNOW = 15;
 static const float CRUMBS = 0.3;
 static const float BLADES = 1;
 static const float IN_GAPS = 0.75;
+static const float CURLS = 0.5;
+
+// Nobody polishes a ceiling, nor does anyone walk it smooth: the panels, plaster and paint of scanned ones are 0.69 to 0.77
+// rough. In a flat picture they look like anything else that is pale and even.
+static const float CEILING = 0.75;
 
 // How likely each kind is for some of it, as logarithms that do not add up to anything.
 void likelyAt(uint2 cell, float share, inout float4 likely[KINDS / 4])
@@ -189,7 +198,7 @@ float2 gapsAt(uint2 at)
         likely[k] = exp(likely[k] - most);
         all += dot(likely[k], 1);
     }
-    float blades = likely[PLANTS / 4][PLANTS % 4] / all * (1 - job.holes);
+    float blades = likely[PLANTS / 4][PLANTS % 4] / all * (1 - job.holes());
     float crumbs = (likely[EARTH / 4][EARTH % 4] + likely[SNOW / 4][SNOW % 4]) / all;
     return float2(blades * IN_GAPS, blades * BLADES + crumbs * CRUMBS);
 }
@@ -275,11 +284,14 @@ Place look(uint2 at)
         float says = saturate((1 - rough / DULL) * 4) * 0.5;
         rough = exp(lerp(-log(1 + exp(-first.z)), log(max(rough, 0.02)), says));
         metal = max(metal, 1 / (1 + exp(-first.w - verdict->metal)));
+        float ceiling = smoothstep(0.75, 0.95, job.down()) * (1 - saturate(metal)) * (1 - 2 * says);
+        rough = max(rough, lerp(rough, CEILING, ceiling));
         lift = exp(verdict->light - second.y) * verdict->brighter;
         gaps = gapsAt(at) * (1 - saturate(metal));
     }
     rough *= rough;
-    place.rough = rough * rough + gaps.y;
+    // Leaves and twigs that are cut out of something flat are round, or curl: they lean every way, and never shine as one
+    place.rough = rough * rough + gaps.y + job.holes() * CURLS;
     place.like = bytes(float4(metal, log2(max(lift, 0.25)) / 6 + 1.0 / 3, gaps.x, outwards));
     return place;
 }
