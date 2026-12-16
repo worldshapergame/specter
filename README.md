@@ -72,6 +72,11 @@ pictures and frame times in `runs/<name>`. With `SPECTER_GAME=none` Specter play
 knows of Garry's Mod, which is how other games will look to it. The goal is 150 frames a second at 1366x768 on a GeForce
 RTX 5060 Ti, without frame generation.
 
+`tools/live/game.py start` keeps one such game running while Specter changes: `tools/live/shaders.py` compiles each
+shader you save and the game makes it into a new kernel before its next frame, `tools/live/set.py NAME=value` retunes
+it, and `game.py say`, `shot` and `log` talk to it. A shader that does not compile leaves the game as it was. Changes to
+Rust code, or to the structs it shares with the shaders, still need a new build and game.
+
 Garry's Mod can draw on a thread of its own, which is up to a third faster with Specter on places with much to draw.
 It is off in the game as it comes: start it with
 `+gmod_mcore_test 1 +mat_queue_mode 2 +cl_threaded_bone_setup 1`, or put that after `--` for `tour.py`.

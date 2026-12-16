@@ -14,6 +14,7 @@ mod light;
 mod matter;
 mod moving;
 mod options;
+mod reload;
 mod renderer;
 mod shelf;
 mod store;

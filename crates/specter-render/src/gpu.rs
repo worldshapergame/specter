@@ -333,6 +333,8 @@ pub struct Held {
     /// Numbers of textures and materials, for the store to give out again.
     pub textures: Vec<u32>,
     pub materials: Vec<u32>,
+    /// Kernels that were made anew while the game runs.
+    pub pipelines: Vec<vk::Pipeline>,
 }
 
 impl Held {
@@ -343,6 +345,10 @@ impl Held {
         }
         self.buffers.drain(..).for_each(|buffer| gpu.free(buffer));
         self.images.drain(..).for_each(|image| gpu.free_image(image));
+        for pipeline in self.pipelines.drain(..) {
+            // SAFETY: as above.
+            unsafe { gpu.device.destroy_pipeline(pipeline, None) };
+        }
     }
 }
 

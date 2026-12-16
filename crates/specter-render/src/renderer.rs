@@ -11,7 +11,7 @@ use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
 use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
 use crate::store::{Shown, Still, Store};
-use crate::{Error, Light, Options, Result, learned, matter};
+use crate::{Error, Light, Options, Result, learned, matter, reload};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
@@ -287,6 +287,41 @@ const TRACED: [(&str, vk::Format); 7] = [
 const SURFACES: u32 = 11;
 const CLEAN: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
+/// The renderer's kernels by the name of their shader, with the code built in.
+macro_rules! built_in {
+    ($($name:literal),* $(,)?) => {
+        [$(($name, include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &[u8])),*]
+    };
+}
+const KERNELS: [(&str, &[u8]); 21] = built_in![
+    "sky",
+    "hand",
+    "primary",
+    "fresh",
+    "bounce",
+    "keep",
+    "learn",
+    "shine",
+    "later",
+    "mirrored",
+    "light",
+    "truth",
+    "glow",
+    "gather",
+    "dazzle",
+    "glare",
+    "eye",
+    "spread",
+    "finish",
+    "moving_vertices",
+    "moving_triangles",
+];
+
+/// The code built in for the kernel NAME, which is one of `KERNELS`.
+fn built(name: &str) -> &'static [u8] {
+    KERNELS.iter().find(|(known, _)| *known == name).map_or(&[], |(_, code)| code)
+}
+
 /// The last frame's, for the next one.
 struct Before {
     camera: Camera,
@@ -372,6 +407,8 @@ pub struct Renderer {
     picture: Option<Image>,
     /// What left the scene since the last frame, held by the next one until it is done.
     leaving: Held,
+    /// Which code each kernel was made from, for kernels that change while the game runs.
+    live: reload::Seen,
 }
 
 impl Renderer {
@@ -424,50 +461,29 @@ impl Renderer {
                     .descriptor_pool(pool)
                     .set_layouts(&[set_layout; SLOTS]),
             )?;
-            let sky = include_bytes!(concat!(env!("OUT_DIR"), "/sky.spv"));
-            let sky = Kernel::new(device, layout, sky)?;
-            let hand = include_bytes!(concat!(env!("OUT_DIR"), "/hand.spv"));
-            let hand = Kernel::new(device, layout, hand)?;
-            let primary = include_bytes!(concat!(env!("OUT_DIR"), "/primary.spv"));
-            let primary = Kernel::new(device, layout, primary)?;
-            let fresh = include_bytes!(concat!(env!("OUT_DIR"), "/fresh.spv"));
-            let fresh = Kernel::new(device, layout, fresh)?;
-            let bounce = include_bytes!(concat!(env!("OUT_DIR"), "/bounce.spv"));
-            let bounce = Kernel::new(device, layout, bounce)?;
-            let keep = include_bytes!(concat!(env!("OUT_DIR"), "/keep.spv"));
-            let keep = Kernel::new(device, layout, keep)?;
-            let learn = include_bytes!(concat!(env!("OUT_DIR"), "/learn.spv"));
-            let learn = Kernel::new(device, layout, learn)?;
-            let shine = include_bytes!(concat!(env!("OUT_DIR"), "/shine.spv"));
-            let shine = Kernel::new(device, layout, shine)?;
-            let later = include_bytes!(concat!(env!("OUT_DIR"), "/later.spv"));
-            let later = Kernel::new(device, layout, later)?;
-            let mirrored = include_bytes!(concat!(env!("OUT_DIR"), "/mirrored.spv"));
-            let mirrored = Kernel::new(device, layout, mirrored)?;
-            let light = include_bytes!(concat!(env!("OUT_DIR"), "/light.spv"));
-            let light = Kernel::new(device, layout, light)?;
-            let truth = include_bytes!(concat!(env!("OUT_DIR"), "/truth.spv"));
-            let truth = Kernel::new(device, layout, truth)?;
-            let glow = include_bytes!(concat!(env!("OUT_DIR"), "/glow.spv"));
-            let glow = Kernel::new(device, layout, glow)?;
-            let gather = include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv"));
-            let gather = Kernel::new(device, layout, gather)?;
-            let dazzle = include_bytes!(concat!(env!("OUT_DIR"), "/dazzle.spv"));
-            let dazzle = Kernel::new(device, layout, dazzle)?;
-            let glare = include_bytes!(concat!(env!("OUT_DIR"), "/glare.spv"));
-            let glare = Kernel::new(device, layout, glare)?;
-            let meter = include_bytes!(concat!(env!("OUT_DIR"), "/eye.spv"));
-            let meter = Kernel::new(device, layout, meter)?;
-            let spread = include_bytes!(concat!(env!("OUT_DIR"), "/spread.spv"));
-            let spread = Kernel::new(device, layout, spread)?;
-            let finish = include_bytes!(concat!(env!("OUT_DIR"), "/finish.spv"));
-            let finish = Kernel::new(device, layout, finish)?;
-            let vertices = include_bytes!(concat!(env!("OUT_DIR"), "/moving_vertices.spv"));
-            let triangles = include_bytes!(concat!(env!("OUT_DIR"), "/moving_triangles.spv"));
+            let sky = Kernel::new(device, layout, built("sky"))?;
+            let hand = Kernel::new(device, layout, built("hand"))?;
+            let primary = Kernel::new(device, layout, built("primary"))?;
+            let fresh = Kernel::new(device, layout, built("fresh"))?;
+            let bounce = Kernel::new(device, layout, built("bounce"))?;
+            let keep = Kernel::new(device, layout, built("keep"))?;
+            let learn = Kernel::new(device, layout, built("learn"))?;
+            let shine = Kernel::new(device, layout, built("shine"))?;
+            let later = Kernel::new(device, layout, built("later"))?;
+            let mirrored = Kernel::new(device, layout, built("mirrored"))?;
+            let light = Kernel::new(device, layout, built("light"))?;
+            let truth = Kernel::new(device, layout, built("truth"))?;
+            let glow = Kernel::new(device, layout, built("glow"))?;
+            let gather = Kernel::new(device, layout, built("gather"))?;
+            let dazzle = Kernel::new(device, layout, built("dazzle"))?;
+            let glare = Kernel::new(device, layout, built("glare"))?;
+            let meter = Kernel::new(device, layout, built("eye"))?;
+            let spread = Kernel::new(device, layout, built("spread"))?;
+            let finish = Kernel::new(device, layout, built("finish"))?;
             let makers = Makers {
                 layout,
-                vertices: Kernel::new(device, layout, vertices)?.pipeline,
-                triangles: Kernel::new(device, layout, triangles)?.pipeline,
+                vertices: Kernel::new(device, layout, built("moving_vertices"))?.pipeline,
+                triangles: Kernel::new(device, layout, built("moving_triangles"))?.pipeline,
             };
             let mut slots = Vec::new();
             for set in sets {
@@ -570,6 +586,7 @@ impl Renderer {
                 timed: 0,
                 picture: None,
                 leaving: Held::default(),
+                live: reload::Seen::built(KERNELS.map(|(name, _)| name)),
                 store,
             })
         }
@@ -777,6 +794,54 @@ impl Renderer {
         })
     }
 
+    /// Makes the kernels whose code changed in the live folder anew; one that cannot be made stays as it was.
+    fn reload(&mut self) {
+        for (name, code) in self.live.changed() {
+            let code = code.as_deref().unwrap_or(built(name));
+            let device = &self.store.gpu.device;
+            let made = reload::spirv(code).and_then(|()| {
+                Kernel::new(device, self.layout, code).map_err(|error| error.to_string())
+            });
+            match (made, self.pipeline(name)) {
+                (Ok(kernel), Some(pipeline)) => {
+                    let old = std::mem::replace(pipeline, kernel.pipeline);
+                    self.leaving.pipelines.push(old);
+                    specter_core::say!("kernel {name} made anew");
+                }
+                (Ok(_), None) => unreachable!("a kernel not in KERNELS"),
+                (Err(error), _) => specter_core::say!("kernel {name} stays as it was: {error}"),
+            }
+        }
+    }
+
+    /// The kernel made from the shader NAME.
+    fn pipeline(&mut self, name: &str) -> Option<&mut vk::Pipeline> {
+        Some(match name {
+            "sky" => &mut self.sky.pipeline,
+            "hand" => &mut self.hand.pipeline,
+            "primary" => &mut self.primary.pipeline,
+            "fresh" => &mut self.fresh.pipeline,
+            "bounce" => &mut self.bounce.pipeline,
+            "keep" => &mut self.keep.pipeline,
+            "learn" => &mut self.learn.pipeline,
+            "shine" => &mut self.shine.pipeline,
+            "later" => &mut self.later.pipeline,
+            "mirrored" => &mut self.mirrored.pipeline,
+            "light" => &mut self.light.pipeline,
+            "truth" => &mut self.truth.pipeline,
+            "glow" => &mut self.glow.pipeline,
+            "gather" => &mut self.gather.pipeline,
+            "dazzle" => &mut self.dazzle.pipeline,
+            "glare" => &mut self.glare.pipeline,
+            "eye" => &mut self.meter.pipeline,
+            "spread" => &mut self.spread.pipeline,
+            "finish" => &mut self.finish.pipeline,
+            "moving_vertices" => &mut self.makers.vertices,
+            "moving_triangles" => &mut self.makers.triangles,
+            _ => return None,
+        })
+    }
+
     /// Records one picture of the scene and everything the game drew, and its copy to `target` if there is one. What comes
     /// back has to be handed to the card, and in the order it was recorded.
     pub fn record(
@@ -792,6 +857,7 @@ impl Renderer {
         }
         self.read_times();
         self.look();
+        self.reload();
         self.cleaner.tidy(number);
         // Without a scene of its own, everything there is was drawn by the game
         let (units_per_meter, far_scale, still_number) = self
