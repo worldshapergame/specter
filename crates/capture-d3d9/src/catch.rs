@@ -310,6 +310,31 @@ struct Shader {
 /// What another pass over a draw has in common with it: vertices, indices, camera, the rest of the call, and its place.
 type Same = (usize, usize, usize, [u32; 4], u64, [u32; 12]);
 
+/// What was drawn in this frame, to tell what is drawn over it again.
+#[derive(Default)]
+struct Passes(HashMap<Same, [Option<Range<usize>>; 3]>);
+
+impl Passes {
+    /// The place for triangles seen from both sides, or from where their corners go round one way or the other.
+    fn side(clockwise: Option<bool>) -> usize {
+        clockwise.map_or(0, |clockwise| 1 + usize::from(clockwise))
+    }
+
+    /// What was caught of the same triangles, seen from the same side. From the other side they are another surface: the
+    /// inside of a body, or the far side of a glass, which games draw first.
+    fn before(&self, key: &Same, clockwise: Option<bool>) -> Option<Range<usize>> {
+        let sides = self.0.get(key)?;
+        let side = Self::side(clockwise);
+        let mut of =
+            sides.iter().enumerate().filter(|(at, _)| side == 0 || *at == 0 || *at == side);
+        of.find_map(|(_, caught)| caught.clone())
+    }
+
+    fn keep(&mut self, key: Same, clockwise: Option<bool>, caught: Range<usize>) {
+        self.0.entry(key).or_default()[Self::side(clockwise)] = Some(caught);
+    }
+}
+
 /// The parts of pixel shader constants that make the whole picture brighter or darker, by number and part: what the game's
 /// own exposure is in, which says nothing of the things in the picture.
 #[derive(Default)]
@@ -380,7 +405,7 @@ pub struct Catcher {
     /// The matrix the last camera was made from.
     matrix: [[f32; 4]; 4],
     /// What was drawn for this picture, to know another pass over it.
-    seen: HashMap<Same, Range<usize>>,
+    seen: Passes,
     /// The textures of what stays, each with a reference: the game may let go of them while they are shown.
     lasting: Vec<Com>,
     /// Those of what stayed before, and for how many frames more the card may be using them.
@@ -552,7 +577,7 @@ impl Catcher {
             indices: 0,
             haul: Haul::default(),
             matrix: [[0.0; 4]; 4],
-            seen: HashMap::new(),
+            seen: Passes::default(),
             lasting: Vec::new(),
             leaving: Vec::new(),
             stale: false,
@@ -766,6 +791,15 @@ impl Catcher {
         Blend::None
     }
 
+    /// Which way the corners of what is shown go round; `None`: both are.
+    fn clockwise(&self) -> Option<bool> {
+        match self.states[state::CULL] {
+            1 => None,
+            2 => Some(false),
+            _ => Some(true),
+        }
+    }
+
     /// Whether the draw is all part of the still scene.
     fn known(&self, known: &Known, place: &Transform, wanted: &Wanted) -> bool {
         type Sample =
@@ -945,10 +979,11 @@ impl Catcher {
             indices,
             std::array::from_fn(|i| place[i / 4][i % 4].to_bits()),
         );
-        if let Some(before) = self.seen.get(&key) {
+        let clockwise = self.clockwise();
+        if let Some(before) = self.seen.before(&key, clockwise) {
             // The player's own body after all, seen from outside
             if drawing == Drawing::Usual {
-                let before = self.haul.caught.get_mut(before.clone()).into_iter().flatten();
+                let before = self.haul.caught.get_mut(before).into_iter().flatten();
                 before.for_each(|caught| caught.drawing = drawing);
             }
             return Ok(false);
@@ -984,11 +1019,7 @@ impl Catcher {
             shape,
             blend,
             finish,
-            clockwise: match self.states[state::CULL] {
-                1 => None,
-                2 => Some(false),
-                _ => Some(true),
-            },
+            clockwise,
             on_top,
             glare: !tested && matches!(blend, Blend::Add | Blend::AddByAlpha),
             drawing,
@@ -1020,7 +1051,7 @@ impl Catcher {
             let second = Caught { blend: Blend::Alpha, on_top: true, finish, names, ..caught };
             self.haul.caught.push(second);
         }
-        self.seen.insert(key, first..self.haul.len());
+        self.seen.keep(key, clockwise, first..self.haul.len());
         Ok(true)
     }
 
@@ -1141,7 +1172,8 @@ impl Catcher {
     /// there is a second name without their place.
     fn names(&self, call: &Call, indices: u64, corners: u32, texture: usize) -> [u64; 2] {
         let (buffer, offset, stride) = self.vertices;
-        let what = [texture as u64, self.vertex_shader as u64, u64::from(corners)];
+        let side = Passes::side(self.clockwise()) as u64;
+        let what = [texture as u64, self.vertex_shader as u64, side << 32 | u64::from(corners)];
         let lies =
             [buffer as u64, self.indices as u64, u64::from(offset) << 32 | u64::from(stride)];
         let begins = [u64::from(call.base as u32) << 32 | u64::from(call.lowest), indices];
@@ -1229,7 +1261,7 @@ impl Catcher {
 
     /// Hands over what was caught since the last time; DXVK's own list has to go the same way.
     pub fn haul(&mut self) -> Haul {
-        self.seen.clear();
+        self.seen.0.clear();
         self.haul.folded_normals = self.game.is_some_and(|game| game.folded_normals);
         self.haul.renewed |= std::mem::take(&mut self.stale);
         self.haul.gone = self.resting.gone();
@@ -1292,5 +1324,26 @@ mod tests {
             }
         }
         assert_eq!(standing([[0.0; 4]; 4], [[0.0; 4]; 4]), None);
+    }
+
+    #[test]
+    fn sides_of_the_same_triangles() {
+        let key = |at| (at, 0, 0, [0; 4], 0, [0; 12]);
+        let (one, other) = (Some(false), Some(true));
+        let mut passes = Passes::default();
+        // The inside of something, then its outside, and more light over that
+        passes.keep(key(1), one, 0..1);
+        assert_eq!(passes.before(&key(1), other), None);
+        passes.keep(key(1), other, 1..2);
+        assert_eq!(passes.before(&key(1), one), Some(0..1));
+        assert_eq!(passes.before(&key(1), other), Some(1..2));
+        assert!(passes.before(&key(1), None).is_some());
+        // Both sides at once are either of them
+        passes.keep(key(2), None, 2..3);
+        assert_eq!(
+            [one, other, None].map(|side| passes.before(&key(2), side)),
+            [2; 3].map(|n| Some(n..n + 1))
+        );
+        assert_eq!(passes.before(&key(3), None), None);
     }
 }
