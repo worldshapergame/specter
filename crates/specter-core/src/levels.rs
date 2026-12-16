@@ -102,6 +102,9 @@ impl Levels {
         let color = sky.filter(|_| stated > 0.0).unwrap_or([1.0; 3]);
         match self {
             Levels::Real => {
+                // MUST BE MADE UNIVERSAL: z is taken as up. A game whose up is another axis (a sun found from its
+                // shadows, in a game nothing is known of) gets the sun's height wrong; up is to come from the camera or
+                // the game, not from towards[2].
                 let height = sun.map_or(HEIGHT, |sun| sun.towards[2]);
                 let of_sun = part(brightness(strength), usual.sun);
                 let of_sky = part(stated, usual.sky).max(part(picture, DAY_SKY));

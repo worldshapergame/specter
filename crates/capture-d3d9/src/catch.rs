@@ -6,6 +6,7 @@ use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
     Alpha, Code, Look, Made, Matrices, Meaning, Paint, Share, Traits, alike, layer, look, scales,
 };
+use crate::sun::{self, Suns};
 use crate::{dxvk, trace};
 use specter_core::clues::{Clue, Clues, Shine};
 use specter_core::game::{Constants, Drawing};
@@ -159,6 +160,8 @@ pub struct Haul {
     folded_normals: bool,
     /// What stays was drawn anew.
     renewed: bool,
+    /// The way to the sun, where the game's shadows tell it.
+    pub sun: Option<[f32; 3]>,
 }
 
 impl Haul {
@@ -417,6 +420,8 @@ pub struct Catcher {
     /// The cameras those come to, and the one of the draw now, once it is believed.
     cameras: Cameras,
     solved: Option<[[f32; 4]; 4]>,
+    /// The ways the game's shadows are drawn from, and the sun they come to.
+    suns: Suns,
     states: [u32; 256],
     /// The first stream of vertices: buffer, offset, stride.
     vertices: (usize, u32, u32),
@@ -605,6 +610,7 @@ impl Catcher {
             combined: None,
             cameras: Cameras::default(),
             solved: None,
+            suns: Suns::default(),
             game,
             states: [0; 256],
             vertices: (0, 0, 0),
@@ -741,6 +747,73 @@ impl Catcher {
         self.solved = self.cameras.of(shader.number, both, world);
     }
 
+    /// What `call` draws, as the sun's shadows know it again.
+    fn thing(&self, call: &Call) -> sun::Thing {
+        let (vertices, offset, _) = self.vertices;
+        let Call { kind, count, base, lowest, vertices: named, first_index } = *call;
+        (vertices, offset, self.indices, kind, base, lowest, named, first_index, count)
+    }
+
+    /// The game draws what `call` names with what is bound: where the world it is taken into is known, it is
+    /// remembered. Of a game nothing is known of.
+    pub fn placed(&mut self, call: &Call) {
+        if self.game.is_some() {
+            return;
+        }
+        let Some(matrices) =
+            self.shaders.get(&self.vertex_shader).and_then(|shader| shader.matrices)
+        else {
+            return;
+        };
+        let at = match matrices.world {
+            Some((first, count)) if !matrices.from_world => Some((first, count)),
+            _ => matrices.model.filter(|_| matrices.from_world).map(|first| (first, 3)),
+        };
+        let thing = self.thing(call);
+        let Some(world) = at.and_then(|(first, count)| self.constants.get(first..first + count))
+        else {
+            return;
+        };
+        self.suns.seen(thing, world);
+    }
+
+    /// The game draws how far things are only, into something that is not the picture shown: where it is from the sun's
+    /// side, the way to it. Of a game nothing is known of.
+    pub fn depths(&mut self, call: Option<&Call>) {
+        const GREATER: u32 = 5;
+        const GREATER_EQUAL: u32 = 7;
+        if self.game.is_some() {
+            return;
+        }
+        let Some(matrices) =
+            self.shaders.get(&self.vertex_shader).and_then(|shader| shader.matrices)
+        else {
+            trace::note(|| "depths, by a vertex shader with no matrix known".into());
+            return;
+        };
+        let rows = |at: usize, count: usize| self.constants.get(at..at + count);
+        let both = rows(matrices.picture, 4).and_then(|both| <[[f32; 4]; 4]>::try_from(both).ok());
+        let Some(both) = both else { return };
+        // (many give the shadows' matrix only as one with the thing's world: as it was where the thing was drawn before)
+        let seen = || call.and_then(|call| self.suns.world(&self.thing(call)));
+        let matrix = match matrices.world {
+            _ if matrices.from_world => Some(both),
+            Some((first, count)) => {
+                rows(first, count).and_then(|world| sun::world_undone(&both, world))
+            }
+            None => seen().and_then(|world| sun::world_undone(&both, &world)),
+        };
+        // (where the nearer is the more, the depth grows towards the sun)
+        let reversed = matches!(self.states[state::Z_FUNCTION], GREATER | GREATER_EQUAL);
+        match matrix {
+            Some(matrix) => {
+                trace::note(|| format!("depths towards {:?}", sun::way(&matrix, reversed)));
+                self.suns.draw(&matrix, reversed);
+            }
+            None => trace::note(|| "depths, of a thing whose world is not known".into()),
+        }
+    }
+
     /// Where the vertex shader bound has the picture's matrix only as one with the thing's place in the world: that
     /// matrix's place among its constants, and the rows of the world's.
     pub fn combined_world(&self) -> Option<(usize, &[[f32; 4]])> {
@@ -760,10 +833,10 @@ impl Catcher {
         self.pixel_shader = shader;
     }
 
-    pub fn state(&mut self, state: u32, value: u32) {
-        if let Some(kept) = self.states.get_mut(state as usize) {
-            *kept = value;
-        }
+    /// The game sets a render state; whether it is another than it was.
+    pub fn state(&mut self, state: u32, value: u32) -> bool {
+        let Some(kept) = self.states.get_mut(state as usize) else { return false };
+        std::mem::replace(kept, value) != value
     }
 
     pub fn stream(&mut self, number: u32, buffer: *mut c_void, offset: u32, stride: u32) {
@@ -779,6 +852,17 @@ impl Catcher {
     /// Whether what is drawn now has colours.
     pub fn colors(&self) -> bool {
         self.states[state::COLOR_WRITE] & 7 != 0
+    }
+
+    /// Whether what is drawn now keeps how far it is, nearer things hiding farther ones: as what is drawn for shadows
+    /// is, into how far each place is from the light, as colours (many keep that in a colour picture) or not.
+    pub fn keeps_depth(&self) -> bool {
+        self.states[state::Z_TEST] != 0 && self.states[state::Z_WRITE] != 0
+    }
+
+    /// Whether what is drawn now only adds light to what is there.
+    pub fn adds(&self) -> bool {
+        matches!(self.blend(), Blend::Add | Blend::AddByAlpha)
     }
 
     /// Whether what is drawn now has its colours from the texture at `stage`.
@@ -919,6 +1003,7 @@ impl Catcher {
     pub fn next(&mut self) {
         self.forget();
         self.cameras.next();
+        self.suns.next();
         self.to_read = 1 << 16;
         let left = self.resting.next();
         if !left.is_empty() {
@@ -1396,6 +1481,7 @@ impl Catcher {
         self.haul.folded_normals = self.game.is_some_and(|game| game.folded_normals);
         self.haul.renewed |= std::mem::take(&mut self.stale);
         self.haul.gone = self.resting.gone();
+        self.haul.sun = self.suns.sun();
         std::mem::take(&mut self.haul)
     }
 

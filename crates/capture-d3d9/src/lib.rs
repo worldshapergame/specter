@@ -13,6 +13,7 @@ mod rest;
 mod scene;
 mod shader;
 mod sky;
+mod sun;
 mod trace;
 
 use std::ffi::c_void;

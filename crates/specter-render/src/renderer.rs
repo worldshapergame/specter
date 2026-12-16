@@ -18,7 +18,7 @@ use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::eye;
 use specter_core::levels::{Outside, Usual};
-use specter_core::scene::{Beam, Camera, Lamp};
+use specter_core::scene::{Beam, Camera, Lamp, SUN_RADIUS, Sun};
 use specter_core::spectral::{self, Bands, brightness};
 use specter_vendor::reconstruction::Inputs;
 use std::sync::Arc;
@@ -221,6 +221,8 @@ pub struct Game<'a> {
     pub lamps: &'a [Lamp],
     /// How bright the lamps are that follow each of the game's flickers; 1 for those it does not say.
     pub flickers: &'a [f32],
+    /// The way to the sun, where it was found from what the game drew; a sun its map tells of comes first.
+    pub sun: Option<[f32; 3]>,
 }
 
 /// How many frames may be on their way at once; DXVK lets three wait.
@@ -1013,10 +1015,15 @@ impl Renderer {
                     self.summed.0 = 1;
                 }
             }
-            let sun = lights.and_then(|lights| lights.sun.as_ref());
+            let usual = lights.map_or(Usual::default(), |lights| lights.usual);
+            // (one found as plain as the usual sun: nothing tells how bright it is)
+            let found = game.sun.map(|towards| {
+                let strength = [usual.sun; 3];
+                Sun { towards, strength, radius: SUN_RADIUS, style: 0 }
+            });
+            let sun = lights.and_then(|lights| lights.sun.as_ref()).or(found.as_ref());
             let bright = if sky.is_some() { self.sky_seen } else { 0.0 };
             let stated = lights.and_then(|lights| lights.sky);
-            let usual = lights.map_or(Usual::default(), |lights| lights.usual);
             let outside = store.levels.outside(sun, stated, bright, &usual);
             if std::mem::replace(&mut self.outside, outside) != outside {
                 self.summed.0 = 1;

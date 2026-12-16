@@ -132,6 +132,16 @@ impl Com {
         unsafe { self.function::<Set>(37)(self.0, 0, surface as *mut c_void) };
     }
 
+    /// Fills all of what is drawn into, as far as the viewport goes, with `color`.
+    pub unsafe fn clear(self, color: u32) {
+        // D3DCLEAR_TARGET
+        const TARGET: u32 = 1;
+        type Clear =
+            unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32, u32, f32, u32) -> i32;
+        // SAFETY: by the caller's word.
+        unsafe { self.function::<Clear>(43)(self.0, 0, std::ptr::null(), TARGET, color, 1.0, 0) };
+    }
+
     pub unsafe fn set_depth(self, surface: *mut c_void) {
         type Set = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
         // SAFETY: by the caller's word.

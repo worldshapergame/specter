@@ -1,9 +1,12 @@
 //! What the game draws behind everything: a sky, however it makes it. Its own draws are made once more each, with a
 //! camera that looks along one of six directions, into a picture that rays which leave the scene look things up in.
+//! Behind its sky, or where it draws none, is what it wiped the picture of its world with: that is seen where nothing
+//! is drawn, as the empty white of a world that is only shapes.
 
 use crate::camera::with_world;
 use crate::catch::Call;
 use crate::com::{Com, Viewport};
+use crate::trace;
 use specter_core::scene::Camera;
 use specter_core::view;
 
@@ -19,6 +22,15 @@ const STATES: [(u32, u32); 4] = [
     (152, 0), // clip planes
     (174, 0), // scissors
 ];
+/// And those for wiping the pictures.
+const WIPING: [(u32, u32); 3] = [
+    (168, 15), // all colours written
+    (174, 0),  // scissors
+    (194, 0),  // the colour as it is
+];
+/// Frames without a sky drawn after which the game has none, and what it wipes its picture with is all there is.
+/// (Some leave theirs out while it cannot be seen.)
+const WITHOUT: u32 = 600;
 
 pub struct Sky {
     device: Com,
@@ -28,6 +40,12 @@ pub struct Sky {
     /// Those to draw in this frame.
     now: u32,
     frame: u32,
+    /// What the game wiped the picture of its world with in this frame, before drawing it.
+    wiped: Option<u32>,
+    /// Frames since it last drew its sky.
+    without: u32,
+    /// The colour the pictures are all of, while it draws none.
+    plain: Option<u32>,
 }
 
 /// The camera of one of the pictures; `skyAt` in shaders/scene.slang reads them the same way.
@@ -58,7 +76,16 @@ fn matrix(camera: &Camera) -> [[f32; 4]; 4] {
 
 impl Sky {
     pub fn new(device: Com) -> Self {
-        Sky { device, made: None, done: 0, now: ALL, frame: 0 }
+        Sky {
+            device,
+            made: None,
+            done: 0,
+            now: ALL,
+            frame: 0,
+            wiped: None,
+            without: WITHOUT,
+            plain: None,
+        }
     }
 
     /// The references it keeps the device alive with.
@@ -78,12 +105,70 @@ impl Sky {
     /// The place has another sky, or none.
     pub fn forget(&mut self) {
         (self.done, self.now) = (0, ALL);
+        (self.without, self.plain) = (WITHOUT, None);
     }
 
     /// A new frame begins: one picture in each, once all are there.
     pub fn next(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         self.now = if self.done == ALL { 1 << (self.frame % FACES) } else { ALL };
+        self.wiped = None;
+        self.without = self.without.saturating_add(1);
+    }
+
+    /// The game wiped the picture its world is drawn into with `color`, before drawing the world.
+    pub fn wiped(&mut self, color: u32) {
+        self.wiped = Some(color);
+    }
+
+    /// The world is drawn: where the game has no sky, all there is behind it is what it wiped its picture with.
+    ///
+    /// # Safety
+    /// This is the game's thread, at one of its calls, and `target` the address of the live surface it draws into.
+    pub unsafe fn backdrop(&mut self, target: usize) -> Result<(), String> {
+        let Some(color) = self.wiped.filter(|_| self.without >= WITHOUT) else { return Ok(()) };
+        if self.plain == Some(color) && self.done == ALL {
+            return Ok(());
+        }
+        // SAFETY: by the caller's word.
+        unsafe { self.wipe(target, color)? };
+        (self.done, self.plain) = (ALL, Some(color));
+        trace::note(|| format!("no sky: all behind it is {color:#010x}"));
+        Ok(())
+    }
+
+    /// Fills all six pictures with `color`.
+    ///
+    /// # Safety
+    /// As for [`Sky::backdrop`].
+    unsafe fn wipe(&mut self, target: usize, color: u32) -> Result<(), String> {
+        let device = self.device;
+        // SAFETY: by the caller's word; everything set here is put back as it was.
+        unsafe {
+            let (_, surface) = match self.made {
+                Some(made) => made,
+                None => *self.made.insert(device.painting(3 * SIDE, 2 * SIDE)?),
+            };
+            let (depth, viewport) = (device.depth(), device.viewport());
+            let states = WIPING.map(|(state, _)| (state, device.state(state)));
+            device.set_target(surface.0 as usize);
+            device.set_depth(std::ptr::null_mut());
+            for (state, value) in WIPING {
+                device.set_state(state, value);
+            }
+            device.set_viewport(&Viewport { area: [0, 0, 3 * SIDE, 2 * SIDE], depth: [0.0, 1.0] });
+            device.clear(color);
+            for (state, value) in states {
+                device.set_state(state, value);
+            }
+            device.set_target(target);
+            device.set_depth(depth.map_or(std::ptr::null_mut(), |depth| depth.0));
+            if let Some(depth) = depth {
+                depth.release();
+            }
+            device.set_viewport(&viewport);
+        }
+        Ok(())
     }
 
     /// The texture with the pictures, if they show anything.
@@ -108,6 +193,15 @@ impl Sky {
         levels: &[(usize, usize)],
     ) -> Result<(), String> {
         let Some(from) = view::camera(seen) else { return Ok(()) };
+        // A sky begins anew: on what the game wiped its picture with, all of it in this frame
+        if self.without >= WITHOUT || self.plain.is_some() {
+            if let Some(color) = self.wiped {
+                // SAFETY: by the caller's word.
+                unsafe { self.wipe(target, color)? };
+            }
+            self.now = ALL;
+        }
+        (self.without, self.plain) = (0, None);
         let device = self.device;
         let rows_at = |at: usize| {
             constants.get(at..at + 4).and_then(|rows| <[[f32; 4]; 4]>::try_from(rows).ok())

@@ -105,8 +105,9 @@ pub struct Live {
     wiped: Option<(Vec<usize>, bool)>,
     /// This game wipes what it copied to draw the world itself after it, not to bring the copy back.
     starts_over: bool,
-    /// The world was drawn with this, and Specter's picture of it is not down yet.
-    world: Option<[[f32; 4]; 4]>,
+    /// The world was drawn with this, and Specter's picture of it is not down yet; and whether by a vertex shader known
+    /// to make the picture with it.
+    world: Option<([[f32; 4]; 4], bool)>,
     /// The picture is down; what follows is drawn over it.
     down: bool,
     carried: Carried,
@@ -179,6 +180,7 @@ unsafe extern "system" fn record(
                 sky: seen.sky,
                 lamps: &job.lamps,
                 flickers: &job.flickers,
+                sun: job.haul.sun,
             };
             if let Some(idle) = job.idle {
                 renderer.idle(idle);
@@ -443,14 +445,20 @@ impl Live {
         }
         self.counted.blocks += 1;
         let device = self.device;
+        // (what the block changed, for traces: they do not see it set)
+        let mut changed = String::new();
         // SAFETY: the device is live, and these only read what is set on it.
         unsafe {
             for state in STATES {
                 // (only Specter's own following: what a known game says with states it says with its own calls)
-                if let Some(value) = device.state_if(state) {
-                    self.catcher.state(state, value);
+                if let Some(value) = device.state_if(state)
+                    && self.catcher.state(state, value)
+                {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut changed, format_args!(" {state}={value}"));
                 }
             }
+            trace::note(|| format!("state block, render states changed:{changed}"));
             for stage in 0..self.textures.bound.len() as u32 {
                 self.texture(stage, device.texture(stage));
                 for state in ADDRESSES {
@@ -621,6 +629,19 @@ impl Live {
     /// The game is about to wipe all colours of what it draws to. A picture of the world it has a copy of is to come back
     /// from there: between the two it draws an effect, such as the glow around a thing that is held. So the picture has
     /// to be whole by now, and in the copies too.
+    /// The game wiped the whole of what it draws into with `color`. Where that is the picture its world goes into, before
+    /// the world, it is what shows where nothing is drawn. Of a game nothing is known of.
+    pub fn cleared(&mut self, color: u32) {
+        let world = match self.scene.whole() {
+            Some(_) => self.scene.is(self.target),
+            None => self.target == self.back,
+        };
+        if self.game.is_none() && self.whole && self.world.is_none() && world {
+            self.sky.wiped(color);
+            trace::note(|| format!("wiped with {color:#010x}: behind the world"));
+        }
+    }
+
     pub fn wipe(&mut self) {
         if self.target != self.back || !self.whole || self.down || self.world.is_none() {
             return;
@@ -672,19 +693,26 @@ impl Live {
     /// The game is about to draw something. Without a call, it is from memory of its own. True where the draw is for
     /// nothing: Specter's picture will hide it.
     pub fn draw(&mut self, call: Option<Call>) -> bool {
-        // (what has no colours is drawn to ask how much of it can be seen, and the game waits for the answer)
+        // (what has no colours is drawn to ask how much of it can be seen, and the game waits for the answer; or for how
+        // far things are, as from the sun for its shadows)
         if !self.catcher.colors() || self.back == 0 {
+            if self.back != 0 && self.target != self.back && !self.scene.is(self.target) {
+                self.catcher.depths(call.as_ref());
+            }
             return false;
         }
         self.counted.all += 1;
         self.catcher.solve(self.target_full);
+        if let Some(call) = &call {
+            self.catcher.placed(call);
+        }
         if self.game.is_none() {
             let to = self.whole_to();
             for at in self.textures.bound.iter().filter(|at| **at != 0) {
                 self.scene.made(*at, to);
             }
             if self.target_full && self.catcher.perspective() {
-                self.scene.seen(self.target);
+                self.scene.seen(self.target, self.catcher.adds());
             }
         }
         let mut bound = self.textures.bound.iter();
@@ -693,6 +721,10 @@ impl Live {
         let into_scene = self.scene.is(self.target);
         if self.target != self.back && !into_scene {
             self.counted.elsewhere += 1;
+            // (shadows may be drawn as colours too: how far, from the sun, as one colour or spread over four)
+            if self.catcher.keeps_depth() {
+                self.catcher.depths(call.as_ref());
+            }
             if from_copy {
                 self.mark(self.target);
             }
@@ -720,8 +752,13 @@ impl Live {
         if !self.whole || self.down {
             return false;
         }
-        if !self.in_front && !view::in_eye(&matrix) {
-            self.world = Some(matrix);
+        // (one not known to may only spread a picture over the screen, with what another left in its constants)
+        let known = self.game.is_some() || self.catcher.perspective();
+        if !self.in_front
+            && !view::in_eye(&matrix)
+            && (known || !self.world.is_some_and(|(_, known)| known))
+        {
+            self.world = Some((matrix, known));
         }
         // (many only ask a copy how far away things are there, to end softly before them)
         if let Some(call) = call
@@ -858,7 +895,7 @@ impl Live {
     fn put_down(&mut self) {
         let seen = self.game.as_ref().filter(|_| self.on).and_then(|game| game.view());
         // (what was drawn last may have been the surroundings, with a camera of their own)
-        let Some(matrix) = seen.or(self.world) else { return };
+        let Some(matrix) = seen.or(self.world.map(|(matrix, _)| matrix)) else { return };
         self.down = true;
         if !self.on {
             // (switched off in the menu, the game's own picture is not a wait)
@@ -868,10 +905,15 @@ impl Live {
         let Some(camera) = view::camera(&matrix) else { return };
         let (width, height) = self.size;
         let shot = Shot { camera, width, height, view: View::Color };
-        if let Some(sky) = self.sky.texture()
-            && let Err(what) = self.catcher.catch_sky(sky)
-        {
-            say!("{what}");
+        // SAFETY: at one of the game's calls, and the target is the live one it draws into.
+        if let Err(what) = unsafe { self.sky.backdrop(self.target) } {
+            say!("nothing behind it all: {what}");
+        }
+        if let Some(sky) = self.sky.texture() {
+            match self.catcher.catch_sky(sky) {
+                Ok(()) => trace::note(|| "behind it all: the sky's pictures".into()),
+                Err(what) => say!("{what}"),
+            }
         }
         let haul = self.catcher.haul();
         self.drew = (haul.len(), haul.resting());

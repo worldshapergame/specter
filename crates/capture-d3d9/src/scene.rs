@@ -38,9 +38,11 @@ impl Scene {
         }
     }
 
-    /// Something with a perspective is drawn into `surface`, of the size of what is shown.
-    pub fn seen(&mut self, surface: usize) {
-        if surface != 0 {
+    /// Something with a perspective is drawn into `surface`, of the size of what is shown; it may only add light to
+    /// what is there. That makes no world of a picture: games draw their glow apart so, into a picture of its own or
+    /// into the one shown before they make it anew from the world's, and their bloom takes it from there.
+    pub fn seen(&mut self, surface: usize, adds: bool) {
+        if surface != 0 && !adds {
             *self.seen.entry(surface).or_default() += 1;
         }
     }
@@ -128,7 +130,7 @@ mod tests {
     const MIRROR: usize = 40;
 
     fn seen(scene: &mut Scene, surface: usize, draws: u32) {
-        (0..draws).for_each(|_| scene.seen(surface));
+        (0..draws).for_each(|_| scene.seen(surface, false));
     }
 
     /// A frame like that of games with light of their own: the world goes into a picture of its own, the back buffer is
@@ -198,6 +200,33 @@ mod tests {
         mirror(&mut scene, 10);
         scene.target(BACK, BACK);
         scene.made(MIRROR, BACK);
+        scene.next(BACK);
+        assert!(scene.whole().is_none());
+    }
+
+    #[test]
+    fn not_where_only_glow_goes() {
+        let mut scene = Scene::default();
+        // Glow drawn into the back buffer, more than a quarter of the world, kept by a copy; the back buffer is then made
+        // anew from the world's picture and that copy
+        scene.target(WORLD, WORLD_WHOLE);
+        seen(&mut scene, WORLD, 10);
+        scene.target(BACK, BACK);
+        (0..8).for_each(|_| scene.seen(BACK, true));
+        scene.made(BACK, COPY);
+        scene.made(WORLD_WHOLE, BACK);
+        scene.made(COPY, BACK);
+        scene.next(BACK);
+        assert!(scene.is(WORLD));
+        // Were they no glow, the back buffer would be the last picture the world is drawn into, and none of its own
+        let mut scene = Scene::default();
+        scene.target(WORLD, WORLD_WHOLE);
+        seen(&mut scene, WORLD, 10);
+        scene.target(BACK, BACK);
+        seen(&mut scene, BACK, 8);
+        scene.made(BACK, COPY);
+        scene.made(WORLD_WHOLE, BACK);
+        scene.made(COPY, BACK);
         scene.next(BACK);
         assert!(scene.whole().is_none());
     }

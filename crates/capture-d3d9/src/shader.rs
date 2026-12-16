@@ -876,7 +876,7 @@ impl Value {
             (Value { known: Some(a), .. }, Value { known: Some(b), .. }) => Value {
                 known: Some(a + b),
                 part: None,
-                paints: self.paints | other.paints,
+                paints: Value::summed(self, other),
                 span: None,
             },
             (
@@ -931,6 +931,19 @@ impl Value {
         }
     }
 
+    /// The vertex colours of a sum of known numbers: what is added to something painted that is not makes it no longer
+    /// so many times that colour, as where a vertex's colour says how much of each of some colours there is. Nothing
+    /// added changes nothing.
+    fn summed(a: Value, b: Value) -> u32 {
+        let something = |value: &Value| value.known.is_none_or(|known| known.abs() > LEAST);
+        match (something(&a), something(&b)) {
+            (true, true) => a.paints & b.paints,
+            (true, false) => a.paints,
+            (false, true) => b.paints,
+            (false, false) => a.paints | b.paints,
+        }
+    }
+
     /// One of two, and there is no telling which.
     fn or(self, other: Value) -> Value {
         match (self.part, other.part) {
@@ -981,6 +994,8 @@ pub struct Look {
     pub shape: bool,
     /// Something else is laid over it, as far as that is solid.
     covered: bool,
+    /// How solid it is, as the shader gives it out, is its texture's alpha.
+    own_alpha: bool,
 }
 
 impl Look {
@@ -1096,11 +1111,12 @@ pub fn look(
     let mut bound: Vec<usize> = code.flat.clone();
     bound.sort_unstable();
     // Of the textures it shows, the surface's own is one whose place on the surface comes straight from the vertices,
-    // not one whose place is worked out (fine detail laid over it many times, a shadow, a reflection), and best one that
-    // adds anything to see
+    // not one whose place is worked out (fine detail laid over it many times, a shadow, a reflection), best one that
+    // adds anything to see, and of those best the one whose alpha says how solid the surface is (and not a map of how
+    // much light reaches each part of it, read at the same place)
     let textured: Vec<Look> =
         bound.iter().filter_map(|sampler| shown(code, given, Some(*sampler))).collect();
-    let rank = |look: &Look| (look.place.is_some(), look.shows());
+    let rank = |look: &Look| (look.place.is_some(), look.shows(), look.own_alpha);
     let best = textured.iter().map(rank).max();
     let textured = best.and_then(|best| textured.into_iter().find(|look| rank(look) == best));
     let shaped = || bound.iter().find_map(|sampler| shape(code, given, *sampler));
@@ -1395,6 +1411,7 @@ fn shape(code: &Code, given: Given, texture: usize) -> Option<Look> {
         power: sharpest(&powers).map(|(_, power)| power),
         shape: true,
         covered: false,
+        own_alpha: true,
     })
 }
 
@@ -1464,6 +1481,9 @@ fn run(
             let known: Option<f32> = parts.map(|part| part.known).sum();
             known.map_or(Value::default(), Value::known)
         };
+        // (whether the second colour of a blend is something, in any of its parts: one without blue is no nothing)
+        let from_something = step.op == op::LRP
+            && (0..4).any(|i| of(2, i).known.is_some_and(|from| from.abs() > LEAST));
         let value = |i: usize| match step.op {
             op::MOV => of(0, i),
             op::ADD => of(0, i).plus(of(1, i)),
@@ -1471,12 +1491,19 @@ fn run(
             op::MUL => of(0, i).times(of(1, i)),
             op::MAD => of(0, i).times(of(1, i)).plus(of(2, i)),
             op::LRP => {
-                let rest = of(0, i).scaled(-1.0).plus(Value::known(1.0));
-                match of(0, i).known {
-                    Some(_) => of(0, i).times(of(1, i)).plus(rest.times(of(2, i))),
+                let (weight, to, from) = (of(0, i), of(1, i), of(2, i));
+                let rest = weight.scaled(-1.0).plus(Value::known(1.0));
+                let mut blend = match weight.known {
+                    Some(_) => weight.times(to).plus(rest.times(from)),
                     // a + w(b - a), with w not known
-                    None => of(0, i).times(of(1, i).plus(of(2, i).scaled(-1.0))).plus(of(2, i)),
+                    None => weight.times(to.plus(from.scaled(-1.0))).plus(from),
+                };
+                // A vertex colour that says how much of one known colour there is beside another is no colour of its
+                // own: the blend is not so many times it, unless it is from nothing
+                if from.known.is_some() && from_something {
+                    blend.paints &= !(weight.paints & !(to.paints | from.paints));
                 }
+                blend
             }
             op::DP3 => dot(3),
             op::DP4 => dot(4),
@@ -1583,6 +1610,7 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
         power: sharpest(&powers).map(|(_, power)| power),
         shape: false,
         covered: false,
+        own_alpha: texture.is_some() && matches!(out[3].part, Some((ALPHA, _))),
     };
     let mut seen = false;
     for (i, value) in out[..3].iter().enumerate() {
@@ -1745,6 +1773,72 @@ pub(crate) mod tests {
             look(&code, &constants, &[all((TEXCOORD, 2))], &Traits::default()).expect("a look");
         assert_eq!((painted.tint, painted.glow), (Share::default(), plain([1.0, 0.25, 0.5])));
         assert_eq!(painted.paint, Some((TEXCOORD, 2)));
+    }
+
+    /// The vertices' colour says how much of each of three colours there is, one after the other, over a first one.
+    #[test]
+    fn a_vertex_colour_that_picks_colours() {
+        use register::*;
+        let [declare, sample] = texture();
+        let weight = |swizzle| from(ADDRESS, 2, swizzle);
+        let (x, y, z) = (0x00, 0x55, 0xaa);
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                sample,
+                // c1 and the way from it to the second colour
+                step(
+                    op::MAD,
+                    &[
+                        to(TEMPORARY, 1, RGB),
+                        weight(x),
+                        from(CONSTANT, 2, PLAIN),
+                        from(CONSTANT, 1, PLAIN),
+                    ],
+                ),
+                step(
+                    op::LRP,
+                    &[
+                        to(TEMPORARY, 2, RGB),
+                        weight(y),
+                        from(CONSTANT, 3, PLAIN),
+                        from(TEMPORARY, 1, PLAIN),
+                    ],
+                ),
+                step(
+                    op::LRP,
+                    &[
+                        to(TEMPORARY, 1, RGB),
+                        weight(z),
+                        from(CONSTANT, 4, PLAIN),
+                        from(TEMPORARY, 2, PLAIN),
+                    ],
+                ),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 0, RGB), from(TEMPORARY, 0, PLAIN), from(TEMPORARY, 1, PLAIN)],
+                ),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 0, PLAIN)]),
+            ],
+        );
+        let constants =
+            [[0.0; 4], [0.5; 4], [-0.1, -0.1, -0.1, 0.0], [0.4; 4], [0.2, 0.3, 0.4, 0.0]];
+        let picked =
+            look(&code, &constants, &[all((TEXCOORD, 2))], &Traits::default()).expect("a look");
+        // Where the vertex colour is white it is the last colour; elsewhere another, never so many times the vertex colour
+        assert_eq!((picked.glow, picked.paint), (plain([0.2, 0.3, 0.4]), None));
+        // Also where a colour between has nothing of one part, as a brown has no blue
+        let constants = [
+            [0.0; 4],
+            [0.5; 4],
+            [-0.1, -0.1, -0.1, 0.0],
+            [0.3, 0.2, 0.0, 0.0],
+            [0.2, 0.3, 0.4, 0.0],
+        ];
+        let picked =
+            look(&code, &constants, &[all((TEXCOORD, 2))], &Traits::default()).expect("a look");
+        assert_eq!((picked.glow, picked.paint), (plain([0.2, 0.3, 0.4]), None));
     }
 
     /// A surface with bumps, in which there is a picture of surroundings by the bumps' alpha, and highlights by the
@@ -2096,6 +2190,37 @@ pub(crate) mod tests {
         let iris = layer(&code, &[], &[], &white).expect("a layer");
         assert_eq!((iris.texture, iris.place), (Some(1), Some((TEXCOORD, 1))));
         assert_eq!((iris.tint, iris.alpha), (plain([1.0; 3]), Alpha::Texture(1.0)));
+    }
+
+    #[test]
+    fn the_texture_that_says_how_solid() {
+        use register::*;
+        let [declare, sample] = texture();
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, 1, ALL)]),
+                sample,
+                step(
+                    op::TEX,
+                    &[to(TEMPORARY, 1, ALL), from(ADDRESS, 0, PLAIN), from(SAMPLER, 1, PLAIN)],
+                ),
+                // How much light reaches each part, times the colour, times c1; as solid as the colour's alpha
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 2, RGB), from(TEMPORARY, 0, PLAIN), from(TEMPORARY, 1, PLAIN)],
+                ),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 2, RGB), from(TEMPORARY, 2, PLAIN), from(CONSTANT, 1, PLAIN)],
+                ),
+                step(op::MOV, &[to(TEMPORARY, 2, 8), from(TEMPORARY, 1, W)]),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 2, PLAIN)]),
+            ],
+        );
+        let picked = look(&code, &[[0.0; 4], [0.5; 4]], &[], &Traits::default()).expect("a look");
+        assert_eq!((picked.texture, picked.place), (Some(1), Some((TEXCOORD, 0))));
     }
 
     #[test]
