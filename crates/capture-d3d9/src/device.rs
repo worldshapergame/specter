@@ -19,6 +19,10 @@ const DEVICE_RELEASE: usize = 2;
 const DEVICE_RESET: usize = 16;
 const DEVICE_PRESENT: usize = 17;
 const DEVICE_PRESENT_EX: usize = 121;
+const DEVICE_CREATE_STATE_BLOCK: usize = 59;
+const DEVICE_END_STATE_BLOCK: usize = 61;
+// And of IDirect3DStateBlock9
+const STATE_BLOCK_APPLY: usize = 5;
 
 type CreateDevice = unsafe extern "system" fn(
     *mut c_void,
@@ -40,6 +44,9 @@ type CreateDeviceEx = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> i32;
 type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+type CreateStateBlock = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+type EndStateBlock = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+type Apply = unsafe extern "system" fn(*mut c_void) -> i32;
 type Reset = unsafe extern "system" fn(*mut c_void, *mut PresentParameters) -> i32;
 type Present = unsafe extern "system" fn(
     *mut c_void,
@@ -74,6 +81,9 @@ static RELEASE: OnceLock<Release> = OnceLock::new();
 static RESET: OnceLock<Reset> = OnceLock::new();
 static PRESENT: OnceLock<Present> = OnceLock::new();
 static PRESENT_EX: OnceLock<PresentEx> = OnceLock::new();
+static CREATE_STATE_BLOCK: OnceLock<CreateStateBlock> = OnceLock::new();
+static END_STATE_BLOCK: OnceLock<EndStateBlock> = OnceLock::new();
+static APPLY: OnceLock<Apply> = OnceLock::new();
 
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -326,6 +336,14 @@ unsafe fn made(result: i32, parameters: *const PresentParameters, out: *mut *mut
         watch_calls(device);
         stand_in!(device, 91, CREATE_VERTEX_SHADER, CreateShader, create_vertex_shader);
         stand_in!(device, 106, CREATE_PIXEL_SHADER, CreateShader, create_pixel_shader);
+        stand_in!(
+            device,
+            DEVICE_CREATE_STATE_BLOCK,
+            CREATE_STATE_BLOCK,
+            CreateStateBlock,
+            create_state_block
+        );
+        stand_in!(device, DEVICE_END_STATE_BLOCK, END_STATE_BLOCK, EndStateBlock, end_state_block);
         trace::watch(device);
         if let Some(p) = parameters.as_ref() {
             say!(
@@ -343,6 +361,57 @@ unsafe fn made(result: i32, parameters: *const PresentParameters, out: *mut *mut
         }
         INSIDE.set(inside);
     }
+}
+
+unsafe extern "system" fn create_state_block(
+    device: *mut c_void,
+    kind: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    let Some(real) = CREATE_STATE_BLOCK.get() else { return E_FAIL };
+    // SAFETY: the game's own arguments, handed on; after a call that succeeded `out` holds a live state block.
+    unsafe {
+        let result = real(device, kind, out);
+        watch_block(result, out);
+        result
+    }
+}
+
+unsafe extern "system" fn end_state_block(device: *mut c_void, out: *mut *mut c_void) -> i32 {
+    let Some(real) = END_STATE_BLOCK.get() else { return E_FAIL };
+    // SAFETY: as above.
+    unsafe {
+        let result = real(device, out);
+        watch_block(result, out);
+        // What was set while the block was made went into it, not to the device
+        look(device, Live::applied);
+        result
+    }
+}
+
+/// # Safety
+/// After a call that succeeded, `out` holds a live state block of DXVK's.
+unsafe fn watch_block(result: i32, out: *mut *mut c_void) {
+    // SAFETY: by the caller's word; all of DXVK's state blocks have one table.
+    unsafe {
+        if result >= 0 && !out.is_null() && !(*out).is_null() {
+            stand_in!(*out, STATE_BLOCK_APPLY, APPLY, Apply, apply);
+        }
+    }
+}
+
+unsafe extern "system" fn apply(block: *mut c_void) -> i32 {
+    let Some(real) = APPLY.get() else { return E_FAIL };
+    // SAFETY: the game's own state block.
+    let result = unsafe { real(block) };
+    // (a block is of the device the game draws with: there is only the one Specter follows)
+    let device = LIVE.lock().ok().and_then(|live| live.as_ref().map(Live::device));
+    if result >= 0
+        && let Some(device) = device
+    {
+        look(device, Live::applied);
+    }
+    result
 }
 
 unsafe extern "system" fn release(device: *mut c_void) -> u32 {

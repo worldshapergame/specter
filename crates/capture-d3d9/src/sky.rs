@@ -1,6 +1,7 @@
 //! What the game draws behind everything: a sky, however it makes it. Its own draws are made once more each, with a
 //! camera that looks along one of six directions, into a picture that rays which leave the scene look things up in.
 
+use crate::camera::with_world;
 use crate::catch::Call;
 use crate::com::{Com, Viewport};
 use specter_core::scene::Camera;
@@ -91,8 +92,9 @@ impl Sky {
     }
 
     /// Draws what the game is about to draw into the pictures of this frame. `target` is what the game draws into,
-    /// `constants` those of its vertex shader, and `seen` the matrix among them that takes the world to the picture.
-    /// `levels` are constants of the pixel shader to make 1 meanwhile, by number and part.
+    /// `constants` those of its vertex shader, and `seen` the matrix that takes the world to the picture: among them,
+    /// or where `combined` is there, only as one with the thing's place in the world, at that place, with the rows of
+    /// the world's matrix. `levels` are constants of the pixel shader to make 1 meanwhile, by number and part.
     ///
     /// # Safety
     /// This is one of the game's draws, on its thread, and `target` the address of the live surface it goes to.
@@ -102,17 +104,24 @@ impl Sky {
         target: usize,
         constants: &[[f32; 4]],
         seen: &[[f32; 4]; 4],
+        combined: Option<(usize, &[[f32; 4]])>,
         levels: &[(usize, usize)],
     ) -> Result<(), String> {
         let Some(from) = view::camera(seen) else { return Ok(()) };
         let device = self.device;
-        // The same numbers may be there more than once, as what takes a model that is not moved to the picture
-        let places: Vec<usize> = constants
-            .windows(4)
-            .enumerate()
-            .filter(|(_, rows)| rows == seen)
-            .map(|(at, _)| at)
-            .collect();
+        let rows_at = |at: usize| {
+            constants.get(at..at + 4).and_then(|rows| <[[f32; 4]; 4]>::try_from(rows).ok())
+        };
+        let (places, world) = match combined {
+            Some((at, world)) => {
+                (rows_at(at).map(|rows| (at, rows)).into_iter().collect(), Some(world))
+            }
+            // The same numbers may be there more than once, as what takes a model that is not moved to the picture
+            None => {
+                let places = constants.windows(4).enumerate().filter(|(_, rows)| rows == seen);
+                (places.map(|(at, _)| (at, *seen)).collect::<Vec<_>>(), None)
+            }
+        };
         // SAFETY: by the caller's word; everything set here is put back as it was.
         unsafe {
             let (_, surface) = match self.made {
@@ -141,13 +150,14 @@ impl Sky {
                 let area = [face % 3 * SIDE, face / 3 * SIDE, SIDE, SIDE];
                 device.set_viewport(&Viewport { area, depth: [0.0, 1.0] });
                 let rows = matrix(&camera(face, from.position));
-                for at in &places {
+                let rows = world.map_or(rows, |world| with_world(&rows, world));
+                for (at, _) in &places {
                     device.set_vertex_constants(*at, &rows);
                 }
                 call.make(device);
             }
-            for at in &places {
-                device.set_vertex_constants(*at, seen);
+            for (at, rows) in &places {
+                device.set_vertex_constants(*at, rows);
             }
             for (state, value) in states {
                 device.set_state(state, value);

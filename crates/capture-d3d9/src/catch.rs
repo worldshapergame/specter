@@ -1,5 +1,6 @@
 //! Takes from the game's draws what is not in the still scene: whatever moves, and whatever nobody knew of.
 
+use crate::camera::Cameras;
 use crate::com::{ADD_REF, Com, Unary};
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
@@ -286,8 +287,8 @@ impl Textures {
 }
 
 /// How many constants a vertex shader of Direct3D 9 has, and a pixel shader.
-const CONSTANTS: usize = 256;
-const PIXEL_CONSTANTS: usize = 224;
+pub const CONSTANTS: usize = 256;
+pub const PIXEL_CONSTANTS: usize = 224;
 
 /// The place on a texture is the first of its kind, and so is the colour: what `D3DDECLUSAGE` calls them.
 const PLACE: Meaning = (5, 0);
@@ -410,6 +411,12 @@ pub struct Catcher {
     picture_at: usize,
     /// And of the three that take a model to the world.
     model_at: Option<usize>,
+    /// Where the bound vertex shader takes the model's own places straight to the picture: the first of the four that do,
+    /// and of the three or four that take them into the world beside it, with how many.
+    combined: Option<(usize, (usize, usize))>,
+    /// The cameras those come to, and the one of the draw now, once it is believed.
+    cameras: Cameras,
+    solved: Option<[[f32; 4]; 4]>,
     states: [u32; 256],
     /// The first stream of vertices: buffer, offset, stride.
     vertices: (usize, u32, u32),
@@ -487,6 +494,7 @@ impl Needs {
         shader: &Shader,
         outputs: Outputs,
         picture_at: usize,
+        stranger: bool,
         none: impl Fn(usize, usize) -> bool,
     ) -> Needs {
         let outputs = outputs.into_iter().filter(|(output, _)| *output != u32::MAX);
@@ -501,12 +509,15 @@ impl Needs {
         let needed = made.and_then(|Made { by, onwards, inputs }| {
             let picture = |at: usize| at..at + 4;
             let combined = shader.matrices.filter(|matrices| !matrices.from_world);
+            // (where the world's matrix is beside it, the picture's is the camera's with the world's undone)
+            let world = combined.and_then(|matrices| matrices.world).filter(|_| stranger);
+            let world = world.map(|(first, _)| first);
             let combined = combined.map(|matrices| matrices.picture);
             // Where things have nothing but that, nothing says which of it is the thing and which is the eye
-            if combined == Some(picture_at) {
+            if combined == Some(picture_at) && world.is_none() {
                 return None;
             }
-            let model = shader.matrices.and_then(|matrices| matrices.model);
+            let model = shader.matrices.and_then(|matrices| matrices.model.or(world));
             let runs = |rows: &mut dyn Iterator<Item = usize>| {
                 let mut runs: Vec<(Range<usize>, bool)> = Vec::new();
                 for row in rows {
@@ -518,18 +529,24 @@ impl Needs {
                 }
                 runs
             };
-            let mut plain = by.iter().copied().filter(|row| {
+            // (the world's rows may go into the light only, but they are what says where the thing is)
+            let world_rows = world.map_or(0..0, |world| world..world + 3);
+            let plain = by.iter().copied().filter(|row| {
                 let seen = combined.is_some_and(|at| picture(at).contains(row));
-                !onwards.contains(row) && !picture(picture_at).contains(row) && !seen
+                let beside = world_rows.contains(row);
+                !onwards.contains(row) && !picture(picture_at).contains(row) && !seen && !beside
             });
+            let beside = world_rows.clone().filter(|row| !onwards.contains(row));
+            let mut plain: Vec<usize> = plain.chain(beside).collect();
+            plain.sort_unstable();
             let picked = runs(&mut onwards.iter().copied());
             Some(Needed {
-                parts: runs(&mut plain),
+                parts: runs(&mut plain.into_iter()),
                 picked: picked.into_iter().map(|(rows, _)| rows).collect(),
                 reach: shader.code.stride().filter(|_| !onwards.is_empty()),
                 // (the renderer takes the way a surface faces from the vertices too)
                 inputs: inputs.into_iter().chain([NORMAL]).map(|one| number(one) as u16).collect(),
-                combined,
+                combined: combined.filter(|_| world.is_none()),
             })
         });
         Needs { none: asked, needed }
@@ -585,6 +602,9 @@ impl Catcher {
             traits: HashMap::new(),
             picture_at: game.map_or(0, |game| game.picture),
             model_at: game.map(|game| game.model),
+            combined: None,
+            cameras: Cameras::default(),
+            solved: None,
             game,
             states: [0; 256],
             vertices: (0, 0, 0),
@@ -692,11 +712,48 @@ impl Catcher {
             && let Some(shader) = self.shaders.get(&shader)
             && let Some(matrices) = shader.matrices
         {
-            self.model_at = matrices.model;
+            self.model_at = matrices.model.or(matrices.world.map(|(first, _)| first));
             if matrices.from_world {
                 self.picture_at = matrices.picture;
             }
         }
+        self.combined = self.combined_matrices(shader);
+    }
+
+    fn combined_matrices(&self, shader: usize) -> Option<(usize, (usize, usize))> {
+        if self.game.is_some() {
+            return None;
+        }
+        let matrices = self.shaders.get(&shader)?.matrices?;
+        matrices.world.filter(|_| !matrices.from_world).map(|world| (matrices.picture, world))
+    }
+
+    /// The game is about to draw with what is bound, into a surface the size of the picture shown where `full` (into
+    /// something else nothing is looked for): where its matrix takes the model's places straight to the picture, the
+    /// camera is that with the world's undone.
+    pub fn solve(&mut self, full: bool) {
+        self.solved = None;
+        let Some((picture, world)) = self.combined.filter(|_| full) else { return };
+        let Some(shader) = self.shaders.get(&self.vertex_shader) else { return };
+        let rows = |at: usize, count: usize| self.constants.get(at..at + count);
+        let both = rows(picture, 4).and_then(|both| <[[f32; 4]; 4]>::try_from(both).ok());
+        let (Some(both), Some(world)) = (both, rows(world.0, world.1)) else { return };
+        self.solved = self.cameras.of(shader.number, both, world);
+    }
+
+    /// Where the vertex shader bound has the picture's matrix only as one with the thing's place in the world: that
+    /// matrix's place among its constants, and the rows of the world's.
+    pub fn combined_world(&self) -> Option<(usize, &[[f32; 4]])> {
+        let (picture, (first, count)) = self.combined?;
+        Some((picture, self.constants.get(first..first + count)?))
+    }
+
+    /// Whether what is drawn now is seen with a perspective, as far as the bound vertex shader tells.
+    pub fn perspective(&self) -> bool {
+        let shader = self.shaders.get(&self.vertex_shader);
+        let known = shader.and_then(|shader| shader.matrices);
+        let known = known.is_some_and(|matrices| matrices.from_world || self.combined.is_some());
+        known && self.matrix()[3][..3] != [0.0; 3]
     }
 
     pub fn pixel_shader(&mut self, shader: usize) {
@@ -733,6 +790,10 @@ impl Catcher {
 
     /// The matrix that takes the world to the picture.
     pub fn matrix(&self) -> [[f32; 4]; 4] {
+        // (where the picture's matrix is the thing's too, the camera is none until it is believed)
+        if self.combined.is_some() {
+            return self.solved.unwrap_or_default();
+        }
         std::array::from_fn(|row| {
             self.constants.get(self.picture_at + row).copied().unwrap_or_default()
         })
@@ -857,6 +918,7 @@ impl Catcher {
     /// A frame is over.
     pub fn next(&mut self) {
         self.forget();
+        self.cameras.next();
         self.to_read = 1 << 16;
         let left = self.resting.next();
         if !left.is_empty() {
@@ -1167,7 +1229,7 @@ impl Catcher {
             if needs.len() >= MOST {
                 needs.clear();
             }
-            needs.push(Needs::of(shader, outputs, self.picture_at, none));
+            needs.push(Needs::of(shader, outputs, self.picture_at, self.game.is_none(), none));
             needs.len() - 1
         });
         let Some(needed) = &needs[at].needed else { return Rest::Moves };
@@ -1393,6 +1455,40 @@ mod tests {
             }
         }
         assert_eq!(standing([[0.0; 4]; 4], [[0.0; 4]; 4]), None);
+    }
+
+    #[test]
+    fn what_is_moved_with_a_world_beside_is_not_kept() {
+        let code = crate::shader::tests::lit();
+        let (paints, matrices, bends) = (code.paints(), code.matrices(), code.bends());
+        let shader = Shader { number: 1, code, paints, matrices, bends };
+        let nothing = [(u32::MAX, 0..2), (u32::MAX, 0..3), (u32::MAX, 3..4)];
+        let needs = Needs::of(&shader, nothing, 4, true, |_, _| false);
+        let needed = needs.needed.expect("plain");
+        assert_eq!(needed.combined, None);
+        assert_eq!(needed.parts, [(3..4, false), (12..15, true)]);
+        let mut resting = Resting::default();
+        let mut constants = [[0.0; 4]; CONSTANTS];
+        constants[3] = [1.0; 4];
+        constants[12..15].copy_from_slice(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]);
+        let meet = |resting: &mut Resting, hash: u64, constants: &[[f32; 4]]| {
+            let rows = Rows { constants, parts: &needed.parts, place: None };
+            resting.meet(hash, &rows, 100, [0; specter_render::TEXTURES])
+        };
+        let mut kept = false;
+        for frame in 0..100 {
+            // On its way, and another that stays
+            let mut moved = constants;
+            moved[12][3] = frame as f32;
+            assert_eq!(meet(&mut resting, 1, &moved), Rest::Moves);
+            kept |= meet(&mut resting, 2, &constants) != Rest::Moves;
+            resting.next();
+        }
+        assert!(kept);
     }
 
     #[test]

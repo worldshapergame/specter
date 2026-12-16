@@ -117,6 +117,10 @@ pub struct Matrices {
     pub from_world: bool,
     /// The first of the three that moved them there, if it was as simple as that.
     pub model: Option<usize>,
+    /// Where the picture is made straight from the model's own places: the first of the three or four that take the very
+    /// same places into the world beside it, for light, and how many. The camera is then the picture's matrix with those
+    /// undone.
+    pub world: Option<(usize, usize)>,
 }
 
 /// The constants that something a shader gives out is made from.
@@ -604,7 +608,62 @@ impl Code {
             matches!(self.steps[at].op, op::DP3 | op::DP4 | op::M4X4..=op::M3X3)
         });
         let model = across(place.kind, place.number, 0, at).map(|(row, ..)| row);
-        Some(Matrices { picture: first, from_world, model: model.filter(|_| from_world) })
+        let world = (!from_world).then(|| self.world_beside(place, at, first, &written)).flatten();
+        Some(Matrices { picture: first, from_world, model: model.filter(|_| from_world), world })
+    }
+
+    /// Where `place`, read at step `at` to make the picture with the four constants from `picture` on, is also taken
+    /// somewhere with three or four more: the first of those and how many, if they are one register's x, y and z (and w)
+    /// a row each, all made of the same place. More than one such, or rows that are partly the picture's, say nothing.
+    fn world_beside(
+        &self,
+        place: Source,
+        at: usize,
+        picture: usize,
+        written: &dyn Fn(u32, usize, usize, usize) -> Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        let made_of =
+            |before: usize| place.from.map(|from| written(place.kind, place.number, from, before));
+        let place_now = made_of(at);
+        let same = |source: &Source| {
+            source.kind == place.kind
+                && source.number == place.number
+                && source.from == place.from
+                && !source.odd
+                && !source.negative
+                && !source.absolute
+        };
+        // Each register written so, with the row for each of its components
+        let mut rows: HashMap<(u32, usize), [Option<usize>; 4]> = HashMap::new();
+        for (index, step) in self.steps.iter().enumerate() {
+            let [a, b] = step.sources[..] else { continue };
+            let (read, row) = if a.kind == register::CONSTANT { (b, a) } else { (a, b) };
+            let whole = row.kind == register::CONSTANT && !row.odd && row.from == [0, 1, 2, 3];
+            if !whole || !same(&read) || made_of(index) != place_now {
+                continue;
+            }
+            let parts = match step.op {
+                op::DP4 => 1,
+                op::M4X3 => 3,
+                op::M4X4 => 4,
+                _ => continue,
+            };
+            let to = rows.entry((step.kind, step.number)).or_default();
+            let written = (0..4).filter(|component| step.mask[*component]);
+            for (k, component) in written.enumerate().take(parts) {
+                let number = if parts == 1 { row.number } else { row.number + k };
+                to[component] = Some(number);
+            }
+        }
+        let mut found = rows.values().filter_map(|to| {
+            let first = to[0]?;
+            let follows = (1..3).all(|k| to[k] == Some(first + k));
+            let last = to[3].is_none_or(|row| row == first + 3);
+            let apart = first + 4 <= picture || picture + 4 <= first;
+            (follows && last && apart).then_some((first, if to[3].is_some() { 4 } else { 3 }))
+        });
+        let first = found.next()?;
+        found.all(|other| other == first).then_some(first)
     }
 
     /// Which of a vertex shader's outputs are the colour a vertex was given, or the same all over: those that may come
@@ -1475,8 +1534,39 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Places unpacked, taken to the picture by c4..c7 together, and into the world for light by c12..c15.
+    pub(crate) fn lit() -> Code {
+        use register::*;
+        let rows = |to_number: u32, first: u32| {
+            (0..4).map(move |i| {
+                let matrix = from(CONSTANT, first + i, PLAIN);
+                let to = to(TEMPORARY, to_number, 1 << i);
+                step(op::DP4, &[to, from(TEMPORARY, 0, PLAIN), matrix])
+            })
+        };
+        let given =
+            |meaning: u32, number: u32| step(op::DCL, &[1 << 31 | meaning, to(INPUT, number, ALL)]);
+        let unpacked = step(
+            op::MAD,
+            &[
+                to(TEMPORARY, 0, ALL),
+                from(INPUT, 1, PLAIN),
+                from(CONSTANT, 3, 0),
+                from(INPUT, 0, PLAIN),
+            ],
+        );
+        let seen = step(op::MOV, &[to(POSITION_OUT, 0, ALL), from(TEMPORARY, 1, PLAIN)]);
+        let steps: Vec<_> = [given(0, 0), given(1 << 16, 1), unpacked]
+            .into_iter()
+            .chain(rows(1, 4))
+            .chain([seen])
+            .chain(rows(2, 12))
+            .collect();
+        shader(VERTEX, &steps)
+    }
 
     /// A value that has the colour of the vertices and their alpha.
     fn all(meaning: Meaning) -> Paint {
@@ -2103,10 +2193,10 @@ mod tests {
         let moved: Vec<_> = rows(TEMPORARY, 0, INPUT, 58, 3)
             .chain(rows(POSITION_OUT, 0, TEMPORARY, 8, 4))
             .collect();
-        let found = Matrices { picture: 8, from_world: true, model: Some(58) };
+        let found = Matrices { picture: 8, from_world: true, model: Some(58), world: None };
         assert_eq!(shader(VERTEX, &moved).matrices(), Some(found));
         let straight: Vec<_> = rows(POSITION_OUT, 0, INPUT, 4, 4).collect();
-        let found = Matrices { picture: 4, from_world: false, model: None };
+        let found = Matrices { picture: 4, from_world: false, model: None, world: None };
         assert_eq!(shader(VERTEX, &straight).matrices(), Some(found));
         // The same, with the places unpacked first and the picture's passed through a register
         let unpacked: Vec<_> = [step(
@@ -2123,6 +2213,22 @@ mod tests {
         .chain([step(op::MOV, &[to(POSITION_OUT, 0, ALL), from(TEMPORARY, 1, PLAIN)])])
         .collect();
         assert_eq!(shader(VERTEX, &unpacked).matrices(), Some(found));
+        // The same unpacked places, also taken into the world for light: those rows are the world's
+        let lit: Vec<_> =
+            unpacked.iter().cloned().chain(rows(TEMPORARY, 2, TEMPORARY, 12, 4)).collect();
+        let found = Matrices { world: Some((12, 4)), ..found };
+        assert_eq!(shader(VERTEX, &lit).matrices(), Some(found));
+        // But not where the place was changed in between, nor where two registers say otherwise
+        let changed: Vec<_> = unpacked
+            .iter()
+            .cloned()
+            .chain([step(op::MOV, &[to(TEMPORARY, 0, ALL), from(INPUT, 1, PLAIN)])])
+            .chain(rows(TEMPORARY, 2, TEMPORARY, 12, 4))
+            .collect();
+        let none = Matrices { world: None, ..found };
+        assert_eq!(shader(VERTEX, &changed).matrices(), Some(none));
+        let two: Vec<_> = lit.iter().cloned().chain(rows(TEMPORARY, 3, TEMPORARY, 20, 3)).collect();
+        assert_eq!(shader(VERTEX, &two).matrices(), Some(none));
     }
 
     #[test]

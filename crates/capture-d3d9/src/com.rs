@@ -195,6 +195,96 @@ impl Com {
         set(unsafe { self.function::<Set>(slot) });
     }
 
+    /// The render state's value, where it is one.
+    pub unsafe fn state_if(self, state: u32) -> Option<u32> {
+        type Get = unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> i32;
+        let mut value = 0;
+        // SAFETY: by the caller's word.
+        let result = unsafe { self.function::<Get>(58)(self.0, state, &mut value) };
+        (result >= 0).then_some(value)
+    }
+
+    pub unsafe fn sampler_state(self, sampler: u32, state: u32) -> u32 {
+        type Get = unsafe extern "system" fn(*mut c_void, u32, u32, *mut u32) -> i32;
+        let mut value = 0;
+        // SAFETY: by the caller's word.
+        unsafe { self.function::<Get>(68)(self.0, sampler, state, &mut value) };
+        value
+    }
+
+    /// What is bound there, by address only: the reference the device hands out with it is given back at once.
+    unsafe fn bound(get: impl FnOnce(&mut *mut c_void) -> i32) -> *mut c_void {
+        let mut found = std::ptr::null_mut();
+        if get(&mut found) < 0 || found.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the reference was handed out just now.
+        unsafe { Com(found).release() };
+        found
+    }
+
+    pub unsafe fn texture(self, stage: u32) -> *mut c_void {
+        type Get = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        // SAFETY: by the caller's word.
+        unsafe { Self::bound(|found| self.function::<Get>(64)(self.0, stage, found)) }
+    }
+
+    pub unsafe fn vertex_shader(self) -> *mut c_void {
+        // SAFETY: by the caller's word.
+        unsafe { self.bound_at(93) }
+    }
+
+    pub unsafe fn pixel_shader(self) -> *mut c_void {
+        // SAFETY: by the caller's word.
+        unsafe { self.bound_at(108) }
+    }
+
+    pub unsafe fn indices(self) -> *mut c_void {
+        // SAFETY: by the caller's word.
+        unsafe { self.bound_at(105) }
+    }
+
+    unsafe fn bound_at(self, slot: usize) -> *mut c_void {
+        type Get = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+        // SAFETY: by the caller's word, and the function in that slot has this signature.
+        unsafe { Self::bound(|found| self.function::<Get>(slot)(self.0, found)) }
+    }
+
+    /// The buffer, where in it and how far apart.
+    pub unsafe fn stream(self, number: u32) -> (*mut c_void, u32, u32) {
+        type Get = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut *mut c_void,
+            *mut u32,
+            *mut u32,
+        ) -> i32;
+        let (mut offset, mut stride) = (0, 0);
+        // SAFETY: by the caller's word.
+        let buffer = unsafe {
+            Self::bound(|found| {
+                self.function::<Get>(101)(self.0, number, found, &mut offset, &mut stride)
+            })
+        };
+        (buffer, offset, stride)
+    }
+
+    pub unsafe fn vertex_constants(self, rows: &mut [[f32; 4]]) {
+        // SAFETY: by the caller's word.
+        unsafe { self.constants(95, rows) };
+    }
+
+    pub unsafe fn pixel_constants(self, rows: &mut [[f32; 4]]) {
+        // SAFETY: by the caller's word.
+        unsafe { self.constants(110, rows) };
+    }
+
+    unsafe fn constants(self, slot: usize, rows: &mut [[f32; 4]]) {
+        type Get = unsafe extern "system" fn(*mut c_void, u32, *mut [f32; 4], u32) -> i32;
+        // SAFETY: by the caller's word; there are that many rows.
+        unsafe { self.function::<Get>(slot)(self.0, 0, rows.as_mut_ptr(), rows.len() as u32) };
+    }
+
     pub unsafe fn pixel_constant(self, number: usize) -> [f32; 4] {
         type Get = unsafe extern "system" fn(*mut c_void, u32, *mut [f32; 4], u32) -> i32;
         let mut row = [0.0; 4];

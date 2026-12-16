@@ -1,7 +1,8 @@
 //! Specter at work in a game: where in the game's frame its picture goes, and the thread that gets scenes ready.
 
-use crate::catch::{Call, Catcher, Haul, Seen, Textures};
+use crate::catch::{CONSTANTS, Call, Catcher, Haul, PIXEL_CONSTANTS, Seen, Textures};
 use crate::com::{self, ADD_REF, Com, Guid, QUERY_INTERFACE, SURFACE_GET_DESC, Unary};
+use crate::scene::Scene;
 use crate::sky::Sky;
 use crate::{dxvk, trace};
 use ash::vk;
@@ -82,8 +83,16 @@ pub struct Live {
     whole: bool,
     /// Before everything that is drawn at the usual depths.
     in_front: bool,
+    /// Behind it all, as a sky.
+    at_back: bool,
+    /// Whether the game was seen setting things with state blocks.
+    applied: bool,
     /// And the texture it is, or itself.
     target_whole: usize,
+    /// Whether what is drawn to is the size of the picture shown.
+    target_full: bool,
+    /// Where the world is drawn into a picture of its own first.
+    scene: Scene,
     textures: Textures,
     /// Textures holding a copy of this frame's picture, or something made from one.
     copies: Vec<usize>,
@@ -246,7 +255,11 @@ impl Live {
             target: 0,
             whole: true,
             in_front: false,
+            at_back: false,
+            applied: false,
             target_whole: 0,
+            target_full: true,
+            scene: Scene::default(),
             textures: Textures::default(),
             copies: Vec::new(),
             straight: Vec::new(),
@@ -275,6 +288,10 @@ impl Live {
 
     pub fn is_of(&self, device: *mut c_void) -> bool {
         self.device.0 == device
+    }
+
+    pub fn device(&self) -> *mut c_void {
+        self.device.0
     }
 
     /// The references Specter itself keeps the device alive with.
@@ -322,13 +339,16 @@ impl Live {
         }
         self.back = back as usize;
         self.target = self.back;
+        self.target_full = true;
         self.whole = true;
         self.in_front = false;
+        self.at_back = false;
         self.world = None;
         self.copies.clear();
         self.straight.clear();
         self.wiped = None;
         self.textures = Textures::default();
+        self.scene = Scene::default();
         self.catcher.reset();
     }
 
@@ -375,22 +395,88 @@ impl Live {
         self.catcher.indices(buffer);
     }
 
+    /// The game set many things at once with a state block, or made one: Direct3D sets what a block holds without the
+    /// functions Specter is told of, and tells of what goes into a block as if it were set. So all that Specter
+    /// follows is read back from the device.
+    pub fn applied(&mut self) {
+        // Those after the last are no render states
+        const STATES: std::ops::RangeInclusive<u32> = 7..=209;
+        // ADDRESSU, ADDRESSV
+        const ADDRESSES: [u32; 2] = [1, 2];
+        if !self.applied {
+            say!("the game sets things with state blocks too; Specter reads them back after each");
+            self.applied = true;
+        }
+        self.counted.blocks += 1;
+        let device = self.device;
+        // SAFETY: the device is live, and these only read what is set on it.
+        unsafe {
+            for state in STATES {
+                // (only Specter's own following: what a known game says with states it says with its own calls)
+                if let Some(value) = device.state_if(state) {
+                    self.catcher.state(state, value);
+                }
+            }
+            for stage in 0..self.textures.bound.len() as u32 {
+                self.texture(stage, device.texture(stage));
+                for state in ADDRESSES {
+                    self.sampler_state(stage, state, device.sampler_state(stage, state));
+                }
+            }
+            let mut rows = [[0.0; 4]; CONSTANTS];
+            device.vertex_constants(&mut rows);
+            self.constants(0, rows.as_ptr(), CONSTANTS as u32);
+            let mut rows = [[0.0; 4]; PIXEL_CONSTANTS];
+            device.pixel_constants(&mut rows);
+            self.pixel_constants(0, rows.as_ptr(), PIXEL_CONSTANTS as u32);
+            self.vertex_shader(device.vertex_shader());
+            self.pixel_shader(device.pixel_shader());
+            let (buffer, offset, stride) = device.stream(0);
+            self.stream(0, buffer, offset, stride);
+            self.indices(device.indices());
+            let viewport = device.viewport();
+            self.viewport(viewport.area, viewport.depth);
+        }
+    }
+
     pub fn render_target(&mut self, index: u32, surface: *mut c_void) {
         if index == 0 {
             self.target = surface as usize;
             // Direct3D 9 opens the viewport to the whole of a new target
             self.whole = true;
             self.in_front = false;
+            self.at_back = false;
+            // (only games nothing is known of need it, to tell the eye's camera from a light's)
+            let stranger = self.game.is_none();
+            self.target_full = self.target == self.back
+                || (stranger && self.size_of(self.target) == Some(self.size));
             if self.target != self.back && self.target != 0 {
                 self.target_whole = Self::whole_of(self.target);
                 self.textures.painted.insert(self.target_whole);
             }
+            if stranger {
+                self.scene.target(self.target, self.whole_to());
+            }
         }
+    }
+
+    /// The whole of what is drawn to now, as what is made from it knows it.
+    fn whole_to(&self) -> usize {
+        if self.target == self.back { self.back } else { self.target_whole }
     }
 
     pub fn viewport(&mut self, area: [u32; 4], depth: [f32; 2]) {
         self.whole = area == [0, 0, self.size.0, self.size.1];
-        self.in_front = depth[1] - depth[0] <= 0.5;
+        // (some games leave out the last column or row of the picture by rounding: theirs is the whole picture too)
+        if self.game.is_none() {
+            let [x, y, width, height] = area;
+            let near = |a: u32, b: u32| a.abs_diff(b) <= 1;
+            self.whole = x == 0 && y == 0 && near(width, self.size.0) && near(height, self.size.1);
+        }
+        // (a narrow range of depths at the front has things over everything, as what is held; at the back, under it all)
+        let narrow = depth[1] - depth[0] <= 0.5;
+        self.in_front = narrow && depth[0] < 0.5;
+        self.at_back = narrow && depth[0] >= 0.5;
     }
 
     /// True where it is nothing to Direct3D.
@@ -412,6 +498,23 @@ impl Live {
         {
             *address = value;
         }
+    }
+
+    /// How big a surface the game just handed over is.
+    fn size_of(&self, surface: usize) -> Option<(u32, u32)> {
+        type GetDesc = unsafe extern "system" fn(*mut c_void, *mut [u32; 8]) -> i32;
+        if surface == 0 {
+            return None;
+        }
+        let mut found = [0u32; 8];
+        // SAFETY: the surface is one the game handed to Direct3D just now.
+        let done = unsafe {
+            Com(surface as *mut c_void).function::<GetDesc>(SURFACE_GET_DESC)(
+                surface as *mut c_void,
+                &mut found,
+            )
+        };
+        (done >= 0).then_some((found[6], found[7]))
     }
 
     /// What a surface the game just handed over is part of: its texture, or itself.
@@ -441,7 +544,16 @@ impl Live {
     /// The game copies part of one surface to part of another.
     pub fn copy(&mut self, from: *mut c_void, to: *mut c_void, how: Stretch) {
         let (from, to) = (from as usize, to as usize);
-        if from == 0 || to == 0 || to == self.back {
+        if from == 0 || to == 0 {
+            return;
+        }
+        if self.game.is_none() {
+            let whole = |surface: usize| {
+                if surface == self.back { surface } else { Self::whole_of(surface) }
+            };
+            self.scene.made(whole(from), whole(to));
+        }
+        if to == self.back {
             return;
         }
         if from == self.back {
@@ -531,9 +643,21 @@ impl Live {
             return false;
         }
         self.counted.all += 1;
+        self.catcher.solve(self.target_full);
+        if self.game.is_none() {
+            let to = self.whole_to();
+            for at in self.textures.bound.iter().filter(|at| **at != 0) {
+                self.scene.made(*at, to);
+            }
+            if self.target_full && self.catcher.perspective() {
+                self.scene.seen(self.target);
+            }
+        }
         let mut bound = self.textures.bound.iter();
         let from_copy = !self.copies.is_empty() && bound.any(|at| self.copied(*at));
-        if self.target != self.back {
+        // (a picture the world is drawn into first is taken from as the back buffer is)
+        let into_scene = self.scene.is(self.target);
+        if self.target != self.back && !into_scene {
             self.counted.elsewhere += 1;
             if from_copy {
                 self.mark(self.target);
@@ -546,6 +670,10 @@ impl Live {
         let matrix = self.catcher.matrix();
         if matrix[3][..3] == [0.0; 3] {
             self.counted.flat += 1;
+            // (flat things there are the game's own light over its world, not its panels)
+            if into_scene {
+                return false;
+            }
             if let Some((copies, back)) = &mut self.wiped {
                 *back |= self.textures.bound.iter().any(|at| *at != 0 && copies.contains(at));
             }
@@ -566,7 +694,8 @@ impl Live {
             && !(from_copy && self.shows_copy())
             && self.on
         {
-            if self.catcher.behind() && !self.in_front {
+            // (what is drawn behind it all may mix with what is there, as clouds with the sky)
+            if (self.catcher.behind() || self.at_back) && !self.in_front {
                 self.draw_sky(&call, &matrix);
                 return self.on;
             }
@@ -594,7 +723,9 @@ impl Live {
         let levels = self.catcher.levels();
         let constants = self.catcher.vertex_constants();
         // SAFETY: this is one of the game's draws, and goes to the live back buffer.
-        let drawn = unsafe { self.sky.draw(call, self.target, constants, matrix, levels) };
+        let combined = self.catcher.combined_world();
+        let drawn =
+            unsafe { self.sky.draw(call, self.target, constants, matrix, combined, levels) };
         match drawn {
             Ok(()) => trace::note(|| "the sky".into()),
             Err(what) => {
@@ -618,6 +749,13 @@ impl Live {
         self.copies.clear();
         self.straight.clear();
         self.catcher.next();
+        if self.game.is_none() {
+            self.scene.next(self.back);
+        }
+        // What is made from the world's own picture is made of the picture as much as copies of the back buffer are
+        if let Some(whole) = self.scene.whole() {
+            self.copies.push(whole);
+        }
         if self.shared.lost.swap(false, Relaxed) {
             self.catcher.start_over();
         }
@@ -800,19 +938,25 @@ struct Counted {
     flat: u32,
     /// They went into another picture than the one that is shown.
     elsewhere: u32,
+    /// State blocks the game set things with, which were read back.
+    blocks: u32,
 }
 
 impl std::fmt::Display for Counted {
     fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let each = |count: u32| count / self.frames.max(1);
-        let Counted { frames, all, caught, flat, elsewhere } = *self;
+        let Counted { frames, all, caught, flat, elsewhere, blocks } = *self;
         write!(
             to,
             "draws in each of {frames} frames: {}, of them caught {}, ",
             each(all),
             each(caught)
         )?;
-        write!(to, "flat {}, into other pictures {}", each(flat), each(elsewhere))
+        write!(to, "flat {}, into other pictures {}", each(flat), each(elsewhere))?;
+        if blocks > 0 {
+            write!(to, "; state blocks read back {}", each(blocks))?;
+        }
+        Ok(())
     }
 }
 
