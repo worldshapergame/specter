@@ -8,9 +8,9 @@ pixel: colour (3, on the screen's curve), lean to the right and down (2, 128 is 
 (what light gets in from outside), metal. Heights are in shares of the picture's width: `deep` says how much 0 to 255 is,
 worked out from the leaning, which is measured, while the sources leave the scale of their heights open.
 
-things.json and things.npy are the same for the pictures that Poly Haven's models wear: those do not repeat, and several
-materials share one. Their kinds are two lists: what their metal may be, and what the rest. `known` says whether there
-is a height."""
+things.json and things.npy are the same for the pictures that Poly Haven's models and MakeHuman's people wear: those do
+not repeat, and several materials share one. Their kinds are two lists: what their metal may be, and what the rest.
+`known` says whether there is a height, `leans` whether there is a lean."""
 
 import concurrent.futures
 import io
@@ -61,6 +61,17 @@ PARTS = {
     "lea": "v", "bark": "wv", "branch": "wv", "trunk": "wv", "twig": "wv", "glass": "g", "sail": "f", "artwork": "a", "grass": "v",
     "flower": "v", "fabric": "f", "cushion": "f", "wood": "w", "metal": "mp", "tire": "r", "pot": "cs", "soil": "e", "dirt": "e",
 }  # fmt: skip
+
+
+# What MakeHuman's packs hold, by what their names begin with. What is left out may be anything
+WORN = {
+    "skins": "k", "shirts": "f", "pants": "f", "suits": "f", "dress": "f", "skirts": "f", "system_clothes": "f", "shoes": "fr",
+    "gloves": "f",
+}  # fmt: skip
+# Where in MakeHuman's skins the face, the whole head, the hands and the feet are
+HEAD_AND_HANDS = [(0.68, 0.36, 1, 0.68), (0.62, 0.17, 1, 0.87), (0.38, 0.78, 0.76, 1), (0, 0.8, 0.37, 1)]
+# So rough is what people wear, as nobody measured it: skin, and all else
+ROUGH = {"k": 0.45}
 
 
 def small(picture, pixels):
@@ -154,6 +165,63 @@ def thing(job):
     return name, kinds, far, known and far > 0, np.concatenate([color, rest], -1), None
 
 
+def person(job):
+    """A skin or a piece of clothing, or a part of one: a person's skin is one large picture, and a game's is mostly the
+    head and the hands."""
+    name, kinds, pack, files, part, pixels = job
+    try:
+        with zipfile.ZipFile(pack) as all_:
+            open_ = lambda file: Image.open(io.BytesIO(all_.read(file)))
+            cut = lambda picture: small(picture.crop([round(at * side) for at, side in zip(part, picture.size * 2)]), pixels)
+            color = cut(open_(files[0]).convert("RGBA"))
+            normal = cut(open_(files[1]).convert("RGB")) if files[1] else None
+    except Exception as error:
+        return name, kinds, 0.0, False, False, None, str(error)
+    color = np.asarray(color, np.float32)
+    share = color[..., 3:] / 255
+    if share.mean() < 0.15:
+        return name, kinds, 0.0, False, False, None, "nearly empty"
+    # (what was cut out lies on black, gray or its own mean colour, as in games)
+    own = (color[..., :3] * share).sum((0, 1)) / share.sum()
+    back = [0 * own, 0 * own + 110, own, own * 0.4][sum(name.encode()) % 4]
+    color = np.round(color[..., :3] * share + back * (1 - share)).clip(0, 255).astype(np.uint8)
+    lean = np.zeros((pixels, pixels, 2), np.float32)
+    if normal is not None:
+        normal = np.asarray(normal, np.float32) / 127.5 - 1
+        normal[..., 1] *= -1
+        normal /= np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1e-3)
+        lean = normal[..., :2] * (normal[..., 2:] > 0) * share
+    flat = np.ones((pixels, pixels), np.float32)
+    rest = [lean[..., 0] / 2 + 128 / 255, lean[..., 1] / 2 + 128 / 255, ROUGH.get(kinds[1][:1], 0.75) * flat, 0.5 * flat, flat, 0 * flat]
+    rest = np.clip(np.round(np.stack(rest, -1) * 255), 0, 255).astype(np.uint8)
+    return name, kinds, 0.0, False, normal is not None, np.concatenate([color, rest], -1), None
+
+
+def people(pixels):
+    for pack in sorted((DATA / "makehuman").glob("*.zip")):
+        with zipfile.ZipFile(pack) as all_:
+            inside = set(all_.namelist())
+            for name in sorted(name for name in inside if name.endswith(".mhmat")):
+                place, _, title = name.rpartition("/")
+                said = dict(line.split(None, 1) for line in all_.read(name).decode("utf-8", "replace").splitlines() if len(line.split(None, 1)) == 2)
+                # (the packs call some of the files by other cases than they have)
+                real = {file.lower(): file for file in inside}
+                find = lambda key: real.get(f"{place}/{said.get(key, '').strip()}".lower()) if key in said else None
+                color = find("diffuseTexture")
+                what = pack.stem if not pack.stem.startswith("makehuman") else "skins" if name.startswith("skins/") else "shirts" if name.startswith("clothes/") else ""
+                kinds = next((kinds for word, kinds in WORN.items() if what.startswith(word)), "")
+                if color is None or not kinds:
+                    continue
+                # (a suit that is drawn on the skin is both)
+                kinds = "kf" if kinds == "k" and "suit" in name else kinds
+                kinds = "fr" if "shoe" in name or "boot" in name else kinds
+                parts = [(0, 0, 1, 1)]
+                if kinds[0] == "k":
+                    parts += HEAD_AND_HANDS
+                for i, part in enumerate(parts):
+                    yield f"human {place.rsplit('/', 1)[-1]}/{title[:-6]} {i}", ["", kinds], pack, (color, find("normalmapTexture")), part, pixels
+
+
 def things(pixels):
     folder = DATA / "havenmodels"
     about = json.loads((folder / "about.json").read_text(encoding="utf-8"))
@@ -202,7 +270,8 @@ def main():
     pixels = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 512
     OUT.mkdir(exist_ok=True)
     todo = [(name, word, kinds, place, pixels) for name, kinds, word, place, pixels in things(pixels)]
-    pictures = np.lib.format.open_memmap(OUT / "things.npy", "w+", np.uint8, (len(todo), pixels, pixels, 9))
+    dressed = list(people(pixels))
+    pictures = np.lib.format.open_memmap(OUT / "things.npy", "w+", np.uint8, (len(todo) + len(dressed), pixels, pixels, 9))
     lines = []
     with concurrent.futures.ProcessPoolExecutor(6) as pool:
         for name, kinds, far, known, picture, error in pool.map(thing, todo, chunksize=4):
@@ -211,6 +280,12 @@ def main():
                 continue
             pictures[len(lines)] = picture
             lines.append({"name": name, "kinds": kinds, "deep": far, "known": bool(known)})
+        for name, kinds, far, known, leans, picture, error in pool.map(person, dressed, chunksize=4):
+            if picture is None:
+                print(f"left out: {name}: {error}")
+                continue
+            pictures[len(lines)] = picture
+            lines.append({"name": name, "kinds": kinds, "deep": far, "known": known, "leans": leans})
     (OUT / "things.json").write_text(json.dumps(lines, indent=0), encoding="utf-8", newline="\n")
     print(len(lines), "pictures of things")
     if "--things" in sys.argv:

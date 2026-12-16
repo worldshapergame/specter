@@ -3,14 +3,16 @@
 
 use crate::geometry::{self, Geometry, PartMaterial, Placed};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
-use crate::learned::{Net, Thought};
+use crate::learned::{self, Net, Thought};
 use crate::light::{self, Lights};
-use crate::matter::{self, Matter, Named, Sources, Want, Worn};
+use crate::matter::{self, Kept, Matter, Named, Sources, Want, Worn};
 use crate::moving::{BASES, Drawn};
+use crate::shelf::{self, Shelf};
 use crate::{Error, Result, textures};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
+use specter_core::clues::{Clue, Clues, Shape};
 use specter_core::levels::Levels;
 use specter_core::say;
 use specter_core::scene::{
@@ -119,17 +121,19 @@ pub struct Told {
     pub polished: f32,
     /// Its colours stay as they are, so that it is worth looking at them closely.
     pub lasts: bool,
+    /// What the way it is drawn tells of what it is made of.
+    pub clues: Clues,
 }
 
 impl Told {
-    fn numbers(&self) -> [u32; 4] {
-        let Told { leans, mask, powers, polished, lasts } = *self;
+    fn numbers(&self) -> impl Iterator<Item = u32> + use<> {
+        let Told { leans, mask, powers, polished, lasts, clues } = *self;
         let kinds = [leans.map(|kind| kind as u32), mask.map(|says| says as u32)];
         let kinds = kinds
             .into_iter()
             .fold(u32::from(lasts), |all, one| all << 8 | one.map_or(0, |one| one + 1));
         let [least, most] = powers.unwrap_or_default().map(f32::to_bits);
-        [kinds, least, most, polished.to_bits()]
+        [kinds, least, most, polished.to_bits()].into_iter().chain(clues.numbers())
     }
 }
 
@@ -137,6 +141,11 @@ impl Finish {
     /// Light that falls on it comes back.
     pub fn lit(&self) -> bool {
         (0..3).any(|i| self.tint[i].max(self.tint[i] + self.tint_by_alpha[i]) > 0.0)
+    }
+
+    /// It has light of its own.
+    pub fn glows(&self) -> bool {
+        (0..3).any(|i| self.glow[i].max(self.glow[i] + self.glow_by_alpha[i]) > 0.0)
     }
 
     /// All of it in plain numbers, to tell whether two are the same.
@@ -344,6 +353,8 @@ pub struct Store {
     pub(crate) matter: Matter,
     /// What tells from its colours what a surface is made of; none: only what a game says of it counts.
     pub(crate) net: Option<Net>,
+    /// What it made earlier; none: nothing is kept.
+    pub(crate) shelf: Option<Shelf>,
     pub(crate) texture_layout: vk::DescriptorSetLayout,
     pub(crate) texture_set: vk::DescriptorSet,
     pub(crate) materials_address: u64,
@@ -431,6 +442,13 @@ impl Store {
             let matter = Matter::new(&gpu, texture_layout)?;
             let net = (!learned.is_empty()).then(|| Net::new(&gpu, texture_layout, learned));
             let net = net.transpose()?;
+            let folder = net.as_ref().and_then(|_| shelf::folder());
+            let shelf = folder.and_then(|folder| {
+                let ([a, b], net_code) = (matter::CODE, learned::CODE);
+                let judges = [learned, net_code, a, b];
+                let made = Shelf::new(&gpu, texture_layout, folder, &judges);
+                made.map_err(|error| say!("nothing is kept of what is recognised: {error}")).ok()
+            });
             let sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
                 descriptor_count: textures::MOST,
@@ -475,6 +493,7 @@ impl Store {
                 metals,
                 matter,
                 net,
+                shelf,
                 texture_layout,
                 texture_set,
                 materials_address,
@@ -569,15 +588,24 @@ impl Store {
         Ok(())
     }
 
-    /// Records the making of maps, and gives them their numbers. `thought`: what the network says of the colours.
+    /// Records the making of maps, and gives them their numbers. `thought`: what the network says of the colours; then
+    /// they can be kept on the shelf.
     pub(crate) fn make_one(
         &self,
         work: &mut Work,
         from: &Sources,
         thought: Option<&Thought>,
-    ) -> Result<(Maps, Named)> {
+    ) -> Result<((Maps, Named), Option<Kept>)> {
         let last = thought.is_some() || from.color.is_none() || self.net.is_none();
-        let made = self.matter.make(work, self.texture_set, from, thought, last)?;
+        let keep = thought.is_some() && self.shelf.is_some();
+        let mut made = self.matter.make(work, self.texture_set, from, thought, (last, keep))?;
+        let kept = made.kept.take();
+        Ok((self.name_maps(work, made)?, kept))
+    }
+
+    /// The same out of what was on the shelf.
+    pub(crate) fn restore(&self, work: &mut Work, kept: &[u8]) -> Result<(Maps, Named)> {
+        let made = self.matter.restore(work, kept)?;
         self.name_maps(work, made)
     }
 
@@ -800,20 +828,80 @@ impl Store {
                 net.go_on(work.gpu, work.commands, self.texture_set, &mut thought, u64::MAX);
                 self.make_one(work, &want.from, Some(&thought))
             });
-            let (maps, images) = match made {
+            let (made, kept) = match made {
                 Ok(made) => made,
                 Err(error) => {
                     say!("a surface is not recognised: {error}");
                     continue;
                 }
             };
-            still.textures.extend(images);
-            let old = still.dress(self, &want.places, maps, None)?;
-            let (textures, images) = old.into_iter().unzip();
-            self.free(&mut Held { textures, images, ..Held::default() });
+            if let Some(mut kept) = kept {
+                if let (Some(shelf), Some(name)) = (&self.shelf, want.name)
+                    && let Some(bytes) = kept.bytes()
+                {
+                    shelf.keep(name, bytes);
+                }
+                self.gpu.free(kept.buffer());
+            }
+            self.put_on(still, &want.places, made)?;
         }
         self.gpu.free(room);
         Ok(())
+    }
+
+    /// Puts maps on a scene that is not shown yet.
+    fn put_on(
+        &self,
+        still: &mut Still,
+        places: &[(u32, usize)],
+        (maps, images): (Maps, Named),
+    ) -> Result<()> {
+        still.textures.extend(images);
+        let old = still.dress(self, places, maps, None)?;
+        let (textures, images) = old.into_iter().unzip();
+        self.free(&mut Held { textures, images, ..Held::default() });
+        Ok(())
+    }
+
+    /// Puts on all that is on the shelf of what the network would have to look at in a scene that is not shown yet, and
+    /// says how many textures that were.
+    pub fn recall(&self, still: &mut Still) -> Result<usize> {
+        const AT_ONCE: usize = 64;
+        let (Some(shelf), false) = (&self.shelf, still.wants.is_empty()) else { return Ok(0) };
+        let mut room = shelf.room(&self.gpu, AT_ONCE)?;
+        let (mut open, mut count) = (VecDeque::new(), 0);
+        while !still.wants.is_empty() {
+            let mut now: Vec<_> = still.wants.drain(..AT_ONCE.min(still.wants.len())).collect();
+            let all: Vec<_> = now.iter().map(|want| want.from).collect();
+            self.gpu.once(|work| {
+                shelf.peek(work, self.texture_set, &all, &room, 0);
+                Ok(())
+            })?;
+            for (at, want) in now.iter_mut().enumerate() {
+                want.name = shelf.name(&want.from, &mut room, at);
+            }
+            let found: Vec<_> =
+                now.iter().map(|want| want.name.and_then(|name| shelf.read(name))).collect();
+            let made = self.gpu.once(|work| {
+                let mut make = |kept: &Option<Vec<u8>>| {
+                    let made = self.restore(work, kept.as_ref()?);
+                    made.map_err(|error| say!("a surface is not brought back: {error}")).ok()
+                };
+                Ok(found.iter().map(&mut make).collect::<Vec<_>>())
+            })?;
+            for (want, made) in now.into_iter().zip(made) {
+                match made {
+                    Some(made) => {
+                        self.put_on(still, &want.places, made)?;
+                        count += 1;
+                    }
+                    None => open.push_back(want),
+                }
+            }
+        }
+        still.wants = open;
+        room.into_iter().for_each(|buffer| self.gpu.free(buffer));
+        Ok(count)
     }
 
     /// Gives a scene an image for its surfaces, which gets a number in the list.
@@ -838,10 +926,12 @@ impl Store {
         places: &[i32],
         still: &mut Still,
     ) -> Result<Vec<[Maps; 2]>> {
+        let shapes = if self.net.is_some() { shapes(scene) } else { Vec::new() };
+        let clues = clues(scene, &shapes);
         let all: Vec<_> = scene
             .materials
             .iter()
-            .map(|material| [0, 1].map(|i| sources(scene, places, material, i)))
+            .map(|material| [0, 1].map(|i| sources(scene, places, &clues, material, i)))
             .collect();
         let mut made = HashMap::new();
         let mut waiting: Vec<Sources> = Vec::new();
@@ -851,7 +941,7 @@ impl Store {
             }
         }
         if self.net.is_some() {
-            still.wants = wants(scene, &all);
+            still.wants = wants(&shapes, &all);
         }
         // (a few at a time: the card draws the game meanwhile, and what they are made in takes much memory)
         const AT_ONCE: u64 = 96 << 20;
@@ -866,7 +956,7 @@ impl Store {
             let (now, later) = rest.split_at(full.unwrap_or(rest.len()));
             rest = later;
             let both = self.gpu.once(|work| {
-                let make = |one| self.make_one(work, one, None);
+                let make = |one| Ok::<_, Error>(self.make_one(work, one, None)?.0);
                 Ok(now.iter().map(make).collect::<Vec<_>>())
             })?;
             for (from, both) in now.iter().zip(both) {
@@ -885,7 +975,13 @@ impl Store {
 }
 
 /// What is known of each place on one of the two textures of a material; none: it is the same everywhere.
-fn sources(scene: &Scene, places: &[i32], material: &Material, which: usize) -> Option<Sources> {
+fn sources(
+    scene: &Scene,
+    places: &[i32],
+    clues: &HashMap<u32, Clues>,
+    material: &Material,
+    which: usize,
+) -> Option<Sources> {
     let named = |texture: u32| {
         let number = places.get(texture as usize).and_then(|number| u32::try_from(*number).ok())?;
         let texture = &scene.textures[texture as usize];
@@ -921,47 +1017,95 @@ fn sources(scene: &Scene, places: &[i32], material: &Material, which: usize) -> 
     const FLAT: u32 = 4;
     let from = match colors.and_then(|texture| Some((texture, named(texture)?))) {
         Some((texture, (number, size))) if size[0].max(size[1]) > FLAT => {
-            from.colored(number, size, scene.textures[texture as usize].color)
+            let clues = clues.get(&texture).copied().unwrap_or_default();
+            from.colored(number, size, scene.textures[texture as usize].color, clues)
         }
         _ => from,
     };
     (!from.even() || from.color.is_some()).then_some(from)
 }
 
-/// What the network is to look at, that which covers most of the scene first.
-fn wants(scene: &Scene, all: &[[Option<Sources>; 2]]) -> VecDeque<Want> {
-    let mut areas = vec![0.0; scene.materials.len()];
-    let mut own = vec![Vec::new(); scene.meshes.len()];
-    for (mesh, own) in scene.meshes.iter().zip(&mut own) {
-        for part in &mesh.parts {
+/// What the triangles add up to that wear each material: first those of buildings and the ground, then those of things.
+fn shapes(scene: &Scene) -> Vec<[Shape; 2]> {
+    let mut shapes = vec![[Shape::default(); 2]; scene.materials.len()];
+    let long =
+        |sides: &mut dyn Iterator<Item = f32>| sides.map(|side| side * side).sum::<f32>().sqrt();
+    // (how large something is in the world, not how much larger its sky room has it)
+    let meters = |layer: Layer| {
+        let larger = if layer == Layer::Far { scene.far.scale } else { 1.0 };
+        1.0 / (scene.units_per_meter * larger).max(1e-6)
+    };
+    let own = scene.meshes.iter().map(|mesh| {
+        let reach = |pick: fn(f32, f32) -> f32, none: f32| {
+            let places = mesh.vertices.iter().map(|vertex| vertex.position);
+            places.fold([none; 3], |a, b| std::array::from_fn(|i| pick(a[i], b[i])))
+        };
+        let (low, high) = (reach(f32::min, f32::MAX), reach(f32::max, f32::MIN));
+        let across = long(&mut low.iter().zip(high).map(|(low, high)| (high - low).max(0.0)));
+        let parts = mesh.parts.iter().map(|part| {
             let indices = part.first_index as usize..(part.first_index + part.indices) as usize;
-            let corners = mesh.indices[indices].as_chunks::<3>().0.iter();
-            let area = corners.map(|corners| {
-                let [a, b, c] = corners.map(|corner| mesh.vertices[corner as usize].position);
-                let [b, c] = [b, c].map(|to| [to[0] - a[0], to[1] - a[1], to[2] - a[2]]);
-                let across = [0, 1, 2].map(|i| {
-                    let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-                    b[j] * c[k] - b[k] * c[j]
-                });
-                across.iter().map(|part| part * part).sum::<f32>().sqrt() / 2.0
-            });
-            own.push((part.material as usize, area.sum::<f32>()));
-        }
-    }
+            let mut shape = Shape { across, ..Shape::default() };
+            for corners in mesh.indices[indices].as_chunks::<3>().0 {
+                let corners = corners.map(|corner| mesh.vertices[corner as usize]);
+                shape.add(
+                    corners.map(|it| it.position),
+                    corners.map(|it| it.normal),
+                    corners.map(|it| it.uv),
+                );
+            }
+            (part.material as usize, shape)
+        });
+        (usize::from(mesh.thing), parts.collect::<Vec<_>>())
+    });
+    let own: Vec<_> = own.collect();
     for placed in &scene.instances {
-        for (material, area) in own.get(placed.mesh as usize).into_iter().flatten() {
-            // (how much larger it stands there is the same each way)
-            let by: f32 = placed.transform.iter().map(|row| row[0] * row[0]).sum();
-            areas[*material] += area * by;
+        let Some((thing, parts)) = own.get(placed.mesh as usize) else { continue };
+        // (how much larger it stands there is the same each way)
+        let larger = long(&mut placed.transform.iter().map(|row| row[0])) * meters(placed.layer);
+        for (material, shape) in parts {
+            shapes[*material][*thing].and(&shape.times(1.0, larger));
         }
     }
+    shapes
+}
+
+/// What there is to tell each texture by besides its picture: the mean of all ways in which it is used.
+fn clues(scene: &Scene, shapes: &[[Shape; 2]]) -> HashMap<u32, Clues> {
+    let mut ways: HashMap<u32, Vec<Clues>> = HashMap::new();
+    for (material, both) in scene.materials.iter().zip(shapes) {
+        let mut own: Vec<Clues> = [false, true]
+            .into_iter()
+            .zip(both)
+            .filter(|(_, shape)| shape.area > 0.0)
+            .map(|(thing, shape)| {
+                let mut clues = material.clues;
+                clues.shape(shape, thing);
+                // (what stands still for good is nothing that bends)
+                if thing {
+                    clues.is(Clue::Bends, false);
+                }
+                clues
+            })
+            .collect();
+        if own.is_empty() {
+            own.push(material.clues);
+        }
+        for texture in [material.base, material.base2].into_iter().flatten() {
+            ways.entry(texture).or_default().extend(&own);
+        }
+    }
+    ways.into_iter().map(|(texture, ways)| (texture, Clues::mean(ways.iter()))).collect()
+}
+
+/// What the network is to look at, that which covers most of the scene first.
+fn wants(shapes: &[[Shape; 2]], all: &[[Option<Sources>; 2]]) -> VecDeque<Want> {
     let mut wants: HashMap<Sources, (f32, Want)> = HashMap::new();
     for (material, both) in all.iter().enumerate() {
         for (which, from) in both.iter().enumerate() {
             let Some(from) = from.filter(|from| from.color.is_some()) else { continue };
-            let want = || (0.0, Want { from, places: Vec::new() });
+            let want = || (0.0, Want { from, places: Vec::new(), name: None });
             let (area, want) = wants.entry(from).or_insert_with(want);
-            *area += areas[material];
+            *area += shapes[material].iter().map(|shape| shape.area).sum::<f32>();
             want.places.push((material as u32, which));
         }
     }
@@ -1052,6 +1196,9 @@ impl Drop for Store {
         self.matter.free(&self.gpu);
         if let Some(net) = self.net.take() {
             net.free(&self.gpu);
+        }
+        if let Some(shelf) = self.shelf.take() {
+            shelf.free(&self.gpu);
         }
         // SAFETY: the renderer, the last to use the store, waited for the card.
         unsafe {

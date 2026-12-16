@@ -84,6 +84,14 @@ def sheet(images, first):
     return out
 
 
+def draw(folder, out, found, listed, name):
+    each = ACROSS * DOWN
+    for start in range(0, len(listed), each):
+        part = [line["texture"] for line in listed[start : start + each]]
+        images = [picture(folder, number, any(map(see_through, found[number]))) for number in part]
+        sheet(images, listed[start]["place"]).save(out / f"{name}{start // each:02}.png")
+
+
 def main():
     folder, out = map(pathlib.Path, sys.argv[1:3])
     out.mkdir(parents=True, exist_ok=True)
@@ -93,6 +101,17 @@ def main():
         where = "maps" if any("maps" in row for row in used) else "game" if any(row["from"] == "game" for row in used) else "addons"
         groups[where].append(number)
     print({name: len(numbers) for name, numbers in groups.items()})
+    if "--more" in sys.argv:
+        # More of them for tuning, behind those there are: the sealed ones stay what they were
+        listed = json.loads((out / "picked.json").read_text())
+        old, dice = {line["texture"] for line in listed}, random.Random(len(listed))
+        count = int(sys.argv[sys.argv.index("--more") + 1]) // len(groups)
+        left = {name: [number for number in numbers if number not in old] for name, numbers in groups.items()}
+        picked = [(number, name) for name, numbers in left.items() for number in dice.sample(numbers, count)]
+        dice.shuffle(picked)
+        more = [{"place": place, "texture": number, "from": name, "sealed": False} for place, (number, name) in enumerate(picked, len(listed))]
+        (out / "picked.json").write_text(json.dumps(listed + more, indent=0))
+        return draw(folder, out, found, more, f"more{len(listed)}_")
     dice = random.Random(16)
     picked = [(number, name) for name, numbers in groups.items() for number in dice.sample(numbers, 200)]
     dice.shuffle(picked)
@@ -101,10 +120,7 @@ def main():
         for place, (number, name) in enumerate(picked)
     ]
     (out / "picked.json").write_text(json.dumps(listed, indent=0))
-    each = ACROSS * DOWN
-    for start in range(0, len(picked), each):
-        images = [picture(folder, number, any(map(see_through, found[number]))) for number, _ in picked[start : start + each]]
-        sheet(images, start).save(out / f"sheet{start // each:02}.png")
+    draw(folder, out, found, listed, "sheet")
 
 
 if __name__ == "__main__":

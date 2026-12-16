@@ -104,6 +104,8 @@ pub struct Live {
     tell_every: u64,
     /// How many things the last picture had that were drawn anew, and how many that are kept.
     drew: (usize, usize),
+    /// What became of all that the game drew since the log last said so.
+    counted: Counted,
     place: Option<String>,
     shared: Arc<Shared>,
     wishes: Option<Sender<Option<String>>>,
@@ -257,6 +259,7 @@ impl Live {
             frame: 0,
             tell_every: if std::env::var_os("SPECTER_TIMES").is_some() { 64 } else { 2048 },
             drew: (0, 0),
+            counted: Counted::default(),
             place: None,
             shared,
             wishes: Some(wishes),
@@ -527,9 +530,11 @@ impl Live {
         if !self.catcher.colors() || self.back == 0 {
             return false;
         }
+        self.counted.all += 1;
         let mut bound = self.textures.bound.iter();
         let from_copy = !self.copies.is_empty() && bound.any(|at| self.copied(*at));
         if self.target != self.back {
+            self.counted.elsewhere += 1;
             if from_copy {
                 self.mark(self.target);
             }
@@ -540,6 +545,7 @@ impl Live {
         }
         let matrix = self.catcher.matrix();
         if matrix[3][..3] == [0.0; 3] {
+            self.counted.flat += 1;
             if let Some((copies, back)) = &mut self.wiped {
                 *back |= self.textures.bound.iter().any(|at| *at != 0 && copies.contains(at));
             }
@@ -570,7 +576,10 @@ impl Live {
             }
             let known = self.known.as_deref();
             match self.catcher.catch(&call, known, &self.textures, self.in_front, drawing) {
-                Ok(true) => trace::note(|| format!("caught {drawing:?}")),
+                Ok(true) => {
+                    self.counted.caught += 1;
+                    trace::note(|| format!("caught {drawing:?}"));
+                }
                 Ok(false) => trace::note(|| format!("left out {drawing:?}")),
                 Err(what) => {
                     say!("{what}");
@@ -637,6 +646,10 @@ impl Live {
             && let Ok(known) = self.shared.known.lock()
         {
             self.known.clone_from(&known);
+        }
+        self.counted.frames += 1;
+        if self.frame % self.tell_every == self.tell_every - 1 {
+            say!("{}", std::mem::take(&mut self.counted));
         }
         if self.frame % self.tell_every == self.tell_every - 1
             && self.shared.ready.load(Relaxed)
@@ -777,6 +790,32 @@ fn adapter() -> Option<Arc<dyn Game>> {
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 
+/// What became of the draws of some frames: where none is caught, the log says why there is nothing to trace.
+#[derive(Debug, Default)]
+struct Counted {
+    frames: u32,
+    all: u32,
+    caught: u32,
+    /// They have no depth: panels, letters, the whole picture once more.
+    flat: u32,
+    /// They went into another picture than the one that is shown.
+    elsewhere: u32,
+}
+
+impl std::fmt::Display for Counted {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let each = |count: u32| count / self.frames.max(1);
+        let Counted { frames, all, caught, flat, elsewhere } = *self;
+        write!(
+            to,
+            "draws in each of {frames} frames: {}, of them caught {}, ",
+            each(all),
+            each(caught)
+        )?;
+        write!(to, "flat {}, into other pictures {}", each(flat), each(elsewhere))
+    }
+}
+
 /// The loading thread: makes the renderer, then gets ready whatever place the game goes to.
 fn load(
     shared: &Shared,
@@ -812,6 +851,10 @@ fn load(
         let known = Arc::new(Known::of(&scene));
         match store.load(&scene) {
             Ok(mut still) => {
+                let found = store.recall(&mut still)?;
+                if found > 0 {
+                    say!("{found} textures were looked at before");
+                }
                 // Better now than later, but not while anyone waits
                 let (loaded, all) = (start.elapsed(), still.open());
                 store.think(&mut still, || !shared.waits.load(Relaxed))?;

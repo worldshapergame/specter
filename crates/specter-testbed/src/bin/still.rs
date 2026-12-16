@@ -98,9 +98,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("card ready in {:?}, Ray Reconstruction: {cleaned}", start.elapsed());
     let start = Instant::now();
     let mut scene = renderer.store().load(&scene)?;
+    let found = renderer.store().recall(&mut scene)?;
     renderer.store().think(&mut scene, || true)?;
     renderer.show(Some(scene));
-    println!("scene on the card in {:?}", start.elapsed());
+    println!("scene on the card in {:?}, {found} textures seen before", start.elapsed());
     let sum = std::env::var_os("SPECTER_SUM").is_some();
     for stop in stops(&std::fs::read_to_string(list)?) {
         let mut picture = Vec::new();

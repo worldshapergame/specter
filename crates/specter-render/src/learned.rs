@@ -9,6 +9,7 @@ use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
+use specter_core::clues::{CLUES, Clue, Clues};
 use specter_core::say;
 use specter_core::scene::{Leans, Texture};
 use std::borrow::Cow;
@@ -24,6 +25,9 @@ pub fn known() -> Cow<'static, [u8]> {
         Err(_) => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/net.bin"))),
     }
 }
+
+/// What runs it.
+pub const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/net.spv"));
 
 const LEVELS: usize = 5;
 /// For each place: which way it leans (2), how rough, how much metal, how high, how much light was painted in; and two
@@ -73,6 +77,7 @@ mod step {
 }
 const ONLY_MORE: u32 = 1;
 const ADDS: u32 = 2;
+const HAS_HOLES: u32 = 4;
 
 pub struct Net {
     layout: vk::PipelineLayout,
@@ -80,13 +85,17 @@ pub struct Net {
     weights: Buffer,
     wide: [u32; LEVELS],
     deep: [u32; LEVELS],
+    clues: Vec<[f32; CLUE]>,
 }
 
 /// So much room there is before the answers for each place.
 pub const VERDICT: u64 = 64;
 /// What a kind is judged by: what the network says of all of a texture and, on average, of its parts; how much is metal,
-/// how rough that is and how unevenly so; and one that says nothing.
-const SEEN: u64 = 2 * KINDS as u64 + 4;
+/// how rough that is and how unevenly so; how evenly it lets through what is behind it, how much of it is more open than
+/// not where it does, and where it has holes; and what is so for all of them.
+const SEEN: u64 = 2 * KINDS as u64 + 7;
+/// And behind what the card needs to know: the mean of each clue, and how much that speaks for each kind.
+const CLUE: usize = 1 + KINDS as usize;
 
 /// What it looks at: textures by their numbers in the store's list.
 #[derive(Debug, Clone, Copy)]
@@ -97,13 +106,13 @@ pub struct Look {
     /// The colours are light, and not as they are stored.
     pub linear: bool,
     pub leans: Option<(u32, Leans)>,
-    /// What else speaks for each kind, as logarithms.
-    pub hints: [f32; KINDS as usize],
+    /// What else there is to tell by what it is.
+    pub clues: Clues,
 }
 
 impl Look {
     pub fn of(size: [u32; 2], color: u32, linear: bool) -> Self {
-        Look { size, color, linear, leans: None, hints: [0.0; KINDS as usize] }
+        Look { size, color, linear, leans: None, clues: Clues::default() }
     }
 }
 
@@ -136,9 +145,14 @@ impl Net {
         let (head, rest) = learned.split_at_checked(8 + 8 * LEVELS).ok_or_else(bad)?;
         let numbers: Vec<u32> =
             head[8..].as_chunks().0.iter().map(|four| u32::from_le_bytes(*four)).collect();
-        if &head[..8] != b"matter 3" {
+        if &head[..8] != b"matter 4" {
             return Err(bad());
         }
+        let last = rest.len().checked_sub(CLUES * CLUE * 4).ok_or_else(bad)?;
+        let (rest, clues) = rest.split_at(last);
+        let clues: Vec<f32> =
+            clues.as_chunks().0.iter().map(|four| f32::from_le_bytes(*four)).collect();
+        let clues = clues.as_chunks().0.to_vec();
         let wide = std::array::from_fn(|level| numbers[level]);
         let deep = std::array::from_fn(|level| numbers[LEVELS + level]);
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
@@ -147,7 +161,6 @@ impl Net {
         let constants = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .size(size_of::<Job>() as u32);
-        let code = include_bytes!(concat!(env!("OUT_DIR"), "/net.spv"));
         // SAFETY: made from the live device, and kept until `free`.
         let (layout, kernel) = unsafe {
             let layout = gpu.device.create_pipeline_layout(
@@ -156,9 +169,9 @@ impl Net {
                     .push_constant_ranges(&[constants]),
                 None,
             )?;
-            (layout, Kernel::new(&gpu.device, layout, code)?)
+            (layout, Kernel::new(&gpu.device, layout, CODE)?)
         };
-        let net = Net { layout, kernel, weights, wide, deep };
+        let net = Net { layout, kernel, weights, wide, deep, clues };
         let (_, used) = net.steps(&Look::of([32; 2], 0, false), 0);
         if used != rest.len() as u64 {
             return Err(bad());
@@ -285,7 +298,12 @@ impl Net {
         let (leans, kind) =
             look.leans.map_or((-1, 0), |(number, kind)| (number as i32, kind as u32));
         let (inner, linear) = (look.size, u32::from(look.linear));
+        // How much of it lets through what is behind it, and how much has holes
+        let [through, cut] =
+            [Clue::Through, Clue::Cut].map(|clue| look.clues.get(clue).unwrap_or(0.0));
+        let flags = if through + cut > 0.0 { HAS_HOLES } else { 0 };
         let job = Job { to: at(0, 0), outof: TOLD, step: step::READ, inner, ..Job::zeroed() };
+        let job = Job { flags, ..job };
         let job = Job { texture: look.color as i32, linear, leans, kind, ..job };
         add(0, job, 0, 16);
         close!(0, at(0, 0), at(0, 1), TOLD, wide[0], ONLY_MORE);
@@ -332,13 +350,25 @@ impl Net {
         }
         close!(0, at(0, 1), at(0, 0), wide[0], EACH, 0);
         let each = at(0, 0);
-        let hints = std::array::from_fn(|two| {
-            let half = |at: usize| u32::from(to_half(look.hints[2 * two + at]));
-            half(0) | half(1) << 16
-        });
+        let two = |a: f32, b: f32| u32::from(to_half(a)) | u32::from(to_half(b)) << 16;
+        let hints = self.hints(&look.clues);
+        let hints = std::array::from_fn(|at| two(hints[2 * at], hints[2 * at + 1]));
         let job = Job { from: each, other: kinds, to: room, outof: KINDS, inner, ..Job::zeroed() };
-        add(0, Job { step: step::JUDGE, hints, ..job }, SEEN * u64::from(KINDS), 16);
+        let job = Job { texture: look.color as i32, flags: two(through, cut), hints, ..job };
+        add(0, Job { step: step::JUDGE, ..job }, SEEN * u64::from(KINDS), 16);
         (Thought { steps, next: 0, row: 0, size, room, each, kinds, whole }, used)
+    }
+
+    /// How much all clues together speak for each kind, as logarithms.
+    fn hints(&self, clues: &Clues) -> [f32; KINDS as usize] {
+        let mut hints = [0.0; KINDS as usize];
+        for (clue, [mean, weights @ ..]) in clues.all().into_iter().zip(&self.clues) {
+            let Some(clue) = clue else { continue };
+            for (hint, weight) in hints.iter_mut().zip(weights) {
+                *hint += (clue - mean) * weight;
+            }
+        }
+        hints
     }
 
     /// Begins to look at a texture. At `room` there is to be as much memory as `room` makes for a picture so large.
@@ -405,12 +435,12 @@ pub struct Answers {
 
 impl Store {
     /// Looks at a texture at once, and waits for what there is to say. For tests and tools.
-    pub fn judge(&self, net: &Net, texture: &Texture) -> Result<Answers> {
+    pub fn judge(&self, net: &Net, texture: &Texture, clues: Clues) -> Result<Answers> {
         let gpu = &self.gpu;
         let image = gpu.once(|work| textures::upload(work, texture))?;
         let color = self.name_texture(&image)?;
         let size = Net::fitting([texture.width, texture.height], 512);
-        let look = Look::of(size, color, texture.color);
+        let look = Look { clues, ..Look::of(size, color, texture.color) };
         let room = net.room(gpu, size)?;
         let mut thought = net.look(&look, room.address);
         let [x, y] = thought.size.map(u64::from);

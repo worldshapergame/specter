@@ -43,12 +43,12 @@ def near(into, out):
 
 
 class Matter(nn.Module):
-    """Takes pictures (colour, then the game's own lean and 1 where there is one) whose sides are multiples of 32."""
+    """Takes pictures (colour, the game's own lean and 1 where there is one, how solid it is) whose sides are multiples of 32."""
 
     def __init__(self, wide=(16, 48, 96, 160, 256), deep=(1, 2, 3, 5, 3)):
         super().__init__()
         self.wide, self.deep = wide, deep
-        self.first = near(6, wide[0])
+        self.first = near(7, wide[0])
         self.fine = near(wide[0], wide[0])
         self.smaller = nn.ModuleList(
             nn.Sequential(nn.Conv2d(a, b, 2, stride=2, bias=False), nn.BatchNorm2d(b)) for a, b in zip(wide, wide[1:])
@@ -81,4 +81,4 @@ class Matter(nn.Module):
 
 if __name__ == "__main__":
     net = Matter()
-    print(sum(p.numel() for p in net.parameters()), [tuple(v.shape) for v in net(torch.rand(2, 6, 256, 256))])
+    print(sum(p.numel() for p in net.parameters()), [tuple(v.shape) for v in net(torch.rand(2, 7, 256, 256))])

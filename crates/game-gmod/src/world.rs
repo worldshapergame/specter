@@ -5,6 +5,7 @@ use crate::files::Files;
 use crate::vmt::{self, Mirrored, Vmt};
 use crate::vtf::{self, Format};
 use crate::{Result, mdl};
+use specter_core::clues::{Clue, Clues, Shine};
 use specter_core::levels::Usual;
 use specter_core::say;
 use specter_core::scene::*;
@@ -124,6 +125,22 @@ impl Builder<'_> {
             Some(Bumps { texture, kind: if sides { Leans::Sides } else { Leans::Down } })
         };
         let bumps = [bumps(&vmt.normal), bumps(&vmt.normal2)];
+        let blend = match vmt.blend {
+            vmt::Blend::None => Blend::None,
+            vmt::Blend::Cutout(least) => Blend::Cutout(least),
+            vmt::Blend::Alpha => Blend::Alpha,
+            vmt::Blend::Add => Blend::AddByAlpha,
+        };
+        let shine = Shine {
+            mirrored: vmt.mirrored.unwrap_or(0.0),
+            by_picture: vmt.mirrored_by.is_some(),
+            power: vmt.highlight.as_ref().map(|light| light.power),
+        };
+        let mut clues = Clues::drawn(blend, shine);
+        clues.is(Clue::Bumps, vmt.normal.is_some());
+        clues.is(Clue::Glows, vmt.self_lit);
+        clues.is(Clue::BothSides, vmt.two_sided);
+        clues.is(Clue::LiesOn, vmt.lies_on);
         let material = Material {
             name: name.to_owned(),
             base,
@@ -132,12 +149,7 @@ impl Builder<'_> {
             heights: [None; 2],
             mixed: vmt.mixed.as_deref().and_then(|name| self.texture(name, false)),
             polish,
-            blend: match vmt.blend {
-                vmt::Blend::None => Blend::None,
-                vmt::Blend::Cutout(least) => Blend::Cutout(least),
-                vmt::Blend::Alpha => Blend::Alpha,
-                vmt::Blend::Add => Blend::AddByAlpha,
-            },
+            blend,
             two_sided: vmt.two_sided,
             tint,
             alpha: vmt.alpha,
@@ -149,6 +161,7 @@ impl Builder<'_> {
             },
             medium: vmt.medium,
             gloss,
+            clues,
         };
         self.scene.materials.push(material);
         let place = self.scene.materials.len() as u32 - 1;
@@ -200,9 +213,10 @@ impl Builder<'_> {
     fn mesh<'p>(
         &mut self,
         name: String,
+        thing: bool,
         pieces: impl Iterator<Item = (u32, &'p [bsp::Vertex], &'p [u32])>,
     ) -> Option<u32> {
-        let mut mesh = Mesh { name, ..Mesh::default() };
+        let mut mesh = Mesh { name, thing, ..Mesh::default() };
         for (material, vertices, indices) in pieces {
             let base = mesh.vertices.len() as u32;
             mesh.parts.push(Part {
@@ -231,6 +245,7 @@ impl Builder<'_> {
         let pieces = parts.iter().zip(materials);
         self.mesh(
             name.to_owned(),
+            false,
             pieces.map(|(part, material)| (material, &part.vertices[..], &part.indices[..])),
         )
     }
@@ -348,7 +363,7 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
     });
     let opening = builder.scene.materials.len() as u32 - 1;
     let pieces = map.openings.iter().map(|part| (opening, &part.vertices[..], &part.indices[..]));
-    let openings = builder.mesh("openings".into(), pieces);
+    let openings = builder.mesh("openings".into(), false, pieces);
     builder.put(openings, IN_PLACE, Layer::Opening);
 
     // The sky room, enlarged around its camera so that the camera stands where the world's origin is
@@ -386,6 +401,7 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
             let pieces = model.meshes.iter().zip(materials);
             builder.mesh(
                 prop.model.clone(),
+                true,
                 pieces.map(|(mesh, material)| (material, &mesh.vertices[..], &mesh.indices[..])),
             )
         });

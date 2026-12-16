@@ -1,6 +1,7 @@
 //! What every part of Specter shares.
 
 pub mod carried;
+pub mod clues;
 pub mod eye;
 pub mod game;
 pub mod gloss;

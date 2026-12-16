@@ -1,11 +1,13 @@
-"""Finds how much each piece of evidence counts beside what the recogniser sees in a texture, and scores all of it.
+"""Finds how much each clue counts beside what the recogniser sees in a texture, and scores all of it.
 
-python tools/matter/weigh.py <folder of train.py's net.pt, or - for the evidence alone> [--sealed]
+python tools/matter/weigh.py <folder of train.py's net.pt> [--sealed] [--fresh: look at all textures again]
 
-Evidence is how the game draws a surface and where it is used, never what it is called. How much each piece tells is
-learned from the thousands of materials of the installed game that state a physics type: that is often wrong or missing,
-but right often enough to count with. It is only asked here, and never when a texture is recognised. Labelled textures
-are kept out of that."""
+Clues are how the game draws a surface and how it is used, never what it is called. They are those of
+crates/specter-core/src/clues.rs, in that order. How much each tells is learned from two things: the textures for tuning,
+which were labelled by eye, and the thousands that state a physics type. Those types are often wrong, and wrong in the
+same ways: all that people wear is flesh. So what is learned is also how often each kind of thing is said to be of each
+type, and a type counts only as far as that goes. No type is asked for when a texture is recognised. What is found goes
+into the folder as weights.npz, which export.py writes into the recogniser's file."""
 
 import collections
 import json
@@ -14,7 +16,6 @@ import sys
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import bake
@@ -38,6 +39,17 @@ TYPES = {
 }  # fmt: skip
 
 
+# The clues in their order; what is not known of a texture is NaN, and says nothing
+CLUES = [
+    "through", "cut", "bumps", "mirrors by a picture", "mirrors all over", "highlights", "sharp highlights", "glows", "both sides",
+    "lies on", "stands alone", "faces up", "faces down", "faces aside", "coarse", "fine", "long", "small", "large", "bends", "round",
+    "boxy", "big", "little",
+]  # fmt: skip
+# What shaders/net.slang finds out itself where it judges: from the answers, then from how solid the texture is
+SEEN = ["metal", "rough", "unevenly rough"]
+SOLID = ["through and even", "through, half open", "cut, half open"]
+
+
 def figure(row, key, other=0.0):
     try:
         return float(row.get(key, "").strip('"[]{} ').split()[0])
@@ -45,113 +57,177 @@ def figure(row, key, other=0.0):
         return other
 
 
-def evidence(rows, image):
-    """Numbers of about 0 to 1 on how one texture is drawn and used."""
+def worn():
+    """How models wear each material, as the example `worn` of game-gmod wrote it down."""
+    found = {}
+    for line in open(score.DATA / "game/worn.txt", encoding="utf-8"):
+        name, *parts = line.rstrip("\n").split("\t")
+        found[name] = {key: float(value) for key, value in (part.split("=") for part in parts)}
+    return found
+
+
+def clues(rows, image, models):
+    """What there is to tell one texture by besides its picture: numbers of about 0 to 1."""
     share = lambda of: sum(map(of, rows)) / len(rows)
     on = lambda key: share(lambda row: pick.on(row, key))
     has = lambda key: share(lambda row: key in row)
-    alpha = np.asarray(image.getchannel("A").resize((64, 64)), np.float32) / 255 if image.mode == "RGBA" else np.ones((64, 64), np.float32)
     through, cut = on("$translucent"), on("$alphatest")
-    used = [row for row in rows if "area" in row]
-    mean = lambda key: sum(figure(row, key) for row in used) / len(used) if used else 0.0
-    model = share(lambda row: row.get("shader") == "vertexlitgeneric")
-    repeat = np.log2(max(mean("repeat"), 16) / 128) if used else 0.0
+    by_picture = max(has("$envmapmask"), on("$normalmapalphaenvmapmask"), on("$basealphaenvmapmask")) * has("$envmap")
     power = [figure(row, "$phongexponent", 5 if "$phongexponenttexture" not in row else 30) for row in rows if pick.on(row, "$phong")]
     width, height = image.size
-    values = {
-        "model": model, "through": through, "cut": cut, "through and even": through * float(alpha.std() < 0.08),
-        "through, half open": through * float((alpha < 0.5).mean()), "cut, half open": cut * float((alpha < 0.5).mean()),
-        "bumps": has("$bumpmap"), "mirrors": has("$envmap"), "mirrors where a picture says": max(has("$envmapmask"), on("$normalmapalphaenvmapmask"), on("$basealphaenvmapmask")),
-        "mirrors all over": has("$envmap") * (1 - max(has("$envmapmask"), on("$normalmapalphaenvmapmask"), on("$basealphaenvmapmask"))),
-        "shines": on("$phong"), "shines sharply": min(np.log2(max(power) + 1) / 8, 1) if power else 0.0, "glows": on("$selfillum"),
-        "both sides": on("$nocull"), "lies on": on("$decal"), "detail": has("$detail"), "used in a map": float(bool(used)),
-        "floor": mean("up"), "ceiling": mean("down"), "wall": (1 - mean("up") - mean("down")) * float(bool(used)) * (1 - mean("models")),
-        "wide": max(repeat, 0) / 3, "narrow": max(-repeat, 0) / 3, "long": min(abs(np.log2(width / height)) / 2, 1),
-        "small": float(max(width, height) <= 128), "large": float(max(width, height) >= 1024),
+    out = dict.fromkeys(CLUES, np.nan)
+    out |= {
+        "through": through, "cut": cut, "bumps": has("$bumpmap"), "mirrors by a picture": by_picture,
+        "mirrors all over": has("$envmap") - by_picture, "highlights": on("$phong"),
+        "sharp highlights": min(np.log2(max(power) + 1) / 8, 1) if power else 0, "glows": on("$selfillum"), "both sides": on("$nocull"),
+        "lies on": on("$decal"), "stands alone": share(lambda row: row.get("shader") == "vertexlitgeneric"),
+        "long": min(abs(np.log2(width / height)) / 2, 1), "small": max(width, height) <= 128, "large": max(width, height) >= 1024,
     }  # fmt: skip
-    return np.array(list(values.values()), np.float32), list(values)
-
-
-def gathered(found, wanted, net):
-    """What the network sees and what else there is for each of these textures."""
-    seen, rest, names = [], [], None
-    for place, texture in enumerate(wanted):
-        through = any(map(pick.see_through, found[texture]))
-        image = pick.picture(score.DATA / "game", texture, through)
-        values, names = evidence(found[texture], image)
-        rest.append(values)
-        if net is not None:
-            each, kinds, whole = train.asked(net, train.ready(image), "cuda")
-            _, rough, metal, _, _ = train.split(each.float())
-            dense = torch.softmax(kinds[0].float(), 0).mean((1, 2)).clamp(min=1e-4).log()
-            more = torch.stack([torch.sigmoid(metal).mean(), rough.mean(), rough.std()])
-            seen.append(torch.cat([torch.log_softmax(whole[0].float(), 0).clamp(min=-9), dense, more]).cpu().numpy())
-        if place % 1000 == 999:
-            print(place + 1, flush=True)
-    rest = np.stack(rest)
-    return np.concatenate([np.stack(seen), rest], 1) if seen else rest, names
-
-
-def fit(x, right, weight, steps=1500, hold=0.02):
-    """Weights for chances of each kind: those that fit are to be likely together."""
-    x, right, weight = (torch.tensor(v, dtype=torch.float32) for v in (x, right, weight))
-    w = torch.zeros((x.shape[1], 16), requires_grad=True)
-    b = torch.zeros(16, requires_grad=True)
-    best = torch.optim.Adam([w, b], lr=0.02)
-    for _ in range(steps):
-        chances = torch.log_softmax(x @ w + b, 1)
-        loss = -((chances + right.clamp(min=1e-9).log()).logsumexp(1) * weight).sum() / weight.sum() + hold * (w * w).mean(0).sum()
-        best.zero_grad()
-        loss.backward()
-        best.step()
-    return w.detach().numpy(), b.detach().numpy()
+    used = [row for row in rows if "area" in row and figure(row, "models") < 0.5]
+    # (how wide a texture lies, in steps of two from a meter and a half)
+    wide = [np.log2(max(figure(row, "repeat"), 1)) - 6 for row in used]
+    if used:
+        mean = lambda key: sum(figure(row, key) for row in used) / len(used)
+        out |= {"faces up": mean("up"), "faces down": mean("down"), "faces aside": 1 - mean("up") - mean("down")}
+    mine = [models[row["name"]] for row in rows if row["name"] in models]
+    if mine:
+        mean = lambda key: sum(one[key] for one in mine) / len(mine)
+        wide += [one["lies"] - 6 for one in mine]
+        size = mean("size") - 6.5
+        out |= {"bends": share(lambda row: models.get(row["name"], {}).get("bends", 0) > 0.02), "round": min(mean("round") * 5, 1), "boxy": mean("boxy"),
+                "big": min(max(size, 0) / 3, 1), "little": min(max(-size, 0) / 3, 1)}  # fmt: skip
+    if wide:
+        wide = sum(wide) / len(wide)
+        out |= {"coarse": min(max(wide, 0) / 3, 1), "fine": min(max(-wide, 0) / 3, 1)}
+    solid = np.asarray(image.getchannel("A").resize((64, 64)), np.float32) / 255
+    more = [through * (solid.std() < 0.08), through * (solid < 0.5).mean(), cut * (solid < 0.5).mean()]
+    return np.array(list(out.values()) + more, np.float32)
 
 
 @torch.no_grad()
-def seen_by(folder):
-    import net as nets
+def seen(net, image):
+    """What the network says of a texture: the logarithms of how likely each kind is for all of it, and for its parts on
+    average; how much is metal, how rough that is, and how unevenly."""
+    values = train.ready(image)
+    each, kinds, whole = train.asked(net, values, "cuda")
+    return judged(each[0].float(), kinds[0].float(), whole[0].float(), values[3].to(each.device)).cpu().numpy()
 
-    kept = torch.load(pathlib.Path(folder) / "net.pt", map_location="cuda")
-    net = nets.Matter(kept["wide"], kept["deep"]).cuda().eval()
-    net.load_state_dict(kept["net"])
-    return net
+
+def judged(each, kinds, whole, solid):
+    """The same from its answers; a place counts by as much as it is there."""
+    _, rough, metal, _, _ = train.split(each[None])
+    few = torch.nn.functional.avg_pool2d(solid[None], 4)[0].clamp(min=0.02)
+    parts = ((torch.softmax(kinds, 0) * few).sum((1, 2)) / few.sum()).clamp(min=1e-4).log()
+    solid = solid.clamp(min=0.02)
+    mean = lambda values: (values[0, 0] * solid).sum() / solid.sum()
+    uneven = (mean(rough**2) - mean(rough) ** 2).clamp(min=0).sqrt()
+    more = torch.stack([mean(torch.sigmoid(metal)), mean(rough), uneven])
+    return torch.cat([torch.log_softmax(whole, 0).clamp(min=-9), parts, more])
+
+
+def gathered(found, wanted, net, models):
+    kinds, rest = [], []
+    for place, texture in enumerate(wanted):
+        image = pick.picture(score.DATA / "game", texture, any(map(pick.see_through, found[texture])))
+        rest.append(clues(found[texture], image, models))
+        kinds.append(seen(net, image))
+        if place % 1000 == 999:
+            print(place + 1, flush=True)
+    return np.stack(kinds), np.stack(rest)
+
+
+class Fit:
+    """`right`: the kinds that fit the first textures; `types`: what the others are said to be of, a string of kinds."""
+
+    def __init__(self, kinds, rest, right, types):
+        self.whole, self.parts = (torch.tensor(kinds[:, i : i + 16]) for i in (0, 16))
+        values = torch.tensor(np.concatenate([kinds[:, 32:], rest], 1))
+        self.middle = values.nanmean(0)
+        self.values = (values - self.middle).nan_to_num(0)
+        self.right = torch.tensor(np.array([[k in some for k in bake.KINDS] for some in right], np.float32))
+        self.sure = len(right)
+        names = sorted(set(types))
+        self.types = torch.tensor([names.index(one) for one in types])
+        # How often a thing of each kind is said to be of each type, to begin with: mostly the one that names it
+        usual = torch.full((16, len(names)), 0.02)
+        for which, name in enumerate(names):
+            for kind in name:
+                usual[bake.KINDS.index(kind), which] += 0.6 / sum(kind in other for other in names)
+        self.usual = usual / usual.sum(1, keepdim=True)
+
+    def by(self, train_on, hold=0.1, typed=0.1, steps=500):
+        """The weights that make what is known likely: of the textures for tuning only `train_on` count."""
+        weights = torch.zeros((self.values.shape[1], 16), requires_grad=True)
+        first = torch.zeros(16, requires_grad=True)
+        shares = torch.zeros(2, requires_grad=True)
+        said = self.usual.log().clone().requires_grad_(True)
+        best = torch.optim.Adam([weights, first, shares, said], lr=0.03)
+        for _ in range(steps):
+            likely = torch.log_softmax(self.tell(weights, first, shares), 1)
+            sure = (likely[: self.sure][train_on] + self.right[train_on].clamp(min=1e-9).log()).logsumexp(1)
+            says = torch.log_softmax(said, 1)
+            rest = (likely[self.sure :] + says[:, self.types].T).logsumexp(1)
+            held = hold * ((weights**2).sum() + 0.5 * (first**2).sum()) + 4 * (shares**2).sum() - 40 * (self.usual * says).sum()
+            loss = held - sure.sum() - typed * rest.sum()
+            best.zero_grad()
+            loss.backward()
+            best.step()
+        return weights.detach(), first.detach(), shares.detach()
+
+    def tell(self, weights, first, shares):
+        a, b = 0.5 * shares.exp()
+        return a * self.whole + b * self.parts + self.values @ weights + first
+
+
+def named(likely):
+    return (bake.KINDS[i] for i in likely.argmax(1))
 
 
 def main():
-    net = None if sys.argv[1] == "-" else seen_by(sys.argv[1])
-    found = pick.textures(score.DATA / "game")
+    folder = pathlib.Path(sys.argv[1])
+    found, models = pick.textures(score.DATA / "game"), worn()
     tuning, sealed = score.labels(False), score.labels(True)
     shut = {p["texture"] for p in json.loads((score.DATA / "labels/picked.json").read_text())}
     typed = {}
     for texture, rows in found.items():
         said = {TYPES.get(row.get("$surfaceprop", "").lower().strip()) for row in rows} - {None}
         if len(said) == 1 and texture not in shut:
-            typed[texture] = list(said.pop())
+            typed[texture] = said.pop()
     print(len(typed), "textures with a physics type", collections.Counter(k[0] for k in typed.values()).most_common())
-    with torch.no_grad():
-        x, names = gathered(found, typed, net)
-        t, _ = gathered(found, tuning, net)
-    middle, wide = x.mean(0), x.std(0) + 1e-3
-    hot = lambda all_: np.array([[k in kinds for k in bake.KINDS] for kinds in all_], np.float32)
-    # (the many of one kind are not to drown the others, but how common each is counts too)
-    common = collections.Counter(k[0] for k in typed.values())
-    weight = np.array([common[k[0]] ** -0.5 for k in typed.values()], np.float32)
-    w, b = fit((x - middle) / wide, hot(typed.values()), weight)
-    tell = lambda values: ((values - middle) / wide) @ w + b
-    own = dict(zip(tuning, (bake.KINDS[i] for i in tell(t).argmax(1))))
-    score.score(own, tuning, "tuning, weighed")
+    cache = folder / "seen.npz"
+    if cache.exists() and "--fresh" not in sys.argv:
+        kinds, rest = (np.load(cache)[name] for name in ("kinds", "rest"))
+    else:
+        net = train.learned(folder)
+        kinds, rest = gathered(found, [*tuning, *typed], net, models)
+        np.savez(cache, kinds=kinds, rest=rest)
+    fit = Fit(kinds, rest, list(tuning.values()), list(typed.values()))
+    count = len(tuning)
+    alone = torch.tensor(0.5 * (kinds[:count, :16] + kinds[:count, 16:32]))
+    score.score(dict(zip(tuning, named(alone))), tuning, "tuning, by the pixels alone")
+    # Each eighth by what the others taught, as what is tried on what it learned from says little
+    part = torch.tensor(np.random.default_rng(0).integers(0, 8, count))
+    likely = torch.zeros((count, 16))
+    for one in range(8):
+        likely[part == one] = fit.tell(*fit.by(part != one))[:count][part == one]
+    own = dict(zip(tuning, named(likely)))
+    score.score(own, tuning, "tuning, weighed, each by what the others taught")
     score.by_kind(own, tuning)
-    if net is not None:
-        score.score(dict(zip(tuning, (bake.KINDS[i] for i in np.logaddexp(t[:, :16], t[:, 16:32]).argmax(1)))), tuning, "tuning, by the pixels alone")
-    if "--sealed" in sys.argv:
-        with torch.no_grad():
-            s, _ = gathered(found, sealed, net)
-        own = dict(zip(sealed, (bake.KINDS[i] for i in tell(s).argmax(1))))
-        score.score(own, sealed, "sealed, weighed")
-    if net is None:
+    weights, first, shares = fit.by(torch.ones(count, dtype=torch.bool))
+    score.score(dict(zip(tuning, named(fit.tell(weights, first, shares)[:count]))), tuning, "tuning, weighed by all of it")
+    np.savez(folder / "weights.npz", weights=weights, first=first, shares=0.5 * shares.exp(), middle=fit.middle)
+    if "--show" in sys.argv:
+        names = SEEN + CLUES + SOLID
         for k, kind in enumerate(bake.KINDS):
-            order = np.argsort(-np.abs(w[:, k]))[:5]
-            print(kind, ", ".join(f"{names[i]} {w[i, k]:+.2f}" for i in order))
+            order = np.argsort(-np.abs(weights[:, k].numpy()))[:7]
+            print(kind, f"{first[k]:+.2f}", ", ".join(f"{names[i]} {weights[i, k]:+.2f}" for i in order))
+    if "--sealed" in sys.argv:
+        kinds, rest = gathered(found, sealed, train.learned(folder), models)
+        fit.whole, fit.parts = (torch.tensor(kinds[:, i : i + 16]) for i in (0, 16))
+        fit.values = (torch.tensor(np.concatenate([kinds[:, 32:], rest], 1)) - fit.middle).nan_to_num(0)
+        own = dict(zip(sealed, named(fit.tell(weights, first, shares))))
+        score.score(own, sealed, "sealed, weighed")
+        score.by_kind(own, sealed)
 
 
 if __name__ == "__main__":

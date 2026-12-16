@@ -6,6 +6,7 @@ use crate::shader::{
     Alpha, Code, Look, Made, Matrices, Meaning, Paint, Share, Traits, alike, layer, look, scales,
 };
 use crate::{dxvk, trace};
+use specter_core::clues::{Clue, Clues, Shine};
 use specter_core::game::{Constants, Drawing};
 use specter_core::known::{Corner, Known};
 use specter_core::say;
@@ -312,6 +313,8 @@ struct Shader {
     paints: Vec<Paint>,
     /// And where its matrices are.
     matrices: Option<Matrices>,
+    /// What it moves bends, as far as that can be told.
+    bends: Option<bool>,
 }
 
 /// What another pass over a draw has in common with it: vertices, indices, camera, the rest of the call, and its place.
@@ -676,8 +679,8 @@ impl Catcher {
         };
         match Code::read(tokens) {
             Some(code) => {
-                let (paints, matrices) = (code.paints(), code.matrices());
-                self.shaders.insert(shader, Shader { number, code, paints, matrices });
+                let (paints, matrices, bends) = (code.paints(), code.matrices(), code.bends());
+                self.shaders.insert(shader, Shader { number, code, paints, matrices, bends });
             }
             None => drop(self.shaders.remove(&shader)),
         }
@@ -1035,6 +1038,21 @@ impl Catcher {
                 let powers = traits.powers.and_then(|(at, range)| still(at).zip(Some(range)));
                 let power = look.as_ref().and_then(|look| look.power);
                 let power = power.or(powers.map(|(_, [least, most])| (least * most).sqrt()));
+                let shine = Shine { mirrored: shines, by_picture: mask.is_some(), power };
+                // (holes count only where the texture says where they are)
+                let solid = if finish.even { Blend::None } else { blend };
+                let mut clues = Clues::drawn(solid, shine);
+                clues.is(Clue::Bumps, bumps.is_some());
+                clues.is(Clue::Glows, finish.glows());
+                clues.is(Clue::BothSides, clockwise.is_none());
+                clues.is(Clue::LiesOn, on_top);
+                if self.model_at.is_some() {
+                    clues.is(Clue::StandsAlone, place != UNMOVED);
+                }
+                let bends = self.shaders.get(&self.vertex_shader).and_then(|it| it.bends);
+                if let Some(bends) = bends {
+                    clues.is(Clue::Bends, bends);
+                }
                 let (mut gloss, polished) = Gloss::seen(shines, mask.is_some(), power);
                 if mask.is_none() {
                     gloss.rough = polished;
@@ -1045,6 +1063,7 @@ impl Catcher {
                     powers: powers.map(|(_, range)| range),
                     polished,
                     lasts: !textures.painted.contains(&texture),
+                    clues,
                 };
                 let told = [bumps, mask.map(|it| it.0), powers.map(|it| it.0)];
                 for (to, texture) in wanted.textures[BASES..].iter_mut().zip(told) {

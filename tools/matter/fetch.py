@@ -1,8 +1,9 @@
 """Fetches the scanned materials that the recogniser learns from: all of ambientCG's and Poly Haven's, and the textures
-of Poly Haven's models, each at 1024 pixels, which are free of rights (CC0). About 20 GB. What is there already is not
-fetched again.
+of Poly Haven's models, each at 1024 pixels, and the skins and clothes that MakeHuman's people wear; and a few of
+ambientCG's as large as they come, for the finest grain. All of them are free of rights (CC0). About 25 GB. What is there
+already is not fetched again.
 
-    python tools/matter/fetch.py [FOLDER]        (datasets/, if not said)
+    python tools/matter/fetch.py [FOLDER [ONLY THESE, as their folders are called]]        (datasets/, if not said)
 """
 
 import concurrent.futures
@@ -13,7 +14,20 @@ import time
 import urllib.request
 
 AMBIENT = "https://ambientcg.com/api/v2/full_json?type=Material&limit=100&offset={}&include=downloadData,tagData"
+GRAIN = "https://ambientcg.com/api/v2/full_json?id={}&include=downloadData"
 HAVEN = "https://api.polyhaven.com/"
+# MakeHuman's packs. Others of theirs ask to be named as a source (CC BY), and stay out
+HUMAN = "https://files.makehumancommunity.org/asset_packs/{0}/{0}_cc0.zip"
+PACKS = [
+    "makehuman_system_assets", "system_clothes_materials01", "skins01", "skins02", "skins03", "shirts01", "pants01", "suits01",
+    "suits02", "shoes01", "hats01", "hats02", "gloves01", "equipment01", "dress01", "skirts01", "masks01",
+]  # fmt: skip
+# What tools/matter/grain.py looks at, and how large
+FINE = {
+    "Metal046A": "8K", "Plastic018A": "8K", "Rubber004": "8K", "Wood078": "8K", "Concrete038": "8K", "Bricks072": "16K",
+    "Plaster001": "8K", "Porcelain001": "8K", "Fabric061": "8K", "Ground055S": "8K", "Leaf001": "4K", "Leather029": "8K",
+    "Paper005": "8K", "Snow006": "8K",
+}  # fmt: skip
 # What each of Poly Haven's has, by the names it has there
 PARTS = ["Diffuse", "nor_gl", "Displacement", "Rough", "Metal", "AO"]
 
@@ -49,15 +63,15 @@ def fetch(job):
     return 0
 
 
-def downloads(found):
-    """Every download there is of one of ambientCG's, however deep it is listed."""
+def downloads(found, size="1K"):
+    """Every download of this size there is of one of ambientCG's, however deep it is listed."""
     if isinstance(found, dict):
-        if found.get("attribute") == "1K-JPG" and "size" in found:
+        if found.get("attribute") == size + "-JPG" and "size" in found:
             yield found
         found = list(found.values())
     if isinstance(found, list):
         for one in found:
-            yield from downloads(one)
+            yield from downloads(one, size)
 
 
 def ambient(folder):
@@ -102,15 +116,29 @@ def models(folder):
                 yield one["url"], folder / name / f"{word}.{part}.jpg", one["size"]
 
 
+def grain(folder):
+    for name, size in FINE.items():
+        for one in downloads(listed(GRAIN.format(name))["foundAssets"], size):
+            yield one["downloadLink"], folder / one["fileName"], one["size"]
+
+
+def human(folder):
+    for name in PACKS:
+        yield HUMAN.format(name), folder / f"{name}.zip", None
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "datasets")
     total, start = 0, time.time()
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        for name, jobs in (("ambientcg", ambient), ("polyhaven", haven), ("havenmodels", models)):
+        for name, jobs in (("ambientcg", ambient), ("polyhaven", haven), ("havenmodels", models), ("makehuman", human), ("grain", grain)):
+            if len(sys.argv) > 2 and name not in sys.argv[2:]:
+                continue
             for done, size in enumerate(pool.map(fetch, jobs(root / name)), 1):
                 total += size
                 if done % 100 == 0:
                     print(f"{name} {done}: {total / 1e9:.1f} GB in {time.time() - start:.0f} s", flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

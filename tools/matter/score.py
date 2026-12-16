@@ -29,7 +29,7 @@ def labels(sealed):
             place, kinds = line.split()
             seen[int(place)] = kinds.split(",")[0].split("/")
     picked = json.loads((DATA / "labels/picked.json").read_text())
-    return {p["texture"]: seen[p["place"]] for p in picked if p["sealed"] == sealed and seen[p["place"]] != ["x"]}
+    return {p["texture"]: seen[p["place"]] for p in picked if p["sealed"] == sealed and seen.get(p["place"], ["x"]) != ["x"]}
 
 
 def score(answers, right, title):

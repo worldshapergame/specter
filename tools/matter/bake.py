@@ -18,7 +18,7 @@ SCANS = pathlib.Path("datasets/scans")
 # The scans are kept on the card this wide: wider, they would leave no room for the learning
 WIDE = 384
 # How often each kind is the main one in a picture: about as games have them, the rare ones lifted
-SHARES = dict(m=0.09, p=0.17, w=0.12, s=0.14, b=0.07, c=0.05, l=0.08, g=0.04, f=0.10, r=0.06, e=0.04, v=0.04, k=0.04,
+SHARES = dict(m=0.08, p=0.19, w=0.11, s=0.12, b=0.06, c=0.05, l=0.07, g=0.04, f=0.13, r=0.06, e=0.04, v=0.04, k=0.06,
               a=0.04, u=0.005, i=0.02)  # fmt: skip
 LIGHT = torch.tensor([0.2126, 0.7152, 0.0722])
 
@@ -33,6 +33,13 @@ def screen(x):
 
 # How often a picture begins with what a model wears rather than with a scan, if there is one of that kind
 WORN = 0.35
+WORN_OF = {"k": 0.8, "f": 0.5}
+# How often a picture is laid out in pieces, as the picture of a whole thing is
+PIECES = dict(m=0.3, p=0.4, w=0.25, f=0.4, r=0.5, k=0.2, a=0.2, g=0.1)
+
+# How often a picture has holes, and how often all of it lets light through
+HOLES = dict(v=0.6, m=0.25, p=0.15)
+CLEAR = dict(g=0.6)
 
 
 def number(name):
@@ -59,8 +66,8 @@ class Scans:
                     values = F.avg_pool2d(values, 2) if level else values
                     self.levels[level][first + start : first + end] = values.round().byte().permute(0, 2, 3, 1)
         self.deep = torch.tensor([line["deep"] for line in lines], device=device).clamp(0, 0.2)
-        # Of some nobody knows how high each place is
-        self.known = torch.tensor([line.get("known", True) for line in lines], device=device)
+        # Of some nobody knows how high each place is, of some not even where it leans
+        self.known = torch.tensor([[line.get("known", True), line.get("leans", True)] for line in lines], device=device)
         self.worn = torch.arange(len(lines), device=device) >= len(scans)
         # Sheets that are called metal, but are under paint all over, are painted
         bare = self.levels[2][..., 8].float().mean((1, 2)) / 255 > 0.4
@@ -80,9 +87,12 @@ class Scans:
         # Which kinds fit a place is kept as one number: a row of this list. The first 16 are the single kinds
         self.sets = torch.cat([torch.eye(16, device=device), torch.unique(self.kinds.flatten(0, 1), dim=0)])
         self.set_of = (self.kinds[:, :, None] == self.sets[None, None]).all(3).int().argmax(2).float()
-        groups = sorted({number(line["name"]) for line in lines})
-        np.random.default_rng(16).shuffle(groups)
-        back = set(groups[: int(len(groups) * kept_back)])
+        back = set()
+        # (what people wear is drawn by itself, so that the others stay the same ones)
+        for human in (False, True):
+            groups = sorted({number(line["name"]) for line in lines if line["name"].startswith("human ") == human})
+            np.random.default_rng(16).shuffle(groups)
+            back |= set(groups[: int(len(groups) * kept_back)])
         held = {i for i, line in enumerate(lines) if number(line["name"]) in back}
         self.held = sorted(i for i in held if i < len(scans))
         self.held_worn = sorted(i for i in held if i >= len(scans))
@@ -144,6 +154,9 @@ class Baker:
         line = torch.arange(size, device=self.device) + 0.5
         self.y, self.x = torch.meshgrid(line, line, indexing="ij")
         self.shares = torch.tensor([SHARES[k] for k in KINDS], device=self.device)
+        self.pieced = torch.tensor([PIECES.get(k, 0) for k in KINDS], device=self.device)
+        self.holed = torch.tensor([HOLES.get(k, 0.08) for k in KINDS], device=self.device)
+        self.clear = torch.tensor([CLEAR.get(k, 0.04) for k in KINDS], device=self.device)
         self.light = LIGHT.to(self.device)[None, :, None, None]
 
     def any(self, count, low=0.0, high=1.0):
@@ -197,7 +210,7 @@ class Baker:
             layer[name] = torch.where(flip[:, None, None, None], turned, values)
         bare, rest = self.scans.set_of[which][:, :, None, None, None].unbind(1)
         layer["kind"] = torch.where(layer["metal"] > 0.5, bare, rest)
-        layer["known"] = self.scans.known[which][:, None, None, None].expand_as(layer["rough"]).float()
+        layer["known"] = self.scans.known[which][:, :, None, None].expand(-1, -1, self.size, self.size).float()
         return layer
 
     def hue(self, count, vivid, bright):
@@ -229,7 +242,8 @@ class Baker:
         phase = ((a - begin) / period) % 1
         slats = torch.where(one(0, 1) < 0.5, (phase * 1.25).clamp(max=1) * (phase < 0.9), torch.sin(phase * 2 * math.pi) * 0.5)
         region = (b > one(-s, s * 0.5)) & (b < one(s * 0.5, s * 2))
-        height = height + slats * period * one(0.1, 0.4) * region * (one(0, 1) < 0.3)
+        what = one(0, 1)
+        height = height + slats * period * one(0.1, 0.4) * (region | (what < 0.12)) * (what < 0.35)
         return height[:, None]
 
     def painted(self, count, plastic):
@@ -250,6 +264,13 @@ class Baker:
         soft = self.noise(count, 3, octaves=2) * self.any(count, 2, 14)
         self.add_height(layer, torch.where(plastic, torch.where(self.chance(count, 0.4), work, soft), work * self.chance(count, 0.75)))
         layer["kind"] = torch.where(plastic, float(KINDS.index("r")), float(KINDS.index("p"))).expand_as(layer["rough"])
+        # Outdoors it goes dull: dirt and rust run down it, and gather round about
+        rust = torch.tensor([0.16, 0.075, 0.035], device=self.device)[None, :, None, None] * torch.exp(0.5 * self.noise(count, 2, octaves=1))
+        runs = self.noise(count, 5, octaves=3, stretch=(0.4, 5)) * self.any(count, 0.3, 1.2) + self.noise(count, 3, octaves=4) * self.any(count, 0, 1)
+        runs = ((runs - self.any(count, -0.5, 1)) * self.any(count, 0.5, 2)).clamp(0, 1) * self.any(count, 0.2, 0.9)
+        runs = runs * ~plastic * self.chance(count, 0.5)
+        layer["color"] = layer["color"] + (rust * self.any(count, 0.3, 1.5) - layer["color"]) * runs
+        layer["rough"] = layer["rough"] + (0.85 - layer["rough"]) * runs
         # Wear: rust or bare metal where the noise and the edges say so
         under = self.scan(torch.where(torch.rand(count, device=self.device) < 0.7, self.scans.pick("rust", count), self.scans.pick("m", count)))
         high = layer["height"] - F.avg_pool2d(layer["height"], 9, 1, 4)
@@ -257,6 +278,45 @@ class Baker:
         worn = (worn * self.any(count, 3, 12)).clamp(0, 1) * ~plastic * self.chance(count, 0.7)
         under["kind"] = torch.where(under["metal"].mean((1, 2, 3), keepdim=True) > 0.5, float(KINDS.index("m")), layer["kind"])
         return self.blend(layer, under, worn)
+
+    def joinery(self, count):
+        """Mouldings round panels, boards beside each other and slats: how doors and furniture are made, as a height in
+        pixels."""
+        one = lambda low, high: self.any(count, low, high)[:, 0]
+        inside, wide, deep = self.shapes(count)[:, 0], one(1.5, 7), one(1, 5) * torch.sign(one(-1, 1))
+        # (a groove or a bead round each panel, and the panel itself a little lower or higher)
+        height = deep * torch.exp(-((inside / wide) ** 2)) + one(-4, 4) * ((inside / wide + 1) / 2).clamp(0, 1)
+        upright = torch.rand(count, device=self.device)[:, None, None] < 0.6
+        along = torch.where(upright, self.x, self.y) - one(0, self.size)
+        boards = one(0.08, 0.4) * self.size
+        off = ((along / boards + 0.5) % 1 - 0.5) * boards
+        height = height - one(1, 5) * torch.exp(-((off / one(0.8, 2.5)) ** 2)) * (one(0, 1) < 0.35)
+        slats = one(7, 30)
+        height = height + (along / slats % 1) * slats * one(0.1, 0.35) * (one(0, 1) < 0.12)
+        return height[:, None]
+
+    def furniture(self, count):
+        """Wood that somebody worked on: stained, varnished or under paint, which may have come off here and there."""
+        layer = self.scan(self.scans.pick("w", count))
+        gray = (layer["color"] * self.light).sum(1, keepdim=True)
+        gray = gray / gray.mean((2, 3), keepdim=True).clamp(min=0.01)
+        bare = {name: values.clone() for name, values in layer.items()}
+        paint = self.chance(count, 0.5)
+        # Stain goes into the wood: darker, and mostly redder
+        stain = torch.exp(-self.any(count, 0, 1.8) * (1 + self.any(count, 0, 0.6) * torch.tensor([-0.6, 0.1, 0.7], device=self.device)[None, :, None, None]))
+        tone = self.hue(count, self.any(count) ** 1.5 * 0.8, self.any(count, 0.1, 1) ** 1.5 * 0.85 + 0.01)
+        coat = tone * (1 + (gray - 1) * self.any(count, 0, 0.35)) * torch.exp(self.noise(count, 4) * self.any(count, 0, 0.2))
+        layer["color"] = torch.where(paint, coat, layer["color"] * stain)
+        keep = torch.where(paint, self.any(count, 0.1, 0.8), self.any(count, 0.2, 1))
+        layer["slope"], layer["height"] = layer["slope"] * keep, layer["height"] * keep
+        layer["open"] = 1 - (1 - layer["open"]) * keep
+        smooth = self.any(count, 0.2, 0.75) + 0.06 * self.noise(count, 5)
+        layer["rough"] = torch.where(self.chance(count, 0.7), smooth, layer["rough"]).clamp(0.05, 1)
+        work = self.joinery(count) * self.chance(count, 0.75)
+        self.add_height(layer, work), self.add_height(bare, work)
+        high = layer["height"] - F.avg_pool2d(layer["height"], 9, 1, 4)
+        worn = self.noise(count, 6, octaves=4, stretch=(0.5, 2)) + high * self.any(count, 0, 0.6) - self.any(count, 0.4, 2.4)
+        return self.blend(layer, bare, (worn * self.any(count, 3, 12)).clamp(0, 1) * self.chance(count, 0.5))
 
     def skin(self, count):
         layer = {}
@@ -268,7 +328,7 @@ class Baker:
         layer["rough"] = (0.45 + 0.08 * self.noise(count, 6)).clamp(0.2, 0.8)
         layer["open"], layer["metal"] = torch.ones_like(layer["rough"]), torch.zeros_like(layer["rough"])
         layer["kind"] = torch.full_like(layer["rough"], KINDS.index("k"))
-        layer["known"] = torch.ones_like(layer["rough"])
+        layer["known"] = torch.ones_like(layer["slope"])
         return layer
 
     def pane(self, count):
@@ -282,7 +342,7 @@ class Baker:
         layer["height"], layer["slope"] = 0 * one, torch.cat([0 * one, 0 * one], 1)
         layer["rough"], layer["open"], layer["metal"] = one * self.any(count, 0.02, 0.15), one, 0 * one
         layer["kind"] = torch.full_like(layer["rough"], KINDS.index("g"))
-        layer["known"] = one
+        layer["known"] = torch.ones_like(layer["slope"])
         return layer
 
     def blend(self, under, over, share):
@@ -303,8 +363,9 @@ class Baker:
                 which[mine] = self.scans.pick(kind, len(mine))
             if len(mine) and kind in self.scans.worn_of:
                 places = self.scans.worn_of[kind]
-                some = mine[torch.rand(len(mine), device=self.device) < WORN]
+                some = mine[torch.rand(len(mine), device=self.device) < WORN_OF.get(kind, WORN)]
                 which[some] = places[torch.randint(len(places), (len(some),), device=self.device)]
+        self.which = which
         layer = self.scan(which)
         layer["kind"] = layer["kind"].clone()
         worn = self.scans.worn[which]
@@ -312,6 +373,7 @@ class Baker:
         is_ = lambda kind: kinds == KINDS.index(kind)
         groups = [
             ((is_("p") | is_("r")) & (made < 0.65), lambda mine: self.painted(len(mine), is_("r")[mine][:, None, None, None])),
+            (is_("w") & (made < 0.45), lambda mine: self.furniture(len(mine))),
             (is_("k") & ~worn, lambda mine: self.skin(len(mine))),
             (is_("g") & ~worn, lambda mine: self.pane(len(mine))),
         ]
@@ -345,7 +407,90 @@ class Baker:
             best = inside if best is None else torch.maximum(best, inside)
         return best[:, None]
 
-    def drawn(self, layer, paper):
+    def pieces(self, layer, which):
+        """Lays `which` out in pieces, as the picture of a whole thing is: plates, sleeves and lids side by side, each a
+        little of its own colour and round in its own way, with nothing in between."""
+        count, s = len(which), self.size
+        at = torch.arange(count, device=self.device)[:, None, None]
+
+        def cuts(*many):
+            """Places from 0 to 1 that part a side in one to five, for each of `many`: its edges, in order."""
+            inner = torch.rand((*many, 4), device=self.device)
+            inner = torch.where(inner < torch.rand((*many, 1), device=self.device), inner * 0 + 1, torch.rand_like(inner))
+            return torch.cat([torch.zeros((*many, 1), device=self.device), inner.sort(-1).values, torch.ones((*many, 1), device=self.device)], -1)
+
+        down, over = cuts(count), cuts(count, 6)
+        x, y = self.x[None] / s, self.y[None] / s
+        row = ((y[..., None] >= down[:, None, None]).sum(-1) - 1).expand(count, -1, -1)
+        mine = over[at, row]
+        column = (x[..., None] >= mine).sum(-1) - 1
+        of = lambda all_, place: all_.gather(-1, place[..., None])[..., 0]
+        top, low = down[at, row], down[at, row + 1]
+        left, right = of(mine, column), of(mine, column + 1)
+        dice = torch.rand((count, 6, 6, 8), device=self.device)[at, row, column]
+        wide, high = (right - left) * s, (low - top) * s
+        u, v = (x - left) / (right - left).clamp(min=1e-3) * 2 - 1, (y - top) / (low - top).clamp(min=1e-3) * 2 - 1
+        gap = self.any(count, 0.5, 8)[:, 0]
+        boxed = torch.minimum((1 - u.abs()) * wide, (1 - v.abs()) * high) / 2 - gap
+        disc = (1 - (u * u + v * v).sqrt()) * torch.minimum(wide, high) / 2 - gap
+        # (sleeves and hoods have soft outlines)
+        ragged = self.noise(count, 4, octaves=2)[:, 0] * self.any(count, 0, 12)[:, 0] * self.chance(count, 0.4)[:, 0]
+        inside = torch.where(dice[..., 0] < 0.2, disc, boxed + ragged - ragged.abs().mean((1, 2), keepdim=True))[:, None]
+        share = (inside + 0.5).clamp(0, 1)
+        # Each is round along or across, or not at all
+        hump = torch.where(dice[..., 1] < 0.35, 1 - u * u, torch.where(dice[..., 1] < 0.6, 1 - v * v, torch.zeros_like(u)))
+        thick = torch.where(dice[..., 1] < 0.35, wide, high) * dice[..., 2] * 0.35
+        edge = (inside / self.any(count, 1, 6)).clamp(0, 1) * self.any(count, 0, 4)
+        tone = torch.exp((dice[..., 3] - 0.6)[:, None] * self.any(count, 0, 2.5) + (dice[..., 4:7].permute(0, 3, 1, 2) - 0.5) * self.any(count, 0, 1.2) * self.chance(count, 0.4))
+        back = self.any(count)
+        mean = layer["color"].mean((2, 3), keepdim=True)
+        back = torch.where(back < 0.45, 0 * mean, torch.where(back < 0.6, 0 * mean + 0.16, torch.where(back < 0.7, 0 * mean + 0.9, mean * self.any(count, 0.1, 1))))
+        laid = {"color": (layer["color"] * tone).clamp(max=1.5), "rough": layer["rough"]}
+        laid = laid | {"height": layer["height"] * share, "slope": layer["slope"] * share, "open": 1 - (1 - layer["open"]) * share}
+        self.add_height(laid, (hump * thick)[:, None] * share + edge)
+        laid["color"] = back + (laid["color"] - back) * share
+        for name, values in laid.items():
+            layer[name] = torch.where(which[:, None, None, None], values, layer[name])
+        # How much is known of it stays, and so does its kind: the empty places are never looked at
+        layer["between"] = torch.where(which[:, None, None, None], 1 - share, torch.zeros_like(share))
+
+    def holes(self, layer, main):
+        """How much of each place is there at all: crowns of trees and bushes, gratings and fences, things cut out of their
+        picture. `main`: how much each kind fits what most of it is."""
+        count, s = len(main), self.size
+        one = lambda low, high: self.any(count, low, high)[:, 0]
+        leaves = main[:, KINDS.index("v")][:, None, None, None] > 0
+        sheet = (main[:, KINDS.index("m")] + main[:, KINDS.index("p")])[:, None, None, None] > 0
+        cut = torch.rand(count, device=self.device)[:, None, None, None] < (main * self.holed).amax(1)[:, None, None, None]
+        # Leaves: a few round heaps, ragged where they end and with gaps in them; under them there may be a trunk
+        heap = None
+        for _ in range(4):
+            across, down = one(0.1, 0.5) * s, one(0.1, 0.45) * s
+            off = 1 - (((self.x - one(0.15, 0.85) * s) / across) ** 2 + ((self.y - one(0.2, 0.8) * s) / down) ** 2).sqrt()
+            heap = off if heap is None else torch.maximum(heap, off)
+        fine, gaps = self.noise(count, self.size / 5, octaves=1), self.noise(count, 14, octaves=2)
+        crown = heap[:, None] * self.any(count, 1, 4) + fine * self.any(count, 0.4, 2) + gaps * self.any(count, 0.2, 1) + self.any(count, -0.4, 0.8)
+        middle = one(0.3, 0.7) * s + self.noise(count, 2, octaves=2)[:, 0] * s * 0.03
+        trunk = torch.minimum(one(0.008, 0.04) * s - (self.x - middle).abs(), self.y - one(0.4, 0.7) * s)[:, None]
+        trunk = torch.where(self.chance(count, 0.4) & leaves & cut, trunk, -torch.ones_like(trunk))
+        deep = torch.exp((fine * 0.5 + gaps * 0.6) * self.any(count, 0.2, 1) * (leaves & cut))
+        brown = torch.tensor([0.11, 0.075, 0.05], device=self.device)[None, :, None, None] * self.any(count, 0.4, 2)
+        layer["color"] = torch.where((trunk > 0) & (crown < 0), brown * deep, layer["color"] * deep)
+        # Bars: across each other or not, upright or aslant
+        turn = torch.where(one(0, 1) < 0.5, torch.zeros_like(one(0, 1)), torch.full_like(one(0, 1), math.pi / 4))
+        a, b = torch.cos(turn) * self.x + torch.sin(turn) * self.y, torch.cos(turn) * self.y - torch.sin(turn) * self.x
+        period, thick = one(8, 70), one(0.12, 0.5)
+        bars = lambda along: (thick / 2 - (along / period % 1 - 0.5).abs()) * period
+        grate = torch.where(one(0, 1) < 0.7, torch.maximum(bars(a), bars(b)), bars(a))[:, None]
+        grate = torch.maximum(grate, (one(0, 0.08) * s - torch.minimum(torch.minimum(self.x, s - self.x), torch.minimum(self.y, s - self.y)))[:, None])
+        ragged = (self.noise(count, 4, octaves=4) + self.any(count, 0, 1)) * 12
+        shape = torch.where(self.chance(count, 0.7), self.shapes(count), ragged)
+        inside = torch.where(leaves, torch.maximum(crown * 4, trunk), torch.where(sheet & self.chance(count, 0.65), grate, shape))
+        solid = torch.where(cut, (inside + 0.5).clamp(0, 1), torch.ones_like(inside))
+        # (a picture with hardly anything in it teaches nothing)
+        return torch.where(solid.mean((1, 2, 3), keepdim=True) < 0.1, torch.ones_like(solid), solid)
+
+    def drawn(self, layer, paper, others):
         """Stripes, plates and rows of letters in another colour, flat on what is there."""
         count = len(paper)
         inside = self.shapes(count)
@@ -360,7 +505,7 @@ class Baker:
         what = self.any(count)
         mark = (inside > 0) & torch.where(what < 0.4, letters, torch.where(what < 0.65, stripes, torch.ones_like(stripes)))
         mark = F.avg_pool2d(F.pad(mark.float(), (1, 1, 1, 1), mode="replicate"), 3, 1)
-        share = mark * self.any(count, 0.5, 1) * torch.where(paper, self.chance(count, 0.85), self.chance(count, 0.25))
+        share = mark * self.any(count, 0.5, 1) * torch.where(paper, self.chance(count, 0.8), self.chance(count, others))
         tone = self.hue(count, self.any(count), self.any(count, 0.02, 0.9))
         gray = (layer["color"] * self.light).sum(1, keepdim=True)
         gray = gray / gray.mean((2, 3), keepdim=True).clamp(min=0.01)
@@ -369,6 +514,19 @@ class Baker:
         bare = layer["metal"] * share
         layer["metal"] = layer["metal"] - bare
         layer["rough"] = layer["rough"] + (0.5 - layer["rough"]) * bare
+
+    def printed(self, layer, paper):
+        """Pictures of something else, with an edge round them or not: flat on the paper they are on."""
+        count, s = len(paper), self.size
+        edge = self.any(count, 0, 0.15) * s * self.chance(count, 0.6)
+        x, y = self.x[None, None], self.y[None, None]
+        top, low = self.any(count, 0, 0.3) * s * self.chance(count, 0.5), self.any(count, 0.6, 1) * s
+        inside = torch.minimum(torch.minimum(x, s - x) - edge, torch.minimum(y - top, low - y) - edge)
+        share = (inside + 0.5).clamp(0, 1) * paper * self.chance(count, 0.6)
+        # (what is in the pictures is what the others here are made of, and soft shapes of any colour)
+        shown = layer["color"].roll(1, 0) * torch.exp(self.noise(count, 3, channels=3) * self.any(count, 0.1, 1.5))
+        shown = shown / shown.mean((1, 2, 3), keepdim=True).clamp(min=0.02) * self.any(count, 0.05, 0.6)
+        layer["color"] = layer["color"] + (shown.clamp(0, 1) - layer["color"]) * share
 
     def lit(self, layer):
         """The colours with light painted in, and how much of it, as a logarithm."""
@@ -430,6 +588,7 @@ class Baker:
         else:
             kinds = torch.multinomial(self.shares, count, replacement=True) if kinds is None else kinds
             layer = self.layer(kinds)
+            which = self.which
         if mixed:
             other = self.layer(torch.multinomial(self.shares, count, replacement=True))
             inside = self.shapes(count)
@@ -444,14 +603,37 @@ class Baker:
                 each["height"] = each["height"] - each["height"].mean((2, 3), keepdim=True)
             layer = self.blend(layer, other, share)
             self.add_height(layer, step * (share > 0))
-            self.drawn(layer, (layer["kind"] == KINDS.index("a")).float().mean((1, 2, 3), keepdim=True) > 0.3)
+            paper = (layer["kind"] == KINDS.index("a")).float().mean((1, 2, 3), keepdim=True) > 0.3
+            # (paper has whole pictures on it)
+            self.printed(layer, paper)
+            for others in (0.25, 0, 0):
+                self.drawn(layer, paper, others)
+            fill = F.one_hot(layer["kind"][:, 0, ::8, ::8].round().long(), len(self.scans.sets)).float().mean((1, 2))
+            likely = (self.scans.sets[fill.argmax(1)] * self.pieced).amax(1) * ~self.scans.worn[which]
+            self.pieces(layer, torch.rand(count, device=self.device) < likely)
+        fill = F.one_hot(layer["kind"][:, 0, ::8, ::8].round().long(), len(self.scans.sets)).float().mean((1, 2))
+        most = self.scans.sets[fill.argmax(1)]
+        solid = self.holes(layer, most) if mixed else torch.ones_like(layer["rough"])
         color, light = self.lit(layer)
+        if "between" in layer:
+            # (nothing is painted into what lies between the pieces)
+            color, light = color + (layer["color"] - color) * layer["between"], light * (1 - layer["between"])
         image = self.graded(color)
+        # What is drawn where nothing is: black, white, about the same colour, or what would be there
+        back, there = self.any(count), (solid > 0.5).float()
+        mean = (image * there).sum((2, 3), keepdim=True) / there.sum((2, 3), keepdim=True).clamp(min=1)
+        back = torch.where(back < 0.35, 0 * image, torch.where(back < 0.45, 0 * image + 1, torch.where(back < 0.7, mean.expand_as(image), image)))
+        image = back + (image - back) * solid
+        # (nothing is known of what is not there, and of how high the rest is too little)
+        told = layer["known"] * torch.cat([there.amin((2, 3), keepdim=True).expand_as(there), there], 1)
+        clear = torch.rand(count, device=self.device) < (most * self.clear).amax(1) * mixed
+        clear = torch.where(clear[:, None, None, None], (self.any(count, 0.05, 0.9) * (1 + 0.15 * self.noise(count, 3, octaves=2))).clamp(0.02, 1), 1.0)
         up = 1 / (1 + (layer["slope"] ** 2).sum(1, keepdim=True)).sqrt()
-        known = torch.cat([layer["slope"] * up, layer["rough"], layer["metal"], layer["height"], light, layer["known"]], 1)
+        known = [layer["slope"] * up, layer["rough"], layer["metal"], layer["height"], light, told, there, solid * clear]
+        known = torch.cat(known, 1)
         # Which kinds are right for every 4x4 pixels, and how much of the picture each set of kinds fills
-        sets = layer["kind"][:, 0, 1::4, 1::4].round().long()
-        fill = F.one_hot(sets, len(self.scans.sets)).float().mean((1, 2))
+        sets, held = layer["kind"][:, 0, 1::4, 1::4].round().long(), there[:, 0, 1::4, 1::4, None]
+        fill = (F.one_hot(sets, len(self.scans.sets)) * held).sum((1, 2)) / held.sum((1, 2)).clamp(min=1)
         main = self.scans.sets[fill.argmax(1)] * (fill.amax(1, keepdim=True) > 0.3)
         # Small pictures, drawn larger than they are, and packed ones
         few = torch.rand(count, device=self.device)
@@ -466,7 +648,8 @@ class Baker:
         full = (few >= 0.45).nonzero()[:, 0]
         image[full] = self.maybe_packed(image[full])
         return {"image": image.clamp(0, 1), "lean": known[:, :2], "rough": known[:, 2:3], "metal": known[:, 3:4], "height": known[:, 4:5],
-                "light": known[:, 5:6], "known": known[:, 6:7], "kinds": self.scans.sets[sets].permute(0, 3, 1, 2), "main": main}  # fmt: skip
+                "light": known[:, 5:6], "known": known[:, 6:8], "there": known[:, 8:9], "solid": known[:, 9:10],
+                "kinds": (self.scans.sets[sets] * held).permute(0, 3, 1, 2), "main": main}  # fmt: skip
 
     def maybe_packed(self, image):
         return torch.where(self.chance(len(image), 0.7), self.packed(image), image)
@@ -478,15 +661,15 @@ if __name__ == "__main__":
     from PIL import Image
 
     torch.manual_seed(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
-    baker = Baker(Scans("cuda"))
-    made = baker.batch(24)
+    baker = Baker(Scans(sys.argv[3] if len(sys.argv) > 3 else "cuda"))
+    made = baker.batch(48)
     print("".join(KINDS[k] for k in made["main"].argmax(1).tolist()))
     for name, values in made.items():
         print(name, tuple(values.shape), f"{values.min().item():.2f} to {values.max().item():.2f}", bool(values.isfinite().all()))
     height = made["height"]
     height = (height - height.amin((2, 3), keepdim=True)) / (height.amax((2, 3), keepdim=True) - height.amin((2, 3), keepdim=True) + 1)
     lean = torch.cat([made["lean"] / 2 + 0.5, torch.ones_like(height)], 1)
-    rest = torch.cat([made["rough"], made["metal"], (made["light"] / 3 + 0.5)], 1)
+    rest = torch.cat([made["rough"], made["metal"], made["solid"]], 1)
     rows = torch.cat([made["image"], lean, rest, height.expand(-1, 3, -1, -1)], 2)
     sheet = torch.cat([torch.cat(list(rows[i : i + 12]), 2) for i in (0, 12)], 1)
     sheet = F.avg_pool2d(sheet[None], 2)[0].clamp(0, 1)

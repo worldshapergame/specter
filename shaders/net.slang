@@ -23,7 +23,9 @@ struct Job
     uint linear; // 1 where the texture's colours come as light: what was learned is told as they are stored
     uint places; // so many beside each other are worked on by a group
     uint first;  // the row of groups to begin with
-    uint4 hints[2]; // for JUDGE: what else speaks for each kind, as halves
+    // For JUDGE: what else speaks for each kind, as halves. `flags` are two more: how much of it lets through what is
+    // behind it, and how much has holes
+    uint4 hints[2];
 };
 
 static const uint READ = 0;    // a texture, and the way it leans where that is known
@@ -38,6 +40,8 @@ static const uint JUDGE = 8;   // what it is, going by all answers and what else
 
 static const uint ONLY_MORE = 1; // what is below 0 becomes 0
 static const uint ADDS = 2;      // `other` is added
+
+static const uint HAS_HOLES = 4; // for READ: the texture's alpha says how solid it is
 
 static const uint LEANS_UP = 1;
 static const uint LEANS_SIDES = 2;
@@ -82,7 +86,7 @@ float3 stored(float3 light)
 }
 
 // What a texture has at a place of the picture, which it fills again and again, whichever size the two are.
-float3 shown(int number, int2 place, bool linear)
+float4 shown(int number, int2 place, bool linear)
 {
     Texture2D<float4> t = textures[number];
     uint2 size;
@@ -94,15 +98,15 @@ float3 shown(int number, int2 place, bool linear)
     float2 from = (float2(place) + 0.5) / job.inner * size - 0.5;
     int2 corner = int2(floor(from));
     float2 part = from - corner;
-    float3 all = 0;
+    float4 all = 0;
     for (uint i = 0; i < 4; i++)
     {
         int2 next = int2(i & 1, i >> 1);
         float2 by = select(next == 1, part, 1 - part);
         // (what is left of a number below 0 is anyone's guess; the margin is never more than one such picture)
         uint2 texel = uint2(corner + next + 2 * int2(size)) % size;
-        float3 has = t.Load(int3(texel, level)).rgb;
-        all += by.x * by.y * (linear ? stored(has) : has);
+        float4 has = t.Load(int3(texel, level));
+        all += by.x * by.y * float4(linear ? stored(has.rgb) : has.rgb, has.a);
     }
     return all;
 }
@@ -112,11 +116,11 @@ void read(uint2 place)
     if (any(place >= job.size))
         return;
     int2 inside = int2(place) - int2(job.size - job.inner) / 2;
-    float3 color = saturate(shown(job.texture, inside, job.linear != 0));
+    float4 color = saturate(shown(job.texture, inside, job.linear != 0));
     float2 lean = 0;
     if (job.leans >= 0)
     {
-        float3 says = shown(job.leans, inside, false);
+        float3 says = shown(job.leans, inside, false).rgb;
         float3 normal = says * 2 - 1;
         if (job.kind == LEANS_UP)
             normal.y = -normal.y;
@@ -128,8 +132,9 @@ void read(uint2 place)
         lean = normalize(normal).xy;
     }
     Fours to = Fours(job.to_) + placeOf(place, job.size, 2);
-    to[0] = Four(float4(color * 2 - 1, lean.x));
-    to[1] = Four(float4(lean.y, job.leans >= 0 ? 1 : 0, 0, 0));
+    float solid = (job.flags & HAS_HOLES) != 0 ? color.a : 1;
+    to[0] = Four(float4(color.rgb * 2 - 1, lean.x));
+    to[1] = Four(float4(lean.y, job.leans >= 0 ? 1 : 0, solid * 2 - 1, 0));
 }
 
 // The weights of each number come one place after the other.
@@ -366,12 +371,28 @@ struct Verdict
 static const uint KINDS = 16;
 static const uint MARGIN = 32;
 // What else is gathered of all places: how much of it is metal, how rough it is, the square of that, and the light
-static const uint ROWS = KINDS / 4 + 1;
+static const uint ROWS = KINDS / 4 + 3;
 
 float odds(float part)
 {
     part = clamp(part, 0.002, 0.998);
     return log(part / (1 - part));
+}
+
+// How solid the texture is in a place of a picture `some` places wide and high that shows it once.
+float solidAt(float2 place, uint some)
+{
+    // (where it has neither holes nor lets anything through its alpha says something else)
+    if (job.flags == 0)
+        return 1;
+    Texture2D<float4> t = textures[job.texture];
+    uint2 size;
+    uint levels;
+    t.GetDimensions(0, size.x, size.y, levels);
+    uint over = max(max(size.x, size.y) / some, 1);
+    uint level = min(firstbithigh(over), levels - 1);
+    size = max(size >> level, 1);
+    return t.Load(int3(min(uint2(place * size), size - 1), level)).a;
 }
 
 // `from`: the answers for each place, `other`: the kinds of every 4 by 4 of them, right behind those of all.
@@ -397,18 +418,35 @@ void judge(uint thread)
             has[k] = exp(has[k] - top);
             all += dot(has[k], 1);
         }
+        // (a place counts by as much as it is there)
+        float counts = max(solidAt((float2(i % few.x, i / few.x) + 0.5) / few, max(few.x, few.y)), 0.02);
         for (uint k = 0; k < KINDS / 4; k++)
-            sums[k] += has[k] / all;
+            sums[k] += counts * has[k] / all;
+        sums[ROWS - 1].x += counts;
     }
     for (uint i = thread; i < job.inner.x * job.inner.y; i += THREADS)
     {
         uint from = placeOf(uint2(i % job.inner.x, i / job.inner.x) + MARGIN, job.size, 2);
         float4 first = each[from], second = each[from + 1];
         float rough = 1 / (1 + exp(-first.z));
-        sums[ROWS - 1] += float4(1 / (1 + exp(-first.w)), rough, rough * rough, second.y);
+        float2 place = (float2(i % job.inner.x, i / job.inner.x) + 0.5) / job.inner;
+        float counts = max(solidAt(place, max(job.inner.x, job.inner.y)), 0.02);
+        sums[KINDS / 4] += counts * float4(1 / (1 + exp(-first.w)), rough, rough * rough, second.y);
+        sums[ROWS - 1].y += counts;
     }
+    // And how solid the texture is, in a few places, if that says something
+    static const uint SOME = 64;
+    for (uint i = thread; i < (job.flags != 0 ? SOME * SOME : 0); i += THREADS)
+    {
+        float solid = solidAt((float2(i % SOME, i / SOME) + 0.5) / SOME, SOME);
+        sums[ROWS - 2] += float4(solid, solid * solid, solid < 0.5 ? 1 : 0, 0);
+    }
+    float cells = few.x * few.y, places = job.inner.x * job.inner.y;
     for (uint i = 0; i < ROWS; i++)
-        near[thread * ROWS + i] = Four(sums[i] * THREADS / (i + 1 < ROWS ? few.x * few.y : job.inner.x * job.inner.y));
+    {
+        float4 of = i < KINDS / 4 ? cells : i == KINDS / 4 ? places : i == ROWS - 2 ? SOME * SOME : float4(cells, places, 1, 1);
+        near[thread * ROWS + i] = Four(sums[i] * THREADS / of);
+    }
     GroupMemoryBarrierWithGroupSync();
     if (thread != 0)
         return;
@@ -418,6 +456,8 @@ void judge(uint thread)
         for (uint t = 0; t < THREADS; t++)
             sums[i] += near[t * ROWS + i] / float(THREADS);
     }
+    for (uint i = 0; i <= KINDS / 4; i++)
+        sums[i] /= i < KINDS / 4 ? sums[ROWS - 1].x : sums[ROWS - 1].y;
     // (a pointer less a uint would wrap round at 32 bits)
     Fours whole = Fours(job.other_ - KINDS * 2);
     // What each of those speaks for: the two kinds of kinds as logarithms, then the rest
@@ -433,9 +473,12 @@ void judge(uint thread)
     for (uint i = 0; i < KINDS; i++)
         all += exp(float(whole[i / 4][i % 4]));
     all = log(all);
-    float4 rest = sums[ROWS - 1];
+    float4 rest = sums[KINDS / 4], solid = sums[KINDS / 4 + 1];
     float uneven = sqrt(max(rest.z - rest.y * rest.y, 0));
-    for (uint i = 0; i < 2 * KINDS + 3; i++)
+    float through = f16tof32(job.flags & 0xffff), cut = f16tof32(job.flags >> 16);
+    bool even = solid.y - solid.x * solid.x < 0.08 * 0.08;
+    float more[7] = { rest.x, rest.y, uneven, even ? through : 0, through * solid.z, cut * solid.z, 1 };
+    for (uint i = 0; i < 2 * KINDS + 7; i++)
     {
         float has;
         if (i < KINDS)
@@ -443,7 +486,7 @@ void judge(uint thread)
         else if (i < 2 * KINDS)
             has = log(max(sums[i / 4 - KINDS / 4][i % 4], 1e-4));
         else
-            has = i == 2 * KINDS ? rest.x : i == 2 * KINDS + 1 ? rest.y : uneven;
+            has = more[i - 2 * KINDS];
         for (uint k = 0; k < KINDS / 4; k++)
             likely[k] += has * float4(weights[i * (KINDS / 4) + k]);
     }

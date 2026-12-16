@@ -543,6 +543,16 @@ impl Code {
         strides.all(|other| other == Some(first)).then_some(first)
     }
 
+    /// Whether each vertex picks the constants it is moved with, as those of a body do that bends; `None`: it picks some,
+    /// but nothing plain says what for.
+    pub fn bends(&self) -> Option<bool> {
+        let mut sources = self.steps.iter().flat_map(|step| &step.sources);
+        match sources.any(|source| source.onwards && source.kind == register::CONSTANT) {
+            true => self.stride().map(|_| true),
+            false => Some(false),
+        }
+    }
+
     /// Which constants a vertex shader takes places to the picture with.
     pub fn matrices(&self) -> Option<Matrices> {
         // What last wrote a component before a step, past plain copies

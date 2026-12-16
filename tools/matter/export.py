@@ -12,6 +12,8 @@ import torch
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import net as nets
+import train
+import weigh
 
 
 def joined(conv, even):
@@ -66,11 +68,26 @@ def steps(net):
         if level == 2:
             yield from fitted(net.kinds.weight, net.kinds.bias)
     yield from fitted(net.each.weight, net.each.bias)
-    # What each thing that is seen speaks for, by itself: the kind of all of it, and that of its parts, on average
-    speaks = torch.zeros(2 * nets.KINDS + 4, nets.KINDS)
+
+
+def weighed(folder):
+    """What weigh.py found: how much each thing that is seen speaks for each kind, then the same of each clue, and the
+    means of those before that. Without it only what the pixels say counts."""
+    speaks = torch.zeros(2 * nets.KINDS + 7, nets.KINDS)
+    path = folder and pathlib.Path(folder) / "weights.npz"
+    if not path or not path.exists():
+        for half in range(2):
+            speaks[half * nets.KINDS : (half + 1) * nets.KINDS] = torch.eye(nets.KINDS) / 2
+        return speaks, np.zeros((len(weigh.CLUES), 1 + nets.KINDS))
+    found = np.load(path)
+    weights, middle = found["weights"], found["middle"]
     for half in range(2):
-        speaks[half * nets.KINDS : (half + 1) * nets.KINDS] = torch.eye(nets.KINDS) / 2
-    yield speaks
+        speaks[half * nets.KINDS : (half + 1) * nets.KINDS] = torch.eye(nets.KINDS) * float(found["shares"][half])
+    clues = range(len(weigh.SEEN), len(weigh.SEEN) + len(weigh.CLUES))
+    seen = [i for i in range(len(weights)) if i not in clues]
+    speaks[2 * nets.KINDS : -1] = torch.tensor(weights[seen])
+    speaks[-1] = torch.tensor(found["first"] - middle[seen] @ weights[seen])
+    return speaks, np.concatenate([middle[clues, None], weights[clues]], 1)
 
 
 @torch.no_grad()
@@ -80,16 +97,18 @@ def main():
         net = nets.Matter()
         net.train()
         for _ in range(4):
-            net(torch.rand(4, 6, 128, 128))
+            net(torch.rand(4, 7, 128, 128))
         net.eval()
     else:
         kept = torch.load(pathlib.Path(sys.argv[1]) / "net.pt", map_location="cpu")
         net = nets.Matter(kept["wide"], kept["deep"]).eval()
         net.load_state_dict(kept["net"])
-    numbers = np.concatenate([step.detach().numpy().ravel() for step in steps(net)])
+    speaks, clues = weighed(sys.argv[1] != "-" and sys.argv[1])
+    numbers = np.concatenate([step.detach().numpy().ravel() for step in (*steps(net), speaks)])
     print(len(numbers), "numbers, the largest", np.abs(numbers).max())
     pathlib.Path(sys.argv[2]).parent.mkdir(parents=True, exist_ok=True)
-    pathlib.Path(sys.argv[2]).write_bytes(b"matter 3" + struct.pack("<10I", *net.wide, *net.deep) + numbers.astype("<f2").tobytes())
+    head = b"matter 4" + struct.pack("<10I", *net.wide, *net.deep)
+    pathlib.Path(sys.argv[2]).write_bytes(head + numbers.astype("<f2").tobytes() + clues.astype("<f4").tobytes())
     if len(sys.argv) > 3:
         out = pathlib.Path(sys.argv[3])
         out.mkdir(parents=True, exist_ok=True)
@@ -97,13 +116,24 @@ def main():
         dice = np.random.default_rng(3)
         small = dice.integers(0, 256, (12, 16, 3)).astype(np.uint8)
         picture = np.kron(small, np.ones((32, 32, 1), np.uint8)) // 2 + dice.integers(0, 128, (384, 512, 3)).astype(np.uint8)
-        x = torch.from_numpy(picture).permute(2, 0, 1)[None].float() / 255
-        m = nets.MARGIN
-        x = torch.nn.functional.pad(x, (m, m, m, m), mode="circular")
-        each, kinds, whole = net(torch.cat([x, torch.full_like(x, 0.5)], 1))
-        each, kinds = each[..., m:-m, m:-m], kinds[..., m // 4 : -m // 4, m // 4 : -m // 4]
+        solid = np.kron(dice.integers(0, 2, (48, 64)) * 200, np.ones((8, 8), np.int64)).astype(np.uint8)
+        x = torch.from_numpy(np.dstack([picture, solid])).permute(2, 0, 1).float() / 255
+        each, kinds, whole = train.asked(net, x, "cpu")
+        told = dice.integers(0, 101, len(weigh.CLUES)) / 100
+        told[5::3] = np.nan
+        known = np.nan_to_num(told - clues[:, 0]) @ clues[:, 1:]
+        (out / "picture.rgba").write_bytes(
+            struct.pack("<2I", 512, 384) + told.astype("<f4").tobytes() + np.dstack([picture, solid]).tobytes()
+        )
+        # What follows from those
+        # (the card looks at 64 by 64 places)
+        half = float((solid[((np.arange(64) + 0.5) * 6).astype(int)] < 128).mean())
+        seen = weigh.judged(each[0], kinds[0], whole[0], x[3])
+        seen = torch.cat([seen, torch.tensor([0, told[0] * half, told[1] * half, 1])])
+        verdict = torch.log_softmax(seen.float() @ speaks + torch.tensor(known).float(), 0)
+        light = (each[0, 5] * x[3].clamp(min=0.02)).sum() / x[3].clamp(min=0.02).sum()
         each = torch.nn.functional.pad(each, (0, 0, 0, 0, 0, 2))
-        (out / "picture.rgb").write_bytes(struct.pack("<2I", 512, 384) + picture.tobytes())
+        (out / "right.verdict").write_bytes(torch.cat([verdict, light[None]]).numpy().astype("<f4").tobytes())
         for name, values in (("each", each[0].permute(1, 2, 0)), ("kinds", kinds[0].permute(1, 2, 0)), ("whole", whole[0])):
             (out / f"right.{name}").write_bytes(values.numpy().astype("<f4").tobytes())
             print(name, tuple(values.shape), f"{values.min():.3f} to {values.max():.3f}")

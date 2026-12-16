@@ -49,12 +49,14 @@ def losses(out, made):
     each, kinds, whole = out
     each = each.float()
     lean, rough, metal, height, light = split(each)
+    told = made["known"][:, 1:]
+    mean = lambda off: (off.abs() * told).mean()
     # (where a patch is sharply leaning is as important as where it is flat)
-    loss = {"lean": 4 * (lean - made["lean"]).abs().mean(), "rough": 3 * (rough - made["rough"]).abs().mean()}
-    loss["metal"] = F.binary_cross_entropy_with_logits(metal, made["metal"])
+    loss = {"lean": 4 * mean(lean - made["lean"]), "rough": 3 * mean(rough - made["rough"])}
+    loss["metal"] = F.binary_cross_entropy_with_logits(metal, made["metal"], weight=made["there"])
     true = made["height"]
     # (a picture where nobody knows all of it teaches nothing about that)
-    known = (made["known"].amin((2, 3), keepdim=True) > 0.5).float()
+    known = (made["known"][:, :1].amin((2, 3), keepdim=True) > 0.5).float()
     true = (true - true.mean((2, 3), keepdim=True)) / (true.std((2, 3), keepdim=True) + 0.5) * known
     mine = (height - height.mean((2, 3), keepdim=True)) * known
     loss["height"] = F.smooth_l1_loss(mine, true, beta=0.3)
@@ -62,17 +64,26 @@ def losses(out, made):
     for _ in range(4):
         loss["height"] = loss["height"] + 0.5 * sum((p - q).abs().mean() for p, q in zip(slopes(a), slopes(b)))
         a, b = F.avg_pool2d(a, 2), F.avg_pool2d(b, 2)
-    loss["light"] = (light - made["light"]).abs().mean()
+    loss["light"] = mean(light - made["light"])
     loss["kinds"] = right_kinds(kinds, made["kinds"])
     loss["whole"] = right_kinds(whole, made["main"])
     return loss
 
 
 def worked_on(made):
-    """What the network is given: for some the lean too, as from a game's own bump map."""
+    """What the network is given: for some the lean too, as from a game's own bump map; and how solid each place is, which
+    some games keep to themselves."""
     image, count = made["image"], len(made["image"])
     there = (torch.rand(count, 1, 1, 1, device=image.device) < 0.3).float()
-    return torch.cat([image, (made["lean"] / 2) * there + 0.5, there.expand(-1, 1, *image.shape[2:]) * 0.5 + 0.5], 1)
+    solid = torch.where(torch.rand(count, 1, 1, 1, device=image.device) < 0.9, made["solid"], torch.ones_like(made["solid"]))
+    return given(torch.cat([image, solid], 1), made["lean"] * there, there)
+
+
+def given(image, lean=0.0, there=0.0):
+    """Colours and how solid it is, put together with the lean, for those where it is there."""
+    rest = torch.zeros_like(image[:, :3])
+    rest[:, :2], rest[:, 2:] = lean, there
+    return torch.cat([image[:, :3], rest / 2 + 0.5, image[:, 3:]], 1)
 
 
 def ready(image, most=512):
@@ -80,8 +91,9 @@ def ready(image, most=512):
     width, height = image.size
     scale = min(most / max(width, height), max(1, 256 / max(width, height)))
     size = [max(32, round(side * scale / 32) * 32) for side in (width, height)]
-    values = torch.from_numpy(np.array(image.convert("RGB").resize(size, 1 if scale == 1 else 2 if scale > 1 else 4))).float() / 255
-    return values.permute(2, 0, 1)
+    by = 1 if scale == 1 else 2 if scale > 1 else 4
+    parts = [np.array(part.resize(size, by)) for part in (image.convert("RGB"), image.getchannel("A"))]
+    return torch.from_numpy(np.dstack(parts)).float().permute(2, 0, 1) / 255
 
 
 def game_textures(sealed):
@@ -90,11 +102,19 @@ def game_textures(sealed):
     return right, {t: ready(pick.picture(score.DATA / "game", t, any(map(pick.see_through, found[t])))) for t in right}
 
 
+def learned(folder, device="cuda"):
+    """The network that was taught there."""
+    kept = torch.load(pathlib.Path(folder) / "net.pt", map_location=device)
+    net = nets.Matter(kept["wide"], kept["deep"]).to(device).eval()
+    net.load_state_dict(kept["net"])
+    return net
+
+
 def asked(net, values, device):
     """The answers for one texture, which is taken to repeat."""
     m = nets.MARGIN
     x = F.pad(values[None].to(device), (m, m, m, m), mode="circular")
-    each, kinds, whole = net(torch.cat([x, torch.full_like(x, 0.5)], 1))
+    each, kinds, whole = net(given(x))
     return each[..., m:-m, m:-m], kinds[..., m // 4 : -m // 4, m // 4 : -m // 4], whole
 
 
@@ -119,21 +139,20 @@ def unseen(net, baker, held):
     for start in range(0, len(held), 32):
         which = torch.tensor(held[start : start + 32], device=baker.device)
         made = baker.batch(len(which), which=which, mixed=False)
-        made_in = torch.cat([made["image"], torch.full_like(made["image"], 0.5)], 1)
-        each, _, whole = net(made_in)
+        each, _, whole = net(given(torch.cat([made["image"], made["solid"]], 1)))
         lean, rough, metal, height, _ = split(each.float())
         normal = lambda l: torch.cat([l, (1 - (l * l).sum(1, keepdim=True)).clamp(min=0.04).sqrt()], 1)
         cos = F.cosine_similarity(normal(lean), normal(made["lean"])).clamp(-1, 1)
         flat = lambda h: F.normalize((h - h.mean((2, 3), keepdim=True)).flatten(1), dim=1)
         agree = (flat(height) * flat(made["height"])).sum(1)
-        some = (made["height"].std((1, 2, 3)) > 0.3) & (made["known"].amin((1, 2, 3)) > 0.5)
+        some, told = (made["height"].std((1, 2, 3)) > 0.3) & (made["known"][:, 0].amin((1, 2)) > 0.5), made["known"][:, 1].amin((1, 2)) > 0.5
         values = {
             "rough": (rough - made["rough"]).abs().mean((1, 2, 3)), "angle": torch.rad2deg(torch.arccos(cos)).mean((1, 2)),
             "flat angle": torch.rad2deg(torch.arccos(normal(made["lean"])[:, 2].clamp(-1, 1))).mean((1, 2)),
             "metal": ((metal > 0) == (made["metal"] > 0.5)).float().mean((1, 2, 3)),
         }  # fmt: skip
         for name, value in values.items():
-            sums.setdefault(name, []).append(value)
+            sums.setdefault(name, []).append(value[told])
         sums.setdefault("height", []).append(agree[some])
         sure = baker.scans.kinds[which].amax(1)
         has = sure.sum(1) > 0

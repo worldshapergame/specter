@@ -31,6 +31,8 @@ pub struct Vmt {
     pub mixed: Option<String>,
     pub blend: Blend,
     pub two_sided: bool,
+    /// It is made to lie on something else.
+    pub lies_on: bool,
     pub color: [f32; 3],
     pub alpha: f32,
     /// The base texture's alpha says where it glows.
@@ -186,6 +188,7 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         highlight,
         blend,
         two_sided: on("$nocull"),
+        lies_on: on("$decal"),
         color: std::array::from_fn(|i| one[i] * two[i]),
         alpha: if bends { 0.0 } else { number("$alpha").unwrap_or(1.0) },
         // (a picture of its own for that is not read yet)

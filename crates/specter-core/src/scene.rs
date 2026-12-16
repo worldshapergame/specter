@@ -1,6 +1,7 @@
 //! What Specter draws, in words no game owns. Adapters fill this in; the renderer reads it. Lengths are in the game's
 //! own unit, which [`Scene::units_per_meter`] makes physical.
 
+use crate::clues::Clues;
 use crate::levels::Usual;
 use std::sync::Arc;
 
@@ -188,6 +189,8 @@ pub struct Material {
     /// The surface itself is clear, and this begins or ends there.
     pub medium: Option<Medium>,
     pub gloss: Gloss,
+    /// What the way the game draws it tells of what it is made of. Its shape is asked for what that tells.
+    pub clues: Clues,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -210,6 +213,8 @@ pub struct Part {
 #[derive(Debug, Clone, Default)]
 pub struct Mesh {
     pub name: String,
+    /// It is a thing of its own, and no part of a building or of the ground.
+    pub thing: bool,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub parts: Vec<Part>,

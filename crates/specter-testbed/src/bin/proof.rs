@@ -189,6 +189,7 @@ fn square(
         vertices: vertices.to_vec(),
         indices: vec![0, 1, 2, 0, 2, 3],
         parts: vec![Part { material: number, first_index: 0, indices: 6 }],
+        ..Mesh::default()
     });
     let transform = std::array::from_fn(|i| {
         let [x, y, z] = [lean[0][i], lean[1][i], lean[2][i]];
