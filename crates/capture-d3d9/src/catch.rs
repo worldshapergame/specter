@@ -777,9 +777,10 @@ impl Catcher {
                 (2, 6) => return Blend::Premultiplied,
                 (5, 2) => return Blend::AddByAlpha,
                 (_, 2 | 4) => return Blend::Add,
-                // Once as light, or on the screen's curve, where doubling a value is more than doubling the light
+                // Once as light, or on the screen's curve: there the middle value lets all through, which as light is less
+                // than a half
                 (9, 3) if states[state::CURVE_WRITE] != 0 => return Blend::Multiply(2.0),
-                (9, 3) => return Blend::Multiply(2.0_f32.powf(2.2)),
+                (9, 3) => return Blend::Multiply(((0.5_f32 + 0.055) / 1.055).powf(-2.4)),
                 (9, 1) | (1, 3) => return Blend::Multiply(1.0),
                 _ => return Blend::Alpha,
             }

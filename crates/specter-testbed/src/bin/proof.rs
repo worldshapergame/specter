@@ -93,8 +93,15 @@ const SQUARES: [(f32, [u8; 3]); 4] =
 const LEAN: [[f32; 3]; 3] = [[0.8, 0.0, 0.6], [0.36, 0.8, -0.48], [-0.48, 0.6, 0.64]];
 const MIDDLE: [f32; 3] = [4000.3, -2900.7, 350.1];
 
-/// Adds a square of its own: half as wide as this, turned in its plane by an angle, and leaning like this in its middle.
-fn square(scene: &mut Scene, half: f32, color: [u8; 3], turn: f32, lean: [[f32; 3]; 3]) {
+/// Adds a square of its own: half as wide as this, turned in its plane by an angle, and leaning like this around its
+/// middle, which is there.
+fn square(
+    scene: &mut Scene,
+    half: f32,
+    color: [u8; 3],
+    turn: f32,
+    (lean, middle): ([[f32; 3]; 3], [f32; 3]),
+) {
     let number = scene.meshes.len() as u32;
     let (texture, mut material) = material(color, 255);
     (material.base, material.glow) = (Some(number), Glow::None);
@@ -114,7 +121,7 @@ fn square(scene: &mut Scene, half: f32, color: [u8; 3], turn: f32, lean: [[f32; 
     });
     let transform = std::array::from_fn(|i| {
         let [x, y, z] = [lean[0][i], lean[1][i], lean[2][i]];
-        [x * cos + y * sin, y * cos - x * sin, z, MIDDLE[i]]
+        [x * cos + y * sin, y * cos - x * sin, z, middle[i]]
     });
     scene.instances.push(Instance { mesh: number, transform, layer: Layer::World });
     scene.textures.push(texture);
@@ -126,9 +133,32 @@ fn square(scene: &mut Scene, half: f32, color: [u8; 3], turn: f32, lean: [[f32; 
 fn flush() -> Scene {
     let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
     for (number, (half, color)) in SQUARES.into_iter().enumerate() {
-        square(&mut scene, half, color, 0.7 * number as f32, LEAN);
+        square(&mut scene, half, color, 0.7 * number as f32, (LEAN, MIDDLE));
     }
     (scene.materials[3].blend, scene.materials[3].alpha) = (Blend::Alpha, 0.5);
+    scene
+}
+
+/// The colour of the floor of [`marked`], what each of its marks lets through, and the colour of what lies between them. (The first two are grey:
+/// only then do three numbers for a colour say exactly what they come to together)
+const MARKED: [[u8; 3]; 3] = [[180; 3], [230; 3], [60, 120, 180]];
+
+/// A floor with so many marks in one place that only darken it, a hair over it; with something among them that hides half
+/// of what is under it, so many lie `over` that.
+fn marked(marks: usize, over: Option<usize>) -> Scene {
+    let [floor, mark, between] = MARKED;
+    let flat = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, 0.1 - HALF]);
+    let mut scene = room(floor, 0, 1);
+    for number in 0..marks {
+        let half = if over.is_some_and(|over| number < over) { 20.0 } else { 40.0 };
+        square(&mut scene, half, mark, 0.01 * number as f32, flat);
+        scene.materials[number + 1].blend = Blend::Multiply(1.0);
+    }
+    if over.is_some() {
+        square(&mut scene, 30.0, between, 0.0, flat);
+        (scene.materials[marks + 1].blend, scene.materials[marks + 1].alpha) = (Blend::Alpha, 0.5);
+    }
+    scene.lamps = vec![lamp(20.0, 14_400.0 * std::f32::consts::PI)];
     scene
 }
 
@@ -152,7 +182,7 @@ fn sheets() -> Scene {
         (40.0, [0, 120, 0], LEAN, 0.0),
         (30.0, [0, 0, 120], across, APART / 2.0),
     ] {
-        square(&mut scene, half, color, 0.0, lean);
+        square(&mut scene, half, color, 0.0, (lean, MIDDLE));
         let (Some(put), Some(material)) = (scene.instances.last_mut(), scene.materials.last_mut())
         else {
             continue;
@@ -329,6 +359,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         floor.lamps = vec![lamp(20.0, 14_400.0 * std::f32::consts::PI)];
         let found = middle(&light(&mut renderer, &floor, down)?);
         say(&format!("floor {color:?} under a lamp"), found, color.map(linear), 0.01);
+    }
+
+    // What lies on the floor darkens it once, and does not stand in its light as well
+    for (marks, over) in [(1, None), (4, None), (12, Some(5)), (300, None)] {
+        let start = std::time::Instant::now();
+        let found = middle(&light(&mut renderer, &marked(marks, over), down)?);
+        let [floor, mark, between] = MARKED.map(|color| color.map(linear));
+        let right = std::array::from_fn(|i| {
+            let lets = |marks: usize| mark[i].powi(marks as i32);
+            match over {
+                Some(over) => lets(over) * 0.5 * (between[i] + lets(marks - over) * floor[i]),
+                None => lets(marks) * floor[i],
+            }
+        });
+        let among = if over.is_some() { " and something among them" } else { "" };
+        say(&format!("{marks} marks on a floor{among}"), found, right, 0.02);
+        println!("      {:.2} ms each", start.elapsed().as_secs_f32() * 1000.0 / FRAMES as f32);
     }
 
     let mut sealed = room([255; 3], 0, 6);

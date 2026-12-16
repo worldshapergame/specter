@@ -174,12 +174,19 @@ struct Standing
     }
 };
 
+// What only darkens what is behind it lets this much through.
+float3 darkens(Material m, Shown shown)
+{
+    return min(m.cutout * (shown.color + shown.glow), 1);
+}
+
 // Where a ray has met something.
 struct Plane
 {
     float distance; // to what the ray met of it first
     float3 flat;
     float slack; // what is no further from it lies in it; 0: nothing has been met
+    bool done; // all there is in it has been shown
 
     static Plane of(Hit hit, float3 from, float3 along)
     {
@@ -188,6 +195,7 @@ struct Plane
         plane.flat = hit.flat();
         float3 size = abs(from + along * hit.distance);
         plane.slack = 0.01 + 4e-6 * max(size.x, max(size.y, size.z));
+        plane.done = false;
         return plane;
     }
 
@@ -196,17 +204,80 @@ struct Plane
         return dot(this.flat, flat) > 0.999 && abs((distance - this.distance) * dot(along, this.flat)) < slack;
     }
 
-    // Finds what is seen in it over the `hit`; or, if that was shown and can be seen through, what is seen next `after` it.
-    bool other<P : Passing>(float3 from, float3 along, uint layers, float spread, bool after, inout P passing, inout Hit hit)
+    // All of it that a ray comes by
+    RayDesc through(float3 from, float3 along)
     {
-        float most = slack / max(abs(dot(along, flat)), 0.02);
         RayDesc ray;
         ray.Origin = from;
         ray.Direction = along;
         ray.TMin = distance * 0.999999; // (nothing of it is nearer, or the ray would have met that first)
-        ray.TMax = distance + most;
+        ray.TMax = distance + slack / max(abs(dot(along, flat)), 0.02);
+        return ray;
+    }
+
+    // Which of two marks that only darken what is under them lies over the other makes no difference, and games leave
+    // thousands in one place. So this is how much all of them let through that come after the `hit`, up to the first thing
+    // there that does more than that. The last of them is the `hit` from then on.
+    [mutating]
+    float3 darkened(float3 from, float3 along, uint layers, float spread, inout Hit hit)
+    {
+        Standing shown = Standing.of(uint3(hit.instance, hit.part, hit.triangle), hit.toWorld);
+        Standing next, last;
+        float3 lets;
+        float3x4 lies;
+        bool ends = false;
+        // Once more where there is something else, now that it is known where
+        for (uint again = 0; again < 2; again++)
+        {
+            lets = 1;
+            last = shown;
+            lies = hit.toWorld;
+            bool known = ends;
+            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE> query;
+            query.TraceRayInline(scene, RAY_FLAG_NONE, layers, through(from, along));
+            while (query.Proceed())
+            {
+                uint3 which = uint3(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
+                    query.CandidatePrimitiveIndex());
+                float3x4 toWorld = query.CandidateObjectToWorld3x4();
+                Standing standing = Standing.of(which, toWorld);
+                if (!shown.before(standing) || (known && !standing.before(next)))
+                    continue;
+                float at = query.CandidateTriangleRayT();
+                Surface s = surfaceAt(which.x, which.y, which.z, query.CandidateTriangleBarycentrics(), toWorld);
+                if (!holds(along, at, s.flat))
+                    continue;
+                Material m = frame->materials[s.material];
+                if ((m.flags & MATERIAL_MULTIPLY) == 0)
+                {
+                    if (!ends || standing.before(next))
+                        next = standing;
+                    ends = true;
+                    continue;
+                }
+                lets *= darkens(m, shownAt(m, s, footprint(s, along, at, spread)));
+                if (last.before(standing))
+                {
+                    last = standing;
+                    lies = toWorld;
+                }
+            }
+            if (known || !ends)
+                break;
+        }
+        done = !ends;
+        hit.instance = last.which.x;
+        hit.part = last.which.y;
+        hit.triangle = last.which.z;
+        hit.toWorld = lies;
+        return lets;
+    }
+
+    // Finds what is seen in it over the `hit`; or, if that was shown and can be seen through, what is seen next `after` it.
+    bool other<P : Passing>(float3 from, float3 along, uint layers, float spread, bool after, inout P passing, inout Hit hit)
+    {
         RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE> query;
-        query.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+        query.TraceRayInline(scene, RAY_FLAG_NONE, layers, through(from, along));
         uint3 met = uint3(hit.instance, hit.part, hit.triangle);
         bool found = false;
         Standing shown, best;
@@ -255,7 +326,9 @@ void foremost<P : Passing>(float3 from, float3 along, float nearest, uint layers
     inout Plane plane, inout Hit hit)
 {
     bool after = plane.slack > 0;
-    bool looks = after;
+    bool looks = after && !plane.done;
+    if (after && plane.done)
+        nearest = plane.distance * 1.000001 + 1e-4;
     while (true)
     {
         if (!looks)
@@ -283,8 +356,16 @@ void foremost<P : Passing>(float3 from, float3 along, float nearest, uint layers
     hit.look();
 }
 
-// How much gets through what a shadow ray may have met, and what has no holes for light stops it.
-float lets(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld, float3 along)
+// Whether what a ray comes by so far from its start lies on what it came from, as paint does, or a mark on a wall. That
+// does not stand in the light of what is under it: light falls on both at once, and how much the two give back together is
+// said by how they are blended.
+bool laid(float3 along, float distance, float3 flat)
+{
+    return distance * abs(dot(along, flat)) < 0.25;
+}
+
+// How much gets through what a shadow ray may have met so far from its start, and what has no holes for light stops it.
+float lets(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld, float3 along, float distance)
 {
     Material* m = frame->materials + materialOf(instance, part);
     uint flags = m.flags;
@@ -296,12 +377,17 @@ float lets(uint instance, uint part, uint triangle, float2 corner, float3x4 toWo
     if (cutout || ((flags & (MATERIAL_ALPHA | BESIDES)) == MATERIAL_ALPHA && (m.gloss >> 8 & 0xff) == 0))
     {
         Veil veil = Veil.at(instance, part, triangle, corner, toWorld);
+        if (!cutout && laid(along, distance, veil.flat))
+            return 1;
         float alpha = veil.alpha(m, 0.05 * veil.texelSpread);
         return cutout ? (alpha >= m.cutout ? 0 : 1) : 1 - saturate(alpha);
     }
     if ((flags & (MATERIAL_ALPHA | MATERIAL_MULTIPLY | MATERIAL_MEDIUM)) == 0)
         return 0;
-    return lets(surfaceAt(instance, part, triangle, corner, toWorld), *m, along);
+    Surface s = surfaceAt(instance, part, triangle, corner, toWorld);
+    if ((flags & MATERIAL_MEDIUM) == 0 && laid(along, distance, s.flat))
+        return 1;
+    return lets(s, *m, along);
 }
 
 // The same, where more has to be known of it.
@@ -319,7 +405,7 @@ float lets(Surface s, Material m, float3 along)
         return by;
     Shown shown = shownAt(m, s, 0.05 * s.texelSpread);
     if ((m.flags & MATERIAL_MULTIPLY) != 0)
-        return min(m.cutout * dot(shown.color + shown.glow, float3(0.2126, 0.7152, 0.0722)), 1);
+        return dot(darkens(m, shown), float3(0.2126, 0.7152, 0.0722));
     if ((m.flags & MATERIAL_ALPHA) != 0)
     {
         // Flames are clear, however much of what is behind them they outshine: only what hides more of it than it shines,
@@ -357,7 +443,8 @@ float passage(float3 from, float3 along, float distance, uint layers)
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
         through *= lets(query.CandidateInstanceID(), query.CandidateGeometryIndex(), query.CandidatePrimitiveIndex(),
-            query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), along);
+            query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), along,
+            query.CandidateTriangleRayT());
         thins(through, from, along);
         if (through <= 0)
             query.CommitNonOpaqueTriangleHit();
@@ -385,7 +472,8 @@ float passageOfSky(float3 from, float3 along, uint layers)
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
         through *= lets(query.CandidateInstanceID(), query.CandidateGeometryIndex(), query.CandidatePrimitiveIndex(),
-            query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), along);
+            query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), along,
+            query.CandidateTriangleRayT());
         thins(through, from, along);
         if (through <= 0)
             query.Abort();
@@ -815,11 +903,20 @@ struct Way
                 carried = carried * (1 / min(left, 1));
                 continue;
             }
+            const uint BESIDES = MATERIAL_ADD | MATERIAL_MIRROR;
+            bool lies = own != 0 && (m.flags & (MATERIAL_ALPHA | MATERIAL_MULTIPLY)) != 0 && (m.flags & BESIDES) == 0
+                && laid(along, hit.distance, s.flat);
             if ((m.flags & MATERIAL_MULTIPLY) != 0)
             {
-                carried = carried * surfaceBands(min(m.cutout * (shown.color + shown.glow), 1));
+                float3 lets = darkens(m, shown);
+                if (G.sharp())
+                    lets *= plane.darkened(from, along, met, spread, hit);
+                if (!lies)
+                    carried = carried * surfaceBands(lets);
                 continue;
             }
+            if (lies)
+                continue;
             Gloss polish = glossAt(m, s, wide);
             bool ends;
             if (mirrors(here, polish, (m.flags & MATERIAL_ALPHA) != 0, glints, random, ends))

@@ -141,6 +141,19 @@ struct Sight
         clear = clear * (1 - gone);
     }
 
+    // What is nearly hidden is left out by chance, and counts for more when it is not.
+    [mutating]
+    bool hidden()
+    {
+        float left = clear.most();
+        if (left >= FAINT)
+            return false;
+        if (random.next() * FAINT >= left)
+            return true;
+        clear = clear * (FAINT / left);
+        return false;
+    }
+
     // Looks along one layer; false once nothing further on can be seen.
     [mutating]
     bool look(uint layer)
@@ -231,7 +244,10 @@ struct Sight
             }
             if ((m.flags & MATERIAL_MULTIPLY) != 0)
             {
-                clear = clear * surfaceBands(min(m.cutout * (shown.color + shown.glow), 1));
+                clear = clear * surfaceBands(darkens(m, shown)
+                    * plane.darkened(from, along, layer | own, spread, hit));
+                if (hidden())
+                    return false;
                 continue;
             }
             float a = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
@@ -268,14 +284,8 @@ struct Sight
             if (a >= 1)
                 return false;
             clear = clear * (1 - a);
-            // What is nearly hidden is left out by chance, and counts for more when it is not
-            float left = clear.most();
-            if (left < FAINT)
-            {
-                if (random.next() * FAINT >= left)
-                    return false;
-                clear = clear * (FAINT / left);
-            }
+            if (hidden())
+                return false;
         }
         return false;
     }
