@@ -279,17 +279,30 @@ bool hasDirect(Gist gist, Lit lit, float distance)
     return (gist.flags & GIST_MIXED) == 0 || distance > 3 * cellSize(lit.place);
 }
 
-// What a surface gives back of the light its patch remembers. `even`: how much it does of what falls on it, as long as
-// nothing mirrors; `clear`: how bright what it mirrors comes out; `part`: how much of evenly bright surroundings it does.
-// What is straight from lights comes from about one side, and of the rest it is taken that it comes from all of them.
+// What a surface gives back of the light its patch remembers, but for what it mirrors of other surfaces: where those are
+// matters too much for that. `even`: how much it gives back of what falls on it, as long as nothing mirrors; `clear`: how
+// bright what it mirrors comes out; `part`: how much of evenly bright surroundings it does.
+// What is straight from lights comes from about one side.
 Bands givenOn(Gist gist, Skin skin, float part, Bands even, Bands clear)
 {
-    Bands on = (even * (1 - part) + clear * (part / PI)) * gist.all;
-    float focus = float(gist.flags >> 16) / 65535;
-    if (part <= 0 || focus <= 0)
+    Bands on = even * (1 - part) * gist.all;
+    if (part <= 0)
         return on;
+    float focus = float(gist.flags >> 16) / 65535;
     Bands straight = gist.all + unpackBands(gist.rest) * -1;
-    return on + clear * straight * (focus * (skin.mirrors(unpackDirection(gist.towards), 0) - part / PI));
+    return on + clear * straight * lerp(part / PI, skin.mirrors(unpackDirection(gist.towards), 0), focus);
+}
+
+// How often at least to look for what a surface mirrors, however little its patch remembers of that, as a part of how much
+// of evenly bright surroundings it mirrors.
+static const float SELDOM = 0.1;
+
+// How often to look for what a surface mirrors of others: as much as that likely is of all it gives back, going by what
+// its patch remembers to fall on it from them. `known`: what it gives back besides.
+float glances(Gist gist, float part, Bands clear, Bands known)
+{
+    float much = (clear * unpackBands(gist.rest)).brightness() * part / PI;
+    return clear.brightness() * part > 0 ? max(much / max(much + known.brightness(), 1e-20), SELDOM * part) : 0;
 }
 
 // What goes on from a place.
@@ -303,9 +316,9 @@ struct Given
 // What a surface gives back towards `view` of all light that falls on it: of what its patch remembers, as far as that
 // will do, and traced on where not. `even` and `clear` as in `givenOn`. `sharp`: it is seen so sharply that nothing
 // straight from a light will do that is the same for a whole patch. `counted`: what its patch remembers is, and only
-// what lamps that move bring there is not.
+// what lamps that move bring there is not, nor what it mirrors of other surfaces; `looks`: how often to go on to those.
 Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float distance, bool sharp, bool counted,
-    inout Random random)
+    float looks, inout Random random)
 {
     Given given = {};
     while (true)
@@ -313,7 +326,6 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
         Skin skin = Skin.of(lit.normal, view, gloss, 0, clear.brightness());
         float part = givenBack(gloss, skin.upright);
         Bands matt = even * (1 - part);
-        Bands both = matt + clear * (part / PI);
         skin.even = matt.brightness() * PI;
         uint cell = NONE;
         if (sharp)
@@ -331,12 +343,16 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
         bool good = (gist.flags & (GIST_READY | GIST_SPLIT)) == GIST_READY;
         bool direct = good && !sharp && hasDirect(gist, lit, distance);
         sharp = false;
+        // How often to go on as from a mirror
+        float much = clear.brightness() * part;
+        float often = much > 0 ? much / (much + matt.brightness() * PI) : 0;
         if (good && !counted)
         {
-            Bands known = direct ? givenOn(gist, skin, part, even, clear) : both * unpackBands(gist.rest);
+            Bands known = direct ? givenOn(gist, skin, part, even, clear) : matt * unpackBands(gist.rest);
             given.all = given.all + known;
-            given.moving = given.moving + both * unpackBands(gist.moving);
+            given.moving = given.moving + matt * unpackBands(gist.moving);
             given.change += known.brightness() * gist.trend;
+            often = glances(gist, part, clear, known);
         }
         float mirrored;
         if (!direct && !counted)
@@ -350,15 +366,21 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
         given.all = given.all + lamps;
         if (moves)
             given.moving = given.moving + lamps;
-        if (good || counted)
+        // On to where the rest comes from: as from a mirror, or from anywhere
+        if (counted)
+            often = looks;
+        bool glance = random.next() < often;
+        if (!glance && (good || counted))
             return given;
-        Way way = Way.on(lit, leaving(lit.normal, random.both()));
+        counted = false;
+        float share = 0;
+        Way way = Way.on(lit, glance ? glanced(skin, lit.flat, random.both(), share) : leaving(lit.normal, random.both()));
+        Bands both = glance ? clear * (share / often) : matt * (PI / (1 - often));
         if (dot(way.along, lit.flat) <= 0)
             return given;
         Lit next;
         Bands color;
         bool on = way.next(NoGlints(), random, next, color, gloss);
-        both = both * PI;
         given.all = given.all + both * way.found;
         if (!on)
             return given;

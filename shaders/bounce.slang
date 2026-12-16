@@ -56,12 +56,16 @@ void main(uint3 id : SV_DispatchThreadID)
             && hasDirect(gist, there, distance(there.place, lit.place)))
         {
             Skin back = Skin.of(there.normal, -way.along, gloss, 0, 1);
-            way.found = way.found + givenOn(gist, back, givenBack(gloss, back.upright), even, way.carried);
-            // What moving lamps bring there is looked for as often as that matters beside the rest
+            float part = givenBack(gloss, back.upright);
+            Bands known = givenOn(gist, back, part, even, way.carried);
+            way.found = way.found + known;
+            // What moving lamps bring there is looked for as often as that matters beside the rest, and so is what it
+            // mirrors of other surfaces
             float most = movingOn(there);
             float least = max(MATTERS * gist.all.brightness(), BARELY * PI / frame->exposure);
-            asked = min(most / least, 1);
-            how = LATER_MOVING;
+            float looks = glances(gist, part, way.carried, known);
+            asked = max(min(most / least, 1), looks);
+            how = LATER_MOVING | uint(min(ceil(looks / max(asked, 1e-9) * 15), 15)) << LATER_GLANCES;
         }
         if (random.next() < asked)
         {

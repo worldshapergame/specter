@@ -20,6 +20,6 @@ void main(uint3 id : SV_DispatchThreadID)
     bool sharp = (later.layer & LATER_SHARP) != 0;
     Given given = giving(lit, unpackDirection(later.view), Gloss.unpack(later.gloss), unpackBands(later.color),
         unpackBands(later.clear), away, sharp,
-        (later.layer & LATER_MOVING) != 0, random);
+        (later.layer & LATER_MOVING) != 0, float(later.layer >> LATER_GLANCES & 15) / 15, random);
     light[pixel].rgb += exposed(given.all);
 }

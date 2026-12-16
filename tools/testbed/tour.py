@@ -3,9 +3,11 @@
 
   tour.py NAME [--stock] [--map gm_construct] [--stops tools/testbed/gm_construct.json]
 
-The results go to runs/NAME: one PNG per stop, times.json, specter.log and DXVK's log. --stock takes Specter's files out
-first, so the same tour shows the plain game. Ray Reconstruction is there where SPECTER_DLSS_SDK names NVIDIA's DLSS SDK. Source keeps its video settings in the registry, shared by every copy of
-the game, so they are saved before the run and put back after it.
+The results go to runs/NAME: one PNG per stop, times.json, specter.log and DXVK's log. The game runs behind the windows in
+use, at full speed, and leaves the keyboard and the mouse to them (aside.py); --front shows it instead. --stock takes
+Specter's files out first, so the same tour shows the plain game. Ray Reconstruction is there where SPECTER_DLSS_SDK
+names NVIDIA's DLSS SDK. Source keeps its video settings in the registry, shared by every copy of the game, so they are
+saved before the run and put back after it.
 """
 import argparse
 import atexit
@@ -17,6 +19,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+import aside
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GAME = ROOT / "testbed" / "GarrysMod"
@@ -59,6 +63,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("name")
     ap.add_argument("--stock", action="store_true")
+    ap.add_argument("--front", action="store_true")
     ap.add_argument("--map", default="gm_construct")
     ap.add_argument("--stops")
     ap.add_argument("--size", default="1366x768")
@@ -103,10 +108,10 @@ def main():
     atexit.register(subprocess.run, ["reg", "import", str(saved)], capture_output=True)
     command = [str(GAME / "gmod_win64.exe"), "-game", "garrysmod", "-insecure", "-noworkshop", "-novid", "-condebug",
                "-windowed", "-noborder", "-w", width, "-h", height, "+volume", "0", "+fps_max", "0", "+mat_vsync", "0",
-               "+engine_no_focus_sleep", "0", "+cl_showhints", "0", "+sv_cheats", "1", "+maxplayers", "1", *args.extra, "+map", args.map]
+               *aside.ARGUMENTS, "+cl_showhints", "0", "+sv_cheats", "1", "+maxplayers", "1", *args.extra, "+map", args.map]
     start = time.time()
     log = GAME / LOGS[0]
-    game = subprocess.Popen(command, cwd=GAME, env={**os.environ, "SPECTER_TIMES": "1"})
+    game = (subprocess.Popen if args.front else aside.start)(command, cwd=GAME, env={**os.environ, "SPECTER_TIMES": "1"})
     done = data / "out" / "done.txt"
     verdict = "timeout"
     while time.time() - start < args.timeout:
@@ -138,8 +143,7 @@ def main():
     if (out / "times.json").exists():
         card = {} if args.stock else parts(out, plan["frames"])
         for row in json.loads((out / "times.json").read_text()):
-            away = "  (its window was not in front: not a fair time)" if row.get("away") else ""
-            print(f"  {row['name']:<12} {row['mean_ms']:7.2f} ms mean  {row['slowest_1pct_ms']:7.2f} ms slowest 1%{away}")
+            print(f"  {row['name']:<12} {row['mean_ms']:7.2f} ms mean  {row['slowest_1pct_ms']:7.2f} ms slowest 1%")
             if of := card.get(row["name"]):
                 listed = ", ".join(f"{name} {ms:.2f}" for name, ms in of.items())
                 print(f"  {'':<12} {sum(of.values()):7.2f} ms on the card: {listed}")

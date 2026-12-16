@@ -259,9 +259,11 @@ struct Seen
 };
 
 // For Seen, where it is for later: it is seen as sharply as in a mirror, and what a whole patch remembers will not do.
-static const uint LATER_SHARP = 64;
-// And: what its patch remembers is counted already, and what moving lamps bring is not.
-static const uint LATER_MOVING = 32;
+static const uint LATER_SHARP = 4;
+// And: what its patch remembers is counted already, and what moving lamps bring is not, nor what it mirrors of others.
+static const uint LATER_MOVING = 8;
+// Then, from this bit on, in how many of 15 cases to look for what it mirrors.
+static const uint LATER_GLANCES = 4;
 // For Seen, in what mirrors: it is seen in a mirror itself
 static const uint SEEN_TURNED = 128;
 

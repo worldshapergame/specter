@@ -157,7 +157,7 @@ if SERVER then
 end
 
 local out = "specter/out/"
-local stop, frame, times, ticks, last, results, away = 0, 0, {}, {}, 0, {}, false
+local stop, frame, times, ticks, last, results = 0, 0, {}, {}, 0, {}
 local origin, angles
 local thrown = {}
 
@@ -273,12 +273,10 @@ hook.Add("PostRender", "specter_tour", function()
         end
     end
     if frame == plan.settle then
-        times, ticks, away = {}, {}, false
+        times, ticks = {}, {}
     elseif frame > plan.settle and frame <= plan.settle + plan.frames then
         times[#times + 1] = (now - last) * 1000
         ticks[#ticks + 1] = engine.TickCount()
-        -- The game slows down while another window has the keyboard
-        away = away or not system.HasFocus()
     elseif frame == plan.settle + plan.frames + 1 then
         local s = plan.stops[stop]
         local sum = 0
@@ -289,7 +287,7 @@ hook.Add("PostRender", "specter_tour", function()
         for i = #times - count + 1, #times do slow = slow + times[i] end
         -- (the engine makes dark places brighter and bright ones darker by this much)
         local exposure = render.GetToneMappingScaleLinear().x
-        results[#results + 1] = { name = s.name, mean_ms = sum / #times, slowest_1pct_ms = slow / count, away = away, exposure = exposure, hdr = render.GetHDREnabled() }
+        results[#results + 1] = { name = s.name, mean_ms = sum / #times, slowest_1pct_ms = slow / count, exposure = exposure, hdr = render.GetHDREnabled() }
         file.Write(out .. s.name .. ".png", render.Capture({
             format = "png", x = 0, y = 0, w = ScrW(), h = ScrH(), alpha = false,
         }))
@@ -307,6 +305,7 @@ hook.Add("PostRender", "specter_tour", function()
 end)
 
 hook.Add("InitPostEntity", "specter_tour", function()
+    gui.EnableScreenClicker(true) -- (leaves the mouse to whoever works beside it)
     file.CreateDir("specter/out")
     for _, command in ipairs(plan.console or {}) do LocalPlayer():ConCommand(command) end
     -- (NVIDIA's driver tries other versions of each new shader in the first seconds, and is slow then: `wait` is to be
