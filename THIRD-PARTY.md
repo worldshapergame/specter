@@ -8,6 +8,8 @@
 | [bytemuck](https://github.com/Lokathor/bytemuck), [memmap2](https://github.com/RazrFalcon/memmap2-rs), [lzma-rs](https://github.com/gendx/lzma-rs), [png](https://github.com/image-rs/image-png) | Reading and writing files | MIT, some also Apache-2.0 or Zlib |
 | [Slang](https://github.com/shader-slang/slang) | Compiles the kernels; only at build time | Apache-2.0 with LLVM exception |
 | [windows-rs](https://github.com/microsoft/windows-rs) | Windows from Rust | MIT or Apache-2.0 |
+| [Inter](https://github.com/rsms/inter) 4.1, Regular and SemiBold, cut down to Latin in `crates/specter-ui/fonts` | The menu's letters | SIL Open Font License 1.1, in `crates/specter-ui/fonts/OFL.txt` |
+| [fontdue](https://github.com/mooman219/fontdue) | Draws the menu's letters | MIT, Apache-2.0 or Zlib |
 | [CIE](https://cie.co.at/data-tables) tables of how eyes see colour, and of daylight, in `data/spectral` | The eight wavelengths and their colours; read by `tools/spectral` and a test, not by what is installed | CC BY-SA 4.0, for those tables only |
 | [refractiveindex.info](https://refractiveindex.info) database | What six bare metals give back of each wavelength, worked out by `tools/spectral/metals.py` | CC0 |
 | [ambientCG](https://ambientcg.com) and [Poly Haven](https://polyhaven.com) scans | What `tools/matter` learns materials from; fetched by whoever trains it, not in this repository | CC0 |

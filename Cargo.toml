@@ -16,6 +16,7 @@ specter-vk = { path = "crates/specter-vk" }
 specter-vendor = { path = "crates/specter-vendor" }
 specter-render = { path = "crates/specter-render" }
 specter-settings = { path = "crates/specter-settings" }
+specter-ui = { path = "crates/specter-ui" }
 game-gmod = { path = "crates/game-gmod" }
 
 [profile.release]

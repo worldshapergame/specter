@@ -100,10 +100,28 @@ impl Knob {
     }
 }
 
-/// A number as short as it can be said.
+/// A number as short as it can be said, to four figures: as a decimal from 0.0001 to below a million, else with
+/// its power of ten.
 pub fn short(number: f32) -> String {
-    let text = format!("{number}");
-    if text.len() <= 8 { text } else { format!("{number:.4e}") }
+    if number == 0.0 || !number.is_finite() {
+        return format!("{number}");
+    }
+    let power = number.abs().log10().floor() as i32;
+    let trim = |text: String| {
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            text
+        }
+    };
+    if (-4..6).contains(&power) {
+        let places = (3 - power).max(0) as usize;
+        trim(format!("{number:.places$}"))
+    } else {
+        let text = format!("{number:.3e}");
+        let (figures, power) = text.split_once('e').unwrap_or((&text, "0"));
+        format!("{}e{power}", trim(figures.to_owned()))
+    }
 }
 
 const OFF: Option<&str> = Some("off");
@@ -363,6 +381,24 @@ mod tests {
                     knob.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn numbers_said_short() {
+        for (number, said) in [
+            (2.0 / 3.0, "0.6667"),
+            (0.75, "0.75"),
+            (1.15, "1.15"),
+            (3.0, "3"),
+            (1500.0, "1500"),
+            (123456.0, "123456"),
+            (1e-6, "1e-6"),
+            (2.5e7, "2.5e7"),
+            (-0.125, "-0.125"),
+            (0.0, "0"),
+        ] {
+            assert_eq!(short(number), said);
         }
     }
 

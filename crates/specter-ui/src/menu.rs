@@ -1,0 +1,1124 @@
+//! The menu itself: what it shows, where, and what pressing on it does. It is drawn anew only when something on it
+//! changed, and the frame times ten times a second; the cursor is drawn on the card, so moving it costs nothing here.
+//!
+//! How it looks and behaves follows WorldShaper's interface rules (docs/contracts/ui.md there): every mark is the
+//! opposing ink at a coverage of a small fixed vocabulary, sections start folded and fold again when the menu opens
+//! again, a press springs back over 0.34 s, the caret breathes once a second, the help of what is pointed at shows
+//! after the pointer rests a third of a second, and a refusal is said in red for 2.5 s while the value stays as it was.
+
+use crate::canvas::{Canvas, Mark};
+use crate::input::Event;
+use crate::text::{Fonts, Style};
+use crate::times::{self, Times};
+use specter_settings::{self as settings, Effect, KNOBS, Kind, Knob, Values, knobs::short};
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+const REST: Duration = Duration::from_millis(330);
+const SAID_FOR: Duration = Duration::from_millis(2500);
+const SPRING: Duration = Duration::from_millis(340);
+const DOUBLE: Duration = Duration::from_millis(450);
+const TIMES_EVERY: Duration = Duration::from_millis(100);
+
+// How much the ink covers, for each kind of mark
+const HOVER: f32 = 0.07;
+const HELD: f32 = 0.16;
+const SELECTED: f32 = 0.20;
+const PANEL_EDGE: f32 = 0.45;
+const TRACK: f32 = 0.10;
+const FILL: f32 = 0.34;
+const HANDLE: f32 = 0.95;
+const TOGGLE_TRACK: f32 = 0.12;
+const TOGGLE_EDGE: f32 = 0.35;
+const QUIET: f32 = 0.55;
+const DISABLED: f32 = 0.35;
+const DIVIDER: f32 = 0.22;
+const HEADER: f32 = 0.10;
+const THUMB: f32 = 0.30;
+
+/// The section whose knobs are always shown, above the presets.
+const ALWAYS: &str = "Specter";
+
+/// What a place on the menu does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hit {
+    Section(&'static str),
+    /// A knob's row: a toggle switches, a choice goes to the next one.
+    Knob(&'static str),
+    /// A number's track, to drag.
+    Slider(&'static str),
+    /// A value's text, to type.
+    Value(&'static str),
+    Preset(String),
+    /// Deletes the preset.
+    Forget(String),
+    /// Everything back as if never set.
+    Usual,
+    SaveAs,
+}
+
+struct Spot {
+    area: [f32; 4],
+    hit: Hit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Typed {
+    Knob(&'static str),
+    Preset,
+}
+
+struct Edit {
+    what: Typed,
+    text: String,
+    /// In letters.
+    caret: usize,
+    /// Since the last key: the caret shows whole then.
+    since: Instant,
+}
+
+/// Something the menu says for a while at its foot.
+struct Said {
+    text: String,
+    refused: bool,
+    when: Instant,
+}
+
+pub struct Ui {
+    pub canvas: Canvas,
+    fonts: Fonts,
+    screen: (u32, u32),
+    scale: f32,
+    pointer: (f32, f32),
+    /// Where the pointer last came to rest.
+    rest: ((f32, f32), Instant),
+    spots: Vec<Spot>,
+    hover: Option<Hit>,
+    held: Option<Hit>,
+    dragging: Option<&'static Knob>,
+    last_click: Option<(Hit, Instant)>,
+    unfolded: BTreeSet<&'static str>,
+    scroll: f32,
+    /// How tall what scrolls is, and how tall the room for it.
+    content: (f32, f32),
+    editing: Option<Edit>,
+    said: Option<Said>,
+    preset: Option<String>,
+    presets: Vec<String>,
+    values: Values,
+    generation: u64,
+    /// When toggles were switched, for their spring.
+    switched: HashMap<&'static str, Instant>,
+    dirty: bool,
+    moving: bool,
+    help_shown: bool,
+    times_drawn: Instant,
+    /// The spots are being made anew.
+    full: bool,
+}
+
+/// Where a value lies on a slider, 0 to 1.
+pub fn place(value: f32, (low, high): (f32, f32), log: bool) -> f32 {
+    let place =
+        if log { (value / low).ln() / (high / low).ln() } else { (value - low) / (high - low) };
+    if place.is_nan() { 0.0 } else { place.clamp(0.0, 1.0) }
+}
+
+/// The value at a place on a slider, to three figures.
+pub fn value_at(place: f32, (low, high): (f32, f32), log: bool) -> f32 {
+    let value = if log { low * (high / low).powf(place) } else { low + (high - low) * place };
+    if value == 0.0 {
+        return 0.0;
+    }
+    let figures = 10f32.powi(2 - value.abs().log10().floor() as i32);
+    (value * figures).round() / figures
+}
+
+fn spring(since: Duration) -> f32 {
+    let x = (since.as_secs_f32() / SPRING.as_secs_f32()).min(1.0) - 1.0;
+    let back = 1.70158;
+    1.0 + (back + 1.0) * x * x * x + back * x * x
+}
+
+fn sections() -> Vec<&'static str> {
+    let mut all: Vec<&'static str> = Vec::new();
+    for knob in KNOBS {
+        if knob.section != ALWAYS && !all.contains(&knob.section) {
+            all.push(knob.section);
+        }
+    }
+    all
+}
+
+impl Ui {
+    pub fn new(screen: (u32, u32)) -> Result<Self, String> {
+        let now = Instant::now();
+        let mut ui = Ui {
+            canvas: Canvas::new(1, 1),
+            fonts: Fonts::new()?,
+            screen: (0, 0),
+            scale: 1.0,
+            pointer: (0.0, 0.0),
+            rest: ((0.0, 0.0), now),
+            spots: Vec::new(),
+            hover: None,
+            held: None,
+            dragging: None,
+            last_click: None,
+            unfolded: BTreeSet::new(),
+            scroll: 0.0,
+            content: (0.0, 0.0),
+            editing: None,
+            said: None,
+            preset: None,
+            presets: Vec::new(),
+            values: Values::default(),
+            generation: u64::MAX,
+            switched: HashMap::new(),
+            dirty: true,
+            moving: false,
+            help_shown: false,
+            times_drawn: now,
+            full: false,
+        };
+        ui.fit(screen);
+        Ok(ui)
+    }
+
+    /// The panel on the screen: left, top, width, height.
+    pub fn panel(&self) -> [u32; 4] {
+        let (width, height) = self.screen;
+        let s = self.scale;
+        let wide = (width as f32 * 0.28).clamp(340.0 * s, 460.0 * s).min(width as f32 - 24.0 * s);
+        let margin = (12.0 * s).round();
+        [
+            margin as u32,
+            margin as u32,
+            wide.round().max(64.0) as u32,
+            (height as f32 - 2.0 * margin).max(64.0) as u32,
+        ]
+    }
+
+    pub fn pointer(&self) -> (f32, f32) {
+        self.pointer
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn typing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    fn fit(&mut self, screen: (u32, u32)) {
+        if screen == self.screen {
+            return;
+        }
+        self.screen = screen;
+        self.scale = (screen.1 as f32 / 768.0).clamp(0.75, 3.0);
+        let [_, _, width, height] = self.panel();
+        self.canvas = Canvas::new(width, height);
+        self.pointer = (width as f32 * 0.5, height as f32 * 0.3);
+        self.dirty = true;
+    }
+
+    /// Puts the pointer at this place on the panel, as a test's script asks.
+    pub fn place_pointer(&mut self, (x, y): (f32, f32), now: Instant) {
+        let [_, _, width, height] = self.panel();
+        self.pointer = (x.clamp(0.0, width as f32 - 1.0), y.clamp(0.0, height as f32 - 1.0));
+        self.rest = (self.pointer, now);
+        if let Some(knob) = self.dragging {
+            self.drag(knob, now);
+        }
+        self.point();
+        self.dirty = true;
+    }
+
+    /// Puts the pointer on a knob's row, a section's head or a preset, by name, as last drawn; `NAME value` and
+    /// `NAME slider` on those of a knob, `save as` and `usual` on those chips.
+    pub fn point_at(&mut self, name: &str, now: Instant) -> bool {
+        let (name, part) = match name.rsplit_once(' ') {
+            Some((name, part)) if ["value", "slider", "as"].contains(&part) => (name, part),
+            _ => (name, ""),
+        };
+        let found = self.spots.iter().find(|spot| match (&spot.hit, part) {
+            (Hit::Knob(knob) | Hit::Section(knob), "") => *knob == name,
+            (Hit::Value(knob), "value") | (Hit::Slider(knob), "slider") => *knob == name,
+            (Hit::Preset(preset), "") => preset == name,
+            (Hit::SaveAs, "as") => name == "save",
+            (Hit::Usual, "") => name == "usual",
+            _ => false,
+        });
+        let Some(area) = found.map(|spot| spot.area) else { return false };
+        let x =
+            if part.is_empty() { area[0] + 40.0 * self.scale } else { (area[0] + area[2]) * 0.5 };
+        self.place_pointer((x.min(area[2] - 1.0), (area[1] + area[3]) * 0.5), now);
+        true
+    }
+
+    /// Opens a section, as a test's script asks.
+    pub fn unfold(&mut self, name: &str) {
+        if let Some(section) = sections().into_iter().find(|section| *section == name) {
+            self.unfolded.insert(section);
+            self.dirty = true;
+        }
+    }
+
+    /// The menu was opened: it starts as it was first seen.
+    pub fn opened(&mut self, now: Instant) {
+        self.unfolded.clear();
+        self.scroll = 0.0;
+        self.editing = None;
+        self.dragging = None;
+        self.held = None;
+        // (what was said is about the time before)
+        self.said = None;
+        self.presets = settings::preset_names();
+        self.rest = (self.pointer, now);
+        self.dirty = true;
+    }
+
+    fn say(&mut self, text: impl Into<String>, refused: bool, now: Instant) {
+        self.said = Some(Said { text: text.into(), refused, when: now });
+        self.dirty = true;
+    }
+
+    fn value(&self, knob: &Knob) -> Option<String> {
+        if settings::locked(knob.name) {
+            std::env::var(knob.name).ok()
+        } else {
+            self.values.0.get(knob.name).cloned()
+        }
+    }
+
+    fn set(&mut self, knob: &'static Knob, value: Option<&str>, now: Instant) -> bool {
+        match settings::set(knob.name, value) {
+            Ok(()) => {
+                self.values = settings::values();
+                self.dirty = true;
+                let later = match knob.effect {
+                    Effect::Now => None,
+                    Effect::NextMap => Some("on the next map"),
+                    Effect::Restart => Some("when the game starts again"),
+                };
+                if let Some(later) = later {
+                    self.say(format!("{} changes {later}", knob.label), false, now);
+                }
+                true
+            }
+            Err(settings::Refusal(why)) => {
+                self.say(why, true, now);
+                false
+            }
+        }
+    }
+
+    /// Takes one thing that happened. False: it asks the menu to close.
+    pub fn take(&mut self, event: Event, now: Instant) -> bool {
+        match event {
+            Event::Toggle => {}
+            Event::Move(dx, dy) => {
+                let [_, _, width, height] = self.panel();
+                self.pointer.0 = (self.pointer.0 + dx as f32).clamp(0.0, width as f32 - 1.0);
+                self.pointer.1 = (self.pointer.1 + dy as f32).clamp(0.0, height as f32 - 1.0);
+                let (x, y) = self.rest.0;
+                if (self.pointer.0 - x).hypot(self.pointer.1 - y) > 3.0 {
+                    self.rest = (self.pointer, now);
+                    if self.help_shown {
+                        self.dirty = true;
+                    }
+                }
+                if let Some(knob) = self.dragging {
+                    self.drag(knob, now);
+                }
+                self.point();
+            }
+            Event::Button(0, true) => {
+                self.point();
+                self.held = self.hover.clone();
+                let double = matches!(&self.last_click, Some((hit, when))
+                    if Some(hit) == self.hover.as_ref() && now.duration_since(*when) < DOUBLE);
+                self.last_click = self.hover.clone().map(|hit| (hit, now));
+                if self.editing.is_some() && !matches!(self.hover, Some(Hit::Value(_))) {
+                    self.commit(now);
+                }
+                match self.hover.clone() {
+                    Some(Hit::Slider(name) | Hit::Value(name)) if double => {
+                        self.dragging = None;
+                        self.edit(name, now);
+                    }
+                    Some(Hit::Slider(name)) => {
+                        if let Some(knob) = settings::knob(name).filter(|_| !settings::locked(name))
+                        {
+                            self.dragging = Some(knob);
+                            self.drag(knob, now);
+                        }
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+            Event::Button(0, false) => {
+                let held = self.held.take();
+                self.point();
+                let dragged = self.dragging.take().is_some();
+                if !dragged
+                    && let Some(held) = held
+                    && self.hover.as_ref() == Some(&held)
+                {
+                    self.click(held, now);
+                }
+                self.dirty = true;
+            }
+            Event::Button(1, true) => {
+                self.point();
+                if let Some(Hit::Knob(name) | Hit::Slider(name) | Hit::Value(name)) = self.hover
+                    && let Some(knob) = settings::knob(name).filter(|_| !settings::locked(name))
+                {
+                    self.editing = None;
+                    if self.set(knob, None, now) {
+                        self.say(format!("{} as usual", knob.label), false, now);
+                    }
+                }
+            }
+            Event::Button(..) => {}
+            Event::Wheel(notches) => {
+                self.scroll -= notches * 60.0 * self.scale;
+                self.clamp_scroll();
+                self.dirty = true;
+            }
+            Event::Key(key, letter) => return self.key(key, letter, now),
+        }
+        true
+    }
+
+    fn clamp_scroll(&mut self) {
+        let (content, room) = self.content;
+        self.scroll = self.scroll.clamp(0.0, (content - room).max(0.0));
+    }
+
+    /// What is under the pointer, by the spots of the last drawing.
+    fn point(&mut self) {
+        let (x, y) = self.pointer;
+        let hit = self
+            .spots
+            .iter()
+            .rev()
+            .find(|spot| {
+                (spot.area[0]..spot.area[2]).contains(&x)
+                    && (spot.area[1]..spot.area[3]).contains(&y)
+            })
+            .map(|spot| spot.hit.clone());
+        if hit != self.hover {
+            self.hover = hit;
+            self.dirty = true;
+        }
+    }
+
+    fn drag(&mut self, knob: &'static Knob, now: Instant) {
+        let Kind::Number { slider, log, .. } = knob.kind else { return };
+        let Some(track) = self.spots.iter().find(|spot| spot.hit == Hit::Slider(knob.name)) else {
+            return;
+        };
+        let inset = 6.0 * self.scale;
+        let (left, right) = (track.area[0] + inset, track.area[2] - inset);
+        let at = ((self.pointer.0 - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
+        let value = short(value_at(at, slider, log));
+        if self.value(knob).as_deref() != Some(&value) {
+            self.set(knob, Some(&value), now);
+        }
+    }
+
+    fn click(&mut self, hit: Hit, now: Instant) {
+        match hit {
+            Hit::Section(name) => {
+                if !self.unfolded.remove(name) {
+                    self.unfolded.insert(name);
+                }
+            }
+            Hit::Knob(name) | Hit::Value(name) => {
+                let Some(knob) = settings::knob(name).filter(|_| !settings::locked(name)) else {
+                    return;
+                };
+                let value = self.value(knob);
+                match knob.kind {
+                    Kind::Toggle { on, off } => {
+                        let to = if knob.is_on(value.as_deref()) { off } else { on };
+                        self.switched.insert(name, now);
+                        self.set(knob, to, now);
+                    }
+                    Kind::Choice(choices) => {
+                        let at = choices
+                            .iter()
+                            .position(|(word, _)| word.as_deref() == value.as_deref());
+                        let next = choices[at.map_or(0, |at| (at + 1) % choices.len())].0;
+                        self.set(knob, next, now);
+                    }
+                    Kind::Text => self.edit(name, now),
+                    Kind::Number { .. } => {}
+                }
+            }
+            Hit::Slider(_) => {}
+            Hit::Preset(name) => match settings::load_preset(&name) {
+                Ok(()) => {
+                    self.values = settings::values();
+                    self.say(format!("Preset {name}"), false, now);
+                    self.preset = Some(name);
+                }
+                Err(error) => self.say(error, true, now),
+            },
+            Hit::Forget(name) => match settings::delete_preset(&name) {
+                Ok(()) => {
+                    self.presets = settings::preset_names();
+                    if self.preset.as_ref() == Some(&name) {
+                        self.preset = None;
+                    }
+                    self.say(format!("Preset {name} deleted"), false, now);
+                }
+                Err(error) => self.say(error, true, now),
+            },
+            Hit::Usual => {
+                settings::usual();
+                self.values = settings::values();
+                self.preset = None;
+                self.say("Everything as usual", false, now);
+            }
+            Hit::SaveAs => {
+                self.editing =
+                    Some(Edit { what: Typed::Preset, text: String::new(), caret: 0, since: now });
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn edit(&mut self, name: &'static str, now: Instant) {
+        let Some(knob) = settings::knob(name).filter(|_| !settings::locked(name)) else { return };
+        let text = self.value(knob).unwrap_or_default();
+        let caret = text.chars().count();
+        self.editing = Some(Edit { what: Typed::Knob(name), text, caret, since: now });
+        self.dirty = true;
+    }
+
+    /// What was typed is taken, or refused and the value stays as it was.
+    fn commit(&mut self, now: Instant) {
+        let Some(edit) = self.editing.take() else { return };
+        self.dirty = true;
+        match edit.what {
+            Typed::Knob(name) => {
+                let Some(knob) = settings::knob(name) else { return };
+                let text = edit.text.trim();
+                let value = (!text.is_empty()).then_some(text);
+                if value != self.value(knob).as_deref() {
+                    self.set(knob, value, now);
+                }
+            }
+            Typed::Preset => match settings::save_preset(&edit.text) {
+                Ok(()) => {
+                    let name = settings::preset_name(&edit.text).unwrap_or(edit.text);
+                    self.presets = settings::preset_names();
+                    self.say(format!("Preset {name} kept"), false, now);
+                    self.preset = Some(name);
+                }
+                Err(error) => self.say(error, true, now),
+            },
+        }
+    }
+
+    fn key(&mut self, key: u16, letter: Option<char>, now: Instant) -> bool {
+        const BACK: u16 = 0x08;
+        const ENTER: u16 = 0x0D;
+        const ESCAPE: u16 = 0x1B;
+        const END: u16 = 0x23;
+        const HOME: u16 = 0x24;
+        const LEFT: u16 = 0x25;
+        const RIGHT: u16 = 0x27;
+        const DELETE: u16 = 0x2E;
+        let Some(edit) = &mut self.editing else {
+            return key != ESCAPE;
+        };
+        self.dirty = true;
+        edit.since = now;
+        let at = |text: &str, caret: usize| {
+            text.char_indices().nth(caret).map_or(text.len(), |(at, _)| at)
+        };
+        match key {
+            ENTER => self.commit(now),
+            ESCAPE => self.editing = None,
+            BACK if edit.caret > 0 => {
+                edit.caret -= 1;
+                let from = at(&edit.text, edit.caret);
+                edit.text.remove(from);
+            }
+            DELETE if edit.caret < edit.text.chars().count() => {
+                let from = at(&edit.text, edit.caret);
+                edit.text.remove(from);
+            }
+            LEFT => edit.caret = edit.caret.saturating_sub(1),
+            RIGHT => edit.caret = (edit.caret + 1).min(edit.text.chars().count()),
+            HOME => edit.caret = 0,
+            END => edit.caret = edit.text.chars().count(),
+            _ => {
+                if let Some(letter) = letter.filter(|_| edit.text.len() < 200) {
+                    let from = at(&edit.text, edit.caret);
+                    edit.text.insert(from, letter);
+                    edit.caret += 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// One frame of the open menu: the rows of its picture drawn anew, from the first, if any were.
+    pub fn frame(
+        &mut self,
+        now: Instant,
+        screen: (u32, u32),
+        times: &Times,
+        parts: &[(&'static str, f32)],
+        own: f32,
+    ) -> Option<(u32, u32)> {
+        self.fit(screen);
+        let generation = settings::generation();
+        if generation != self.generation {
+            self.generation = generation;
+            self.values = settings::values();
+            self.dirty = true;
+        }
+        if self.said.as_ref().is_some_and(|said| now.duration_since(said.when) > SAID_FOR) {
+            self.said = None;
+            self.dirty = true;
+        }
+        let resting = now.duration_since(self.rest.1) >= REST;
+        let shows = self.said.is_none() && resting && self.help().is_some();
+        if shows != self.help_shown {
+            self.dirty = true;
+        }
+        if self.moving || self.editing.is_some() {
+            self.dirty = true;
+        }
+        if self.dirty {
+            self.dirty = false;
+            self.full = true;
+            self.spots.clear();
+            self.paint(now, (0, self.canvas.height), times, parts, own);
+            self.full = false;
+            self.times_drawn = now;
+            let before = self.hover.clone();
+            self.point();
+            self.dirty |= self.hover != before;
+        } else if now.duration_since(self.times_drawn) >= TIMES_EVERY {
+            self.times_drawn = now;
+            let band = self.times_band();
+            self.paint(now, band, times, parts, own);
+        }
+        self.canvas.take_dirty()
+    }
+
+    fn times_band(&self) -> (u32, u32) {
+        let s = self.scale;
+        ((38.0 * s).floor() as u32, (114.0 * s).ceil() as u32)
+    }
+
+    fn spot(&mut self, area: [f32; 4], hit: Hit) {
+        if self.full && self.canvas.visible(area) {
+            let clipped = self.canvas.clip(area);
+            self.canvas.unclip(clipped);
+            // (only the part that can be seen can be pressed)
+            let seen = [
+                area[0].max(clipped[0]),
+                area[1].max(clipped[1]),
+                area[2].min(clipped[2]),
+                area[3].min(clipped[3]),
+            ];
+            self.spots.push(Spot { area: seen, hit });
+        }
+    }
+
+    fn write(&mut self, text: &str, at: (f32, f32), style: Style, amount: f32) -> f32 {
+        self.fonts.draw(&mut self.canvas, text, at, style, Mark::Ink, amount)
+    }
+
+    fn write_right(&mut self, text: &str, right: f32, y: f32, style: Style, amount: f32) -> f32 {
+        let wide = self.fonts.width(text, style);
+        self.write(text, (right - wide, y), style, amount)
+    }
+
+    fn paint(
+        &mut self,
+        now: Instant,
+        band: (u32, u32),
+        times: &Times,
+        parts: &[(&'static str, f32)],
+        own: f32,
+    ) {
+        self.canvas.begin(band.0, band.1);
+        if self.full {
+            self.moving = false;
+        }
+        let s = self.scale;
+        let (width, height) = (self.canvas.width as f32, self.canvas.height as f32);
+        let pad = 14.0 * s;
+        let cut = 10.0 * s;
+        let small = Style::new(11.5 * s);
+        self.canvas.cut_rect([0.0, 0.0, width, height], cut, Mark::Glass, 1.0);
+        self.canvas.cut_edge([0.0, 0.0, width, height], cut, 1.0, Mark::Rim, PANEL_EDGE);
+        // The head
+        self.write("Specter", (pad, 25.0 * s), Style::new(15.0 * s).bold(), 1.0);
+        self.write_right("numpad 8 closes", width - pad, 25.0 * s, small, QUIET);
+        self.paint_times(times, parts, own, pad);
+        let divider = |canvas: &mut Canvas, y: f32| {
+            canvas.rect([pad, y, width - pad, y + 1.0], Mark::Ink, DIVIDER);
+        };
+        divider(&mut self.canvas, (114.0 * s).round());
+        // What scrolls
+        let foot = height - 58.0 * s;
+        let top = 118.0 * s;
+        self.content.1 = foot - top;
+        self.clamp_scroll();
+        let outer = self.canvas.clip([0.0, top, width, foot]);
+        let mut y = top - self.scroll;
+        for knob in KNOBS.iter().filter(|knob| knob.section == ALWAYS) {
+            y = self.paint_knob(knob, y, pad, now);
+        }
+        y = self.paint_presets(y + 6.0 * s, pad, now);
+        for section in sections() {
+            y = self.paint_section(section, y, pad, now);
+        }
+        let content = y + 8.0 * s - (top - self.scroll);
+        self.canvas.unclip(outer);
+        if content != self.content.0 {
+            self.content.0 = content;
+            self.clamp_scroll();
+            // (the thumb and the fades were drawn for the length before)
+            self.dirty = true;
+        }
+        let (content, room) = self.content;
+        // What goes on past an edge fades into it
+        let soft = 14.0 * s;
+        let words = [Mark::Ink, Mark::Stated];
+        if self.scroll > 0.5 {
+            self.canvas.fade(top + soft, top, &words);
+        }
+        if content - self.scroll > room + 0.5 {
+            self.canvas.fade(foot - soft, foot, &words);
+        }
+        if content > room {
+            let tall = (room * room / content).max(24.0 * s);
+            let from = top + (room - tall) * self.scroll / (content - room);
+            self.canvas.rect(
+                [width - 6.0 * s, from, width - 3.0 * s, from + tall],
+                Mark::Ink,
+                THUMB,
+            );
+        }
+        // The foot: what was said, else the help of what is pointed at, else how the menu works
+        divider(&mut self.canvas, foot.round());
+        self.help_shown = false;
+        let help = if let Some(said) = &self.said {
+            Some((said.text.clone(), said.refused))
+        } else if now.duration_since(self.rest.1) >= REST
+            && let Some(help) = self.help()
+        {
+            self.help_shown = true;
+            Some((help, false))
+        } else {
+            None
+        };
+        let (text, refused) = help.unwrap_or_else(|| {
+            (
+                "Double-click a value to type it. Right-click: back to usual. Esc closes.".into(),
+                false,
+            )
+        });
+        let lines = self.fonts.wrap(&text, small, width - 2.0 * pad);
+        let mark = if refused { Mark::Stated } else { Mark::Ink };
+        for (at, line) in lines.iter().take(3).enumerate() {
+            let y = foot + (18.0 + 15.0 * at as f32) * s;
+            self.fonts.draw(
+                &mut self.canvas,
+                line,
+                (pad, y),
+                small,
+                mark,
+                if refused { 1.0 } else { 0.8 },
+            );
+        }
+    }
+
+    fn help(&self) -> Option<String> {
+        let knob = match self.hover.as_ref()? {
+            Hit::Knob(name) | Hit::Slider(name) | Hit::Value(name) => settings::knob(name)?,
+            Hit::Section(_) => return None,
+            Hit::Preset(name) => {
+                return Some(format!("Loads preset {name}: its values replace all set now."));
+            }
+            Hit::Forget(name) => return Some(format!("Deletes preset {name}.")),
+            Hit::Usual => {
+                return Some("Unsets everything: Specter as it is without the menu.".into());
+            }
+            Hit::SaveAs => return Some("Keeps what is set now under a name you type.".into()),
+        };
+        Some(if settings::locked(knob.name) {
+            format!(
+                "Set by the environment ({}), which wins over the menu. {}",
+                knob.name, knob.help
+            )
+        } else {
+            knob.help.to_owned()
+        })
+    }
+
+    fn paint_times(&mut self, times: &Times, parts: &[(&'static str, f32)], own: f32, pad: f32) {
+        let s = self.scale;
+        let width = self.canvas.width as f32;
+        let number = Style::new(13.0 * s).bold().tabular();
+        let small = Style::new(11.5 * s);
+        let y = 54.0 * s;
+        let mut x = pad;
+        if times.count() > 1 {
+            let mean = times.mean();
+            for (value, label) in [
+                (format!("{mean:.1}"), " ms mean    "),
+                (format!("{:.1}", times.slowest()), " ms slowest 1%    "),
+                (format!("{:.0}", 1000.0 / mean.max(0.01)), " fps"),
+            ] {
+                x += self.write(&value, (x, y), number, 1.0);
+                x += self.write(label, (x, y), small, QUIET);
+            }
+        } else {
+            self.write("Counting frames…", (x, y), small, QUIET);
+        }
+        // The last frames, a column each, against the budget of 6.7 ms
+        let (top, bottom) = (61.0 * s, 92.0 * s);
+        let (left, right) = (pad, width - pad);
+        let most = 20.0;
+        let height = |ms: f32| bottom - (ms / most).min(1.0) * (bottom - top);
+        let column = (right - left) / times::DRAWN as f32;
+        let recent: Vec<f32> = times.recent().collect();
+        let start = right - column * recent.len() as f32;
+        for (at, ms) in recent.iter().enumerate() {
+            let x = start + column * at as f32;
+            let amount = if *ms > 8.3 { QUIET } else { FILL };
+            self.canvas.rect([x, height(*ms), x + column, bottom], Mark::Ink, amount);
+        }
+        for budget in [6.7, 16.7] {
+            let y = height(budget).round();
+            self.canvas.rect([left, y, right, y + 1.0], Mark::Ink, DIVIDER);
+        }
+        self.canvas.rect([left, bottom, right, bottom + 1.0], Mark::Ink, DIVIDER);
+        let mut line = String::new();
+        if !parts.is_empty() {
+            let all: f32 = parts.iter().map(|(_, ms)| ms).sum();
+            let each: Vec<String> =
+                parts.iter().map(|(name, ms)| format!("{name} {ms:.2}")).collect();
+            line = format!("card {all:.2} ms: {}", each.join(", "));
+        }
+        let menu = format!("menu {own:.3} ms");
+        let room = right - left - self.fonts.width(&menu, small) - 12.0 * s;
+        let line = self.fonts.fit(&line, small, room);
+        let y = 107.0 * s;
+        self.write(&line, (left, y), small, QUIET);
+        self.write_right(&menu, right, y, small, QUIET);
+    }
+
+    fn wash(&mut self, area: [f32; 4], hit: &Hit) {
+        if self.held.as_ref() == Some(hit) && self.hover.as_ref() == Some(hit) {
+            self.canvas.rect(area, Mark::Ink, HELD);
+        } else if self.hover.as_ref() == Some(hit) {
+            self.canvas.rect(area, Mark::Ink, HOVER);
+        }
+    }
+
+    fn paint_presets(&mut self, mut y: f32, pad: f32, now: Instant) -> f32 {
+        let s = self.scale;
+        let width = self.canvas.width as f32;
+        let small = Style::new(11.5 * s);
+        let body = Style::new(12.5 * s);
+        self.write("Presets", (pad, y + 12.0 * s), small, QUIET);
+        y += 20.0 * s;
+        let tall = 24.0 * s;
+        let gap = 6.0 * s;
+        let mut x = pad;
+        let mut chips: Vec<(String, Hit, bool)> = vec![("Usual".into(), Hit::Usual, false)];
+        for name in self.presets.clone() {
+            chips.push((name.clone(), Hit::Preset(name), true));
+        }
+        let typing = self.editing.as_ref().is_some_and(|edit| edit.what == Typed::Preset);
+        chips.push((if typing { String::new() } else { "+ Save as…".into() }, Hit::SaveAs, false));
+        let cross = 14.0 * s;
+        for (label, hit, deletable) in chips {
+            let typed = typing && hit == Hit::SaveAs;
+            let text_wide = if typed {
+                140.0 * s
+            } else {
+                let fitted = self.fonts.fit(&label, body, 160.0 * s);
+                self.fonts.width(&fitted, body)
+            };
+            let wide = text_wide + 18.0 * s + if deletable { cross } else { 0.0 };
+            if x + wide > width - pad && x > pad {
+                x = pad;
+                y += tall + gap;
+            }
+            let area = [x, y, x + wide, y + tall];
+            let chosen = match &hit {
+                Hit::Preset(name) => self.preset.as_ref() == Some(name),
+                Hit::Usual => self.preset.is_none() && self.values.0.is_empty(),
+                _ => false,
+            };
+            if chosen {
+                self.canvas.rect(area, Mark::Ink, SELECTED);
+            }
+            self.wash(area, &hit);
+            self.canvas.cut_edge(area, 4.0 * s, 1.0, Mark::Ink, TOGGLE_EDGE);
+            self.spot(area, hit.clone());
+            let baseline = y + 16.5 * s;
+            if typed {
+                self.paint_field(area, now);
+            } else {
+                let label = self.fonts.fit(&label, body, 160.0 * s);
+                self.write(&label, (x + 9.0 * s, baseline), body, 1.0);
+            }
+            if let (true, Hit::Preset(name)) = (deletable, &hit) {
+                let forget = Hit::Forget(name.clone());
+                let area = [x + wide - cross - 4.0 * s, y, x + wide, y + tall];
+                let amount = if self.hover.as_ref() == Some(&forget) { 1.0 } else { QUIET };
+                self.spot(area, forget);
+                self.write("×", (area[0] + 3.0 * s, baseline), body, amount);
+            }
+            x += wide + gap;
+        }
+        y + tall + 10.0 * s
+    }
+
+    /// The text being typed, in the box it is typed in.
+    fn paint_field(&mut self, area: [f32; 4], now: Instant) {
+        let s = self.scale;
+        let Some(edit) = &self.editing else { return };
+        let (text, caret, since) = (edit.text.clone(), edit.caret, edit.since);
+        let body = Style::new(12.5 * s);
+        self.canvas.rect(area, Mark::Ink, HEADER);
+        let x = area[0] + 6.0 * s;
+        let y = (area[1] + area[3]) * 0.5 + 4.5 * s;
+        let before: String = text.chars().take(caret).collect();
+        let at = x + self.fonts.width(&before, body);
+        // (what is typed past the box's end moves left, so the caret stays in it)
+        let shift = (at - (area[2] - 6.0 * s)).max(0.0);
+        let inner = self.canvas.clip([area[0] + 2.0 * s, area[1], area[2] - 2.0 * s, area[3]]);
+        self.write(&text, (x - shift, y), body, 1.0);
+        let phase = now.duration_since(since).as_secs_f32();
+        let breath = 0.35 + 0.65 * (0.5 + 0.5 * (std::f32::consts::TAU * phase).cos());
+        let caret_x = (at - shift).round();
+        self.canvas.rect([caret_x, y - 11.0 * s, caret_x + 1.0, y + 2.5 * s], Mark::Ink, breath);
+        self.canvas.unclip(inner);
+    }
+
+    fn paint_section(&mut self, section: &'static str, mut y: f32, pad: f32, now: Instant) -> f32 {
+        let s = self.scale;
+        let width = self.canvas.width as f32;
+        let tall = 30.0 * s;
+        let open = self.unfolded.contains(section);
+        let hit = Hit::Section(section);
+        let area = [6.0 * s, y, width - 6.0 * s, y + tall];
+        if open {
+            self.canvas.rect(area, Mark::Ink, HEADER);
+        }
+        self.wash(area, &hit);
+        self.spot(area, hit);
+        let baseline = y + 19.5 * s;
+        let bold = Style::new(13.0 * s).bold();
+        let fold = Style::new(8.0 * s);
+        self.write(if open { "▼" } else { "▶" }, (pad + 1.0 * s, baseline - 1.5 * s), fold, QUIET);
+        self.write(section, (pad + 16.0 * s, baseline), bold, 1.0);
+        let set = KNOBS
+            .iter()
+            .filter(|knob| knob.section == section && self.values.0.contains_key(knob.name))
+            .count();
+        if set > 0 {
+            self.write_right(
+                &format!("{set} set"),
+                width - pad,
+                baseline,
+                Style::new(11.5 * s),
+                QUIET,
+            );
+        }
+        y += tall;
+        if open {
+            y += 2.0 * s;
+            for knob in KNOBS.iter().filter(|knob| knob.section == section) {
+                y = self.paint_knob(knob, y, pad + 16.0 * s, now);
+            }
+            y += 6.0 * s;
+        }
+        y
+    }
+
+    fn paint_knob(&mut self, knob: &'static Knob, y: f32, left: f32, now: Instant) -> f32 {
+        let s = self.scale;
+        let width = self.canvas.width as f32;
+        let right = width - 14.0 * s;
+        let body = Style::new(13.0 * s);
+        let small = Style::new(11.5 * s);
+        let locked = settings::locked(knob.name);
+        let amount = if locked { DISABLED } else { 1.0 };
+        let value = self.value(knob);
+        let set = value.is_some();
+        let tall = match knob.kind {
+            Kind::Number { .. } => 50.0 * s,
+            _ => 30.0 * s,
+        };
+        if !self.canvas.visible([0.0, y, width, y + tall]) {
+            return y + tall;
+        }
+        let row = [6.0 * s, y, width - 6.0 * s, y + tall];
+        let hit = Hit::Knob(knob.name);
+        if !locked {
+            self.wash(row, &hit);
+        }
+        self.spot(row, hit);
+        let baseline = y + 19.5 * s;
+        let mut x = left + self.write(knob.label, (left, baseline), body, amount);
+        let later = match knob.effect {
+            Effect::Now => None,
+            Effect::NextMap => Some("  next map"),
+            Effect::Restart => Some("  restart"),
+        };
+        if let Some(later) = later {
+            x += self.write(later, (x, baseline), small, QUIET * amount);
+        }
+        let room = (right - x - 12.0 * s).max(0.0);
+        let editing = self.editing.as_ref().is_some_and(|edit| edit.what == Typed::Knob(knob.name));
+        let field = |wide: f32| [right - wide, y + 4.0 * s, right, y + 26.0 * s];
+        match knob.kind {
+            Kind::Toggle { .. } => {
+                let on = knob.is_on(value.as_deref());
+                let (track_w, track_h) = (26.0 * s, 12.0 * s);
+                let mid = y + 15.0 * s;
+                let track = [right - track_w, mid - track_h * 0.5, right, mid + track_h * 0.5];
+                let rounding = track_h * 0.5;
+                let inside = (if on { FILL } else { TOGGLE_TRACK }) * amount;
+                self.canvas.cut_rect(track, rounding * 0.6, Mark::Ink, inside);
+                self.canvas.cut_edge(track, rounding * 0.6, 1.0, Mark::Ink, TOGGLE_EDGE * amount);
+                let since = self.switched.get(knob.name).map(|when| now.duration_since(*when));
+                let sprung = since.map_or(1.0, spring);
+                if since.is_some_and(|since| since < SPRING) {
+                    self.moving = true;
+                }
+                let (from, to) = if on { (0.0, 1.0) } else { (1.0, 0.0) };
+                let place = from + (to - from) * sprung;
+                let travel = track_w - track_h;
+                let centre = (track[0] + track_h * 0.5 + travel * place, mid);
+                self.canvas.disc(centre, track_h * 0.5 - 1.5 * s, Mark::Ink, amount);
+            }
+            Kind::Choice(choices) => {
+                let label = choices.iter().find(|(word, _)| *word == value.as_deref()).map_or_else(
+                    || value.clone().unwrap_or_default(),
+                    |(_, label)| (*label).to_owned(),
+                );
+                let shown = self.fonts.fit(&format!("{label}  ›"), body, room);
+                self.write_right(
+                    &shown,
+                    right,
+                    baseline,
+                    body,
+                    if set { amount } else { QUIET * amount },
+                );
+            }
+            Kind::Text => {
+                if editing {
+                    self.paint_field(field(room.clamp(80.0 * s, 220.0 * s)), now);
+                } else {
+                    let shown = value.clone().unwrap_or_else(|| "not set".into());
+                    let shown = self.fonts.fit(&shown, body, room);
+                    let wide = self.write_right(
+                        &shown,
+                        right,
+                        baseline,
+                        body,
+                        if set { amount } else { QUIET * amount },
+                    );
+                    self.spot(
+                        [right - wide - 4.0 * s, y, right + 4.0 * s, y + 30.0 * s],
+                        Hit::Value(knob.name),
+                    );
+                }
+            }
+            Kind::Number { slider, log, unit, unset, .. } => {
+                let number = value.as_deref().and_then(|text| text.parse::<f32>().ok());
+                if editing {
+                    self.paint_field(field(room.clamp(80.0 * s, 140.0 * s)), now);
+                } else {
+                    let shown = match (&value, unset) {
+                        (Some(text), _) => format!("{text} {unit}"),
+                        (None, Some(meaning)) => meaning.to_owned(),
+                        (None, None) => format!("{} {unit}", short(knob.usual)),
+                    };
+                    let shown = self.fonts.fit(&shown, body, room);
+                    let amount = if set { amount } else { QUIET * amount };
+                    let wide = self.write_right(&shown, right, baseline, body, amount);
+                    self.spot(
+                        [right - wide - 4.0 * s, y, right + 4.0 * s, y + 26.0 * s],
+                        Hit::Value(knob.name),
+                    );
+                }
+                // The track, filled up to the value, and its handle
+                let inset = 6.0 * s;
+                let (start, end) = (left, right);
+                let mid = (y + 38.0 * s).round();
+                let at = place(number.unwrap_or(knob.usual), slider, log);
+                let handle = start + inset + (end - start - 2.0 * inset) * at;
+                self.canvas.rect(
+                    [start + inset, mid - 1.0, end - inset, mid + 1.0],
+                    Mark::Ink,
+                    TRACK * amount,
+                );
+                let fill = if set { FILL } else { TRACK * 1.5 };
+                self.canvas.rect(
+                    [start + inset, mid - 1.0, handle, mid + 1.0],
+                    Mark::Ink,
+                    fill * amount,
+                );
+                let grip = (handle - 1.5 * s).round();
+                let handle_amount = if set { HANDLE } else { QUIET };
+                self.canvas.rect(
+                    [grip, mid - 6.0 * s, grip + 3.0 * s, mid + 6.0 * s],
+                    Mark::Ink,
+                    handle_amount * amount,
+                );
+                self.spot([start, y + 28.0 * s, end, y + tall], Hit::Slider(knob.name));
+            }
+        }
+        y + tall
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliders_go_both_ways() {
+        for (range, log) in [((0.33, 1.0), false), ((1e-6, 10.0), true), ((0.1, 30.0), true)] {
+            for step in 0..=20 {
+                let at = step as f32 / 20.0;
+                let value = value_at(at, range, log);
+                assert!((range.0 * 0.99..=range.1 * 1.01).contains(&value), "{value}");
+                assert!((place(value, range, log) - at).abs() < 0.01, "{range:?} {at} {value}");
+            }
+        }
+        // Three figures, not more
+        assert_eq!(value_at(0.5, (0.0, 1.0 / 3.0), false), 0.167);
+        // Past the slider, the handle stays at its end
+        assert_eq!(place(50.0, (0.1, 10.0), true), 1.0);
+        assert_eq!(place(1e-9, (1e-6, 10.0), true), 0.0);
+    }
+
+    #[test]
+    fn springs_settle() {
+        assert!(spring(Duration::ZERO).abs() < 1e-6);
+        assert!((spring(SPRING) - 1.0).abs() < 1e-6);
+        // (it goes past its end once, as a spring does)
+        assert!(spring(SPRING.mul_f32(0.7)) > 1.0);
+    }
+}

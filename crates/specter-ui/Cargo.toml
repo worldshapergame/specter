@@ -1,0 +1,28 @@
+[package]
+name = "specter-ui"
+description = "Specter's menu over the game: every knob, on numpad 8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ash = { workspace = true }
+fontdue = "0.9"
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
+specter-core = { workspace = true }
+specter-render = { workspace = true }
+specter-settings = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+png = "0.18"
+specter-testbed = { path = "../specter-testbed" }

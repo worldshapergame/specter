@@ -21,8 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 // Places in the function tables of Direct3D 9's objects, as Microsoft's d3d9.h orders them
+const DEVICE_GET_CREATION_PARAMETERS: usize = 9;
+const DEVICE_GET_SWAP_CHAIN: usize = 14;
 const DEVICE_GET_BACK_BUFFER: usize = 18;
 const DEVICE_CREATE_RENDER_TARGET: usize = 28;
+const SWAP_CHAIN_GET_PRESENT_PARAMETERS: usize = 9;
 
 // And in DXVK's ID3D9VkInteropDevice
 const GET_SUBMISSION_QUEUE: usize = 4;
@@ -124,6 +127,11 @@ pub struct Live {
     tuned: u64,
     /// Specter's picture is wanted: its menu can switch it off, to compare with the game's own.
     wanted: bool,
+    /// The menu on numpad 8, and the surface it is drawn on with its size.
+    menu: Option<specter_ui::Menu>,
+    menu_surface: Option<(Com, (u32, u32))>,
+    /// The card's times for parts of a frame, as the log last said them.
+    parts: Vec<(&'static str, f32)>,
 }
 
 /// One picture on its way through DXVK's command thread.
@@ -227,6 +235,10 @@ impl Live {
             loader: made.loader,
             ngx: made.abilities.ngx,
         };
+        // SAFETY: the device is live by the caller's word.
+        let window = unsafe { focus_window(device) };
+        let menu =
+            specter_ui::Menu::new(&card, window).map_err(|error| say!("no menu: {error}")).ok();
         let game = adapter();
         let shared = Arc::new(Shared {
             renderer: Mutex::new(None),
@@ -284,6 +296,9 @@ impl Live {
             broken: false,
             tuned: specter_settings::generation(),
             wanted: wanted(),
+            menu,
+            menu_surface: None,
+            parts: Vec::new(),
         };
         live.after_reset();
         // Kept, so that the device cannot go before everything made on it
@@ -302,13 +317,20 @@ impl Live {
 
     /// The references Specter itself keeps the device alive with.
     pub fn references(&self) -> u32 {
-        1 + u32::from(self.surface.is_some()) + self.sky.references() + self.catcher.references()
+        1 + u32::from(self.surface.is_some())
+            + u32::from(self.menu_surface.is_some())
+            + self.sky.references()
+            + self.catcher.references()
     }
 
     /// The device is about to be reset: nothing in its own memory may be left.
     pub fn before_reset(&mut self) {
         if let Some(surface) = self.surface.take() {
             // SAFETY: the surface was made here, and its one reference kept.
+            unsafe { surface.release() };
+        }
+        if let Some((surface, _)) = self.menu_surface.take() {
+            // SAFETY: as above.
             unsafe { surface.release() };
         }
         self.sky.release();
@@ -747,6 +769,8 @@ impl Live {
         if self.target == self.back && !self.down {
             self.put_down();
         }
+        // Over all the game drew, its panels too
+        self.draw_menu();
         if let Some((_, back)) = self.wiped.take() {
             self.starts_over = !back;
         }
@@ -812,11 +836,13 @@ impl Live {
             && let Some((frames, parts)) = self.shared.with(|renderer| renderer.card_times())
             && frames > 0
         {
+            let shown = parts.clone();
             let all: f32 = parts.iter().map(|(_, time)| time).sum();
             let parts: Vec<_> =
                 parts.iter().map(|(name, time)| format!("{name} {time:.3}")).collect();
             let (moving, kept) = self.drew;
             say!("on the card: {all:.3} ms over {frames} frames: {}", parts.join(", "));
+            self.parts = shown;
             say!("things in the last picture: {moving} drawn anew, {kept} kept");
         }
         self.frame += 1;
@@ -847,6 +873,93 @@ impl Live {
         if let Err(what) = self.draw_over(shot, haul) {
             say!("Specter's picture cannot be put into the game's: {what}");
             self.broken = true;
+        }
+    }
+
+    /// The menu, if it is open: what it lies on goes through a surface of its own, so that the back buffer's format
+    /// and samples are DXVK's business.
+    fn draw_menu(&mut self) {
+        let Some(menu) = &mut self.menu else { return };
+        let Some(paint) = menu.present(self.size, &self.parts) else { return };
+        if self.back == 0 {
+            return;
+        }
+        // SAFETY: the device and the back buffer are live.
+        if let Err(what) = unsafe { self.paint_menu(paint) } {
+            say!("the menu cannot be drawn: {what}");
+            self.menu = None;
+        }
+    }
+
+    /// # Safety
+    /// The device and the back buffer are live.
+    unsafe fn paint_menu(&mut self, paint: specter_ui::Paint) -> Result<(), String> {
+        type CreateRenderTarget = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            i32,
+            *mut *mut c_void,
+            *mut *mut c_void,
+        ) -> i32;
+        type Record = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            unsafe extern "system" fn(
+                vk::Image,
+                *const Captured,
+                u32,
+                *mut c_void,
+            ) -> vk::CommandBuffer,
+            *mut c_void,
+        ) -> i32;
+        let check = |result: i32, what: &str| {
+            if result < 0 { Err(format!("{what}: {result:#010x}")) } else { Ok(()) }
+        };
+        let hand_in = dxvk::function("specter_record\0").ok_or("not Specter's DXVK")?;
+        let device = self.device;
+        let (width, height) = paint.size;
+        // SAFETY: by the caller's word; the surface is kept until the next reset or another size, and the job until
+        // DXVK has called the menu with it. The calls below that come back here are let through unseen.
+        unsafe {
+            if self.menu_surface.as_ref().is_some_and(|(_, size)| *size != paint.size)
+                && let Some((old, _)) = self.menu_surface.take()
+            {
+                old.release();
+            }
+            let surface = match &self.menu_surface {
+                Some((surface, _)) => *surface,
+                None => {
+                    let mut made = std::ptr::null_mut();
+                    let create = device.function::<CreateRenderTarget>(DEVICE_CREATE_RENDER_TARGET);
+                    let none = std::ptr::null_mut();
+                    let result =
+                        create(device.0, width, height, A8R8G8B8, 0, 0, 0, &mut made, none);
+                    check(result, "no surface for the menu")?;
+                    self.menu_surface = Some((Com(made), paint.size));
+                    Com(made)
+                }
+            };
+            let whole = [0, 0, width as i32, height as i32];
+            let taken = Stretch { from: Some(paint.take), to: Some(whole), filter: 0 };
+            check(self.stretch(self.back, surface.0 as usize, taken), "no copy for the menu")?;
+            let (from, to) = (paint.from, paint.to);
+            let job = paint.job();
+            let result = std::mem::transmute::<*const c_void, Record>(hand_in)(
+                device.0,
+                surface.0,
+                specter_ui::record,
+                job,
+            );
+            if result < 0 {
+                specter_ui::drop_job(job);
+            }
+            check(result, "DXVK takes no commands for the menu")?;
+            let put = Stretch { from: Some(from), to: Some(to), filter: 0 };
+            check(self.stretch(surface.0 as usize, self.back, put), "no copy back for the menu")
         }
     }
 
@@ -931,9 +1044,73 @@ impl Drop for Live {
         if let Ok(mut renderer) = self.shared.renderer.lock() {
             *renderer = None;
         }
+        // (the menu's own Vulkan objects go while the device is still there)
+        self.menu = None;
         self.before_reset();
         // SAFETY: the reference taken in `new`.
         unsafe { self.device.release() };
+    }
+}
+
+/// The window the game made its device for, its root taken by the menu: the focus window, else the one its first
+/// swap chain shows in (a game may name only that); 0 if neither is known.
+///
+/// # Safety
+/// `device` is a live IDirect3DDevice9.
+unsafe fn focus_window(device: Com) -> isize {
+    // D3DDEVICE_CREATION_PARAMETERS: adapter, device type, focus window, behaviour flags
+    #[repr(C)]
+    struct Creation {
+        adapter: u32,
+        kind: u32,
+        window: *mut c_void,
+        flags: u32,
+    }
+    // D3DPRESENT_PARAMETERS, whole
+    #[repr(C)]
+    #[derive(Default)]
+    struct Presenting {
+        width: u32,
+        height: u32,
+        format: u32,
+        count: u32,
+        samples: u32,
+        quality: u32,
+        swap: u32,
+        window: isize,
+        windowed: i32,
+        depth: i32,
+        depth_format: u32,
+        flags: u32,
+        rate: u32,
+        interval: u32,
+    }
+    type Get = unsafe extern "system" fn(*mut c_void, *mut Creation) -> i32;
+    type GetSwapChain = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    type GetPresenting = unsafe extern "system" fn(*mut c_void, *mut Presenting) -> i32;
+    let mut creation = Creation { adapter: 0, kind: 0, window: std::ptr::null_mut(), flags: 0 };
+    // SAFETY: by the caller's word; called from here, these are let through unseen. The swap chain's reference is
+    // given back at once.
+    unsafe {
+        let result =
+            device.function::<Get>(DEVICE_GET_CREATION_PARAMETERS)(device.0, &mut creation);
+        if result >= 0 && !creation.window.is_null() {
+            return creation.window as isize;
+        }
+        let mut chain = std::ptr::null_mut();
+        if device.function::<GetSwapChain>(DEVICE_GET_SWAP_CHAIN)(device.0, 0, &mut chain) < 0
+            || chain.is_null()
+        {
+            return 0;
+        }
+        let chain = Com(chain);
+        let mut presenting = Presenting::default();
+        let result = chain.function::<GetPresenting>(SWAP_CHAIN_GET_PRESENT_PARAMETERS)(
+            chain.0,
+            &mut presenting,
+        );
+        chain.release();
+        if result < 0 { 0 } else { presenting.window }
     }
 }
 
