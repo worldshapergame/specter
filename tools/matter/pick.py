@@ -9,6 +9,7 @@ for scores only. The seed is fixed, so the same files give the same pick."""
 import json
 import pathlib
 import random
+import re
 import sys
 
 from PIL import Image, ImageDraw
@@ -16,7 +17,7 @@ from PIL import Image, ImageDraw
 LIT = {"lightmappedgeneric", "vertexlitgeneric", "worldvertextransition", "worldtwotextureblend", "lightmappedreflective"}
 # Tools of the map editor, menus and light effects: nothing that stands in a room
 NOT_THINGS = {"editor", "tools", "vgui", "sprites", "particle", "particles", "effects", "debug", "engine", "hud", "trails", "skybox"}
-CELL, ACROSS, DOWN = 244, 6, 5
+CELL, ACROSS, DOWN = 190, 8, 6
 
 
 def rows(folder):
@@ -52,6 +53,12 @@ def textures(folder):
             continue
         found.setdefault(number, []).append(row)
     return found
+
+
+def kin(rows):
+    """The names of the sets that a texture is one of, as wall_03b is one of the walls: those are often nearly the same."""
+    names = (row["base"].split(":", 2)[2].lower() for row in rows)
+    return {re.sub(r"(_?[a-d])?$", "", re.sub(r"\d+", "", name)).rstrip("_-") for name in names}
 
 
 def picture(folder, number, through):
@@ -104,7 +111,10 @@ def main():
     if "--more" in sys.argv:
         # More of them for tuning, behind those there are: the sealed ones stay what they were
         listed = json.loads((out / "picked.json").read_text())
+        # (nor is any of them nearly the same as one of those)
+        shut = set().union(*(kin(found[line["texture"]]) for line in listed if line["sealed"]))
         old, dice = {line["texture"] for line in listed}, random.Random(len(listed))
+        old |= {number for number, used in found.items() if kin(used) & shut}
         count = int(sys.argv[sys.argv.index("--more") + 1]) // len(groups)
         left = {name: [number for number in numbers if number not in old] for name, numbers in groups.items()}
         picked = [(number, name) for name, numbers in left.items() for number in dice.sample(numbers, count)]
