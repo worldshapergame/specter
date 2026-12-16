@@ -297,7 +297,7 @@ struct Sight
             Bands sheen = Bands(1);
             if (frame->view == VIEW_COLOR)
             {
-                shown.color *= gloss.lifts;
+                shown.color = lifted(m, shown.color, gloss.lifts);
                 if (gloss.metal > 0)
                 {
                     float bare = gloss.metal;

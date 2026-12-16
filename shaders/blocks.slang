@@ -54,6 +54,13 @@ public uint2 colors(float3 values[16])
     most = select(together < 0, least, most);
     least = low;
     float3 steps = float3(31, 63, 31);
+    if (all((most - least) * steps < 1))
+    {
+        // Nearly the same everywhere: a third of the way from one end to the other, which says it three times as exactly
+        int3 thirds = int3(round(middle * steps * 3)), near = (thirds + 1) / 3;
+        uint3 a = uint3(near), b = uint3(clamp(near + thirds - near * 3, 0, int3(steps)));
+        return uint2(a.x << 11 | a.y << 5 | a.z | (b.x << 11 | b.y << 5 | b.z) << 16, 0xaaaaaaaa);
+    }
     uint3 a = uint3(round(least * steps)), b = uint3(round(most * steps));
     uint2 all = uint2(a.x << 11 | a.y << 5 | a.z | (b.x << 11 | b.y << 5 | b.z) << 16, 0);
     float3 way = b / steps - a / steps;

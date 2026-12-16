@@ -486,7 +486,8 @@ struct Verdict
     Four likely[4]; // the logarithm of how likely it is each of the kinds
     float16_t metal; // what is added to how likely a place is metal (as what `sigmoid` is taken of)
     float16_t light; // how much light was painted in on average, as a logarithm
-    float16_t unused[2];
+    float16_t brighter; // so many times brighter it is than its texture, which is darker than anything real of its kind
+    float16_t unused;
 };
 
 static const uint KINDS = 16;
@@ -538,6 +539,25 @@ float solidAt(float2 place, uint some)
     return t.Load(int3(min(uint2(place * size), size - 1), level)).a;
 }
 
+// What a texture has in a place, going by `some` of them across it.
+float4 colorsAt(float2 place, uint some)
+{
+    Texture2D<float4> t = textures[job.texture];
+    uint2 size;
+    uint levels;
+    t.GetDimensions(0, size.x, size.y, levels);
+    uint level = min(firstbithigh(max(max(size.x, size.y) / some, 1)), levels - 1);
+    size = max(size >> level, 1);
+    return t.Load(int3(min(uint2(place * size), size - 1), level));
+}
+
+// So much light the darkest things of each kind give back: nine of ten scans of real ones are brighter. Games have textures
+// of wood that give back a tenth of that, for lamps that shine as much brighter as it takes. (Glass and fluids may be black,
+// and what is painted may be nearly so.)
+static const float DARKEST[KINDS] = { 0.06, 0.045, 0.042, 0.058, 0.079, 0.04, 0.08, 0.005, 0.02, 0.013, 0.09, 0.067, 0.04, 0.06,
+    0.005, 0.2 };
+static const float MOST_BRIGHTER = 16;
+
 // `from`: the answers for each place, `other`: the kinds of every 4 by 4 of them, right behind those of all.
 void judge(uint thread)
 {
@@ -584,10 +604,19 @@ void judge(uint thread)
         float solid = solidAt((float2(i % SOME, i / SOME) + 0.5) / SOME, SOME);
         sums[ROWS - 2] += float4(solid, solid * solid, solid < 0.5 ? 1 : 0, 0);
     }
+    // How bright it is, where there is anything
+    for (uint i = thread; i < SOME * SOME; i += THREADS)
+    {
+        float4 color = colorsAt((float2(i % SOME, i / SOME) + 0.5) / SOME, SOME);
+        float bright = dot(color.rgb, float3(0.2126, 0.7152, 0.0722));
+        float counts = (job.flags == 0 ? 1 : saturate(color.a)) * saturate(bright / 0.0015);
+        sums[ROWS - 2].w += counts * bright;
+        sums[ROWS - 1].z += counts;
+    }
     float cells = few.x * few.y, places = job.inner.x * job.inner.y;
     for (uint i = 0; i < ROWS; i++)
     {
-        float4 of = i < KINDS / 4 ? cells : i == KINDS / 4 ? places : i == ROWS - 2 ? SOME * SOME : float4(cells, places, 1, 1);
+        float4 of = i < KINDS / 4 ? cells : i == KINDS / 4 ? places : i == ROWS - 2 ? SOME * SOME : float4(cells, places, SOME * SOME, 1);
         near[thread * ROWS + i] = Four(sums[i] * THREADS / of);
     }
     // (what INNER found is right behind the kinds)
@@ -665,6 +694,13 @@ void judge(uint thread)
     float part = bare * 0.95 + painted * clamp(rest.x, 0.02, 0.4) + (1 - bare - painted) * min(rest.x, 0.05) * 0.5;
     to->metal = float16_t(clamp(odds(part) - odds(rest.x), -4, 4));
     to->light = float16_t(rest.w);
+    // (what is laid over something else, as dirt is, may be as dark as it likes)
+    float least = 0, there = sums[ROWS - 1].z, bright = solid.w / max(there, 1e-3);
+    for (uint i = 0; i < KINDS; i++)
+        least += exp(likely[i / 4][i % 4] - all) * log(DARKEST[i]);
+    least = exp(least);
+    to->brighter = float16_t(there < 0.05 || through > 0.5 ? 1 : min(sqrt(1 + pow(least / max(bright, 1e-4), 2)), MOST_BRIGHTER));
+    to->unused = float16_t(0);
 }
 
 [shader("compute")]

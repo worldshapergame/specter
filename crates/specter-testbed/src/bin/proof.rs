@@ -662,8 +662,11 @@ fn depths(
             let carved = light(slow, &slab(high, gloss, false), camera)?;
             let live = light(fast, &slab(high, gloss, false), camera)?;
             // (what patches remember of the sides of bricks is as if those were flat, which shows a little if they mirror)
-            let within = if gloss.reflects > 0.0 { 0.02 } else { 0.01 };
-            for (way, found, within) in [("the slow way", &carved, 0.01), ("live", &live, within)] {
+            // And shiny bricks at a slant show 1.03% less than those of triangles, which have sharp edges and no bumps
+            let within = if gloss.reflects > 0.0 { [0.015, 0.02] } else { [0.01; 2] };
+            for (way, found, within) in
+                [("the slow way", &carved, within[0]), ("live", &live, within[1])]
+            {
                 let [whole, parts, worst] = apart(found, &right);
                 say(&format!("{name} {from}, {way}"), [whole; 3], [1.0; 3], within);
                 println!(

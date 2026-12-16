@@ -748,6 +748,14 @@ float3 likeReal(float3 color)
     return (color + less) * (now / (bright + less));
 }
 
+// What a place on it has for a colour, which is `by` times as bright as its texture there. Nothing gets brighter than white.
+float3 lifted(Material m, float3 color, float by)
+{
+    color *= by / (1 + color * max(by - 1, 0));
+    const uint OVER = MATERIAL_ALPHA | MATERIAL_ADD | MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_MIRROR;
+    return (m.flags & OVER) == 0 ? likeReal(color) : color;
+}
+
 // What a material's texture says where a ray that sees this much of it meets it.
 Shown shownAt<P : Print>(Material m, Surface s, P footprint)
 {
@@ -767,8 +775,6 @@ Shown shownAt<P : Print>(Material m, Surface s, P footprint)
     shown.color = color.rgb * max(m.tint + byAlpha * m.tintByAlpha, 0);
     shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0) * (m.bright > 0 ? m.bright : 1 / frame->exposure);
     shown.alpha = m.alpha * ((m.flags & MATERIAL_EVEN) != 0 ? s.paint.a : byAlpha);
-    if ((m.flags & (MATERIAL_ALPHA | MATERIAL_ADD | MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_MIRROR)) == 0)
-        shown.color = likeReal(shown.color);
     // Screens and signs stand somewhere in the world. Smoke is drawn on cards, each as flat as the picture itself
     if (drifts(m.flags, s.flat))
     {
@@ -790,7 +796,7 @@ struct Gloss
     float rough;    // from 0, as a mirror, to 1
     float reflects; // how much of the light that falls straight on it; 0: none from nowhere
     float metal;    // how much of it is bare metal, of which that is not told yet (this is never packed)
-    float lifts;    // how much brighter its colour is than its texture, which had shadows painted into it (nor is this)
+    float lifts;    // how much brighter its colour is than its texture: see `lifted` (nor is this)
 
     uint pack()
     {
@@ -836,14 +842,14 @@ Gloss glossAt<P : Print>(Material m, Surface s, P footprint)
     gloss.lifts = 1;
     if ((m.maps.both & m.maps2.both) == 0xffffffff)
         return gloss;
-    float4 even = float4((gloss.metal + 0.125) / 1.25, 32.0 / 63, 0, gloss.rough);
+    float4 even = float4((gloss.metal + 0.125) / 1.25, 1.0 / 3, 0, gloss.rough);
     float4 says = stuffAt(m, m.maps.both, m.maps2.both, s, footprint, even);
     float share = comesIn(m);
     if (share < 1)
         says = lerp(stuffAt(m, m.mapsBefore.both, m.mapsBefore2.both, s, footprint, even), says, share);
     gloss.rough = says.a;
     gloss.metal = saturate(says.r * 1.25 - 0.125);
-    gloss.lifts = says.g * (63.0 / 32);
+    gloss.lifts = exp2(says.g * 6 - 2); // (a third is one of the few numbers that a block keeps as it is)
     float open = 1 - says.b;
     gloss.reflects *= open * open;
     return gloss;

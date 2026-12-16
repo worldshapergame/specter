@@ -1124,7 +1124,7 @@ struct Way
             }
             float upright = max(dot(here.normal, -along), 0.002);
             Gloss polish = glossAt(m, s, wide);
-            shown.color *= polish.lifts;
+            shown.color = lifted(m, shown.color, polish.lifts);
             float alpha = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
             float share = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : alpha;
             if (any(shown.glow > 0) && (glows || (m.flags & MATERIAL_FOUND) == 0))

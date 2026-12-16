@@ -60,7 +60,7 @@ bool again(inout Lit lit, inout Way way, inout Random random, out Bands even, ou
     hit.bend(m, way.along, wide);
     lit.normal = hit.surface.normal;
     gloss = glossAt(m, hit.surface, wide);
-    shown.color *= gloss.lifts;
+    shown.color = lifted(m, shown.color, gloss.lifts);
     Bands sheen = Bands(1);
     if (gloss.metal > 0 && random.next() < gloss.metal)
     {

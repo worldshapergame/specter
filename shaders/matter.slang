@@ -52,7 +52,8 @@ struct Verdict
     Four likely[4];
     float16_t metal;
     float16_t light;
-    float16_t unused[2];
+    float16_t brighter;
+    float16_t unused;
 };
 
 static const uint VERDICT = 64;
@@ -274,12 +275,12 @@ Place look(uint2 at)
         float says = saturate((1 - rough / DULL) * 4) * 0.5;
         rough = exp(lerp(-log(1 + exp(-first.z)), log(max(rough, 0.02)), says));
         metal = max(metal, 1 / (1 + exp(-first.w - verdict->metal)));
-        lift = exp(verdict->light - second.y);
+        lift = exp(verdict->light - second.y) * verdict->brighter;
         gaps = gapsAt(at) * (1 - saturate(metal));
     }
     rough *= rough;
     place.rough = rough * rough + gaps.y;
-    place.like = bytes(float4(metal, lift * (32.0 / 63), gaps.x, outwards));
+    place.like = bytes(float4(metal, log2(max(lift, 0.25)) / 6 + 1.0 / 3, gaps.x, outwards));
     return place;
 }
 
