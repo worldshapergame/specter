@@ -768,8 +768,9 @@ struct Value {
     span: Option<(f32, f32)>,
 }
 
-/// How many times as much one end of a [`Value::between`] may be as the other for it to count as its middle.
-const NEAR: f32 = 1.5;
+/// How many times as much one end of a [`Value::between`] may be as the other for it to count as its middle. (Blends
+/// of near colours by a mask texture plus a vertex colour can reach twice as far as the colours: a weight up to 2.)
+const NEAR: f32 = 2.0;
 
 impl Value {
     fn paint(at: usize, alpha: bool) -> u32 {
@@ -780,9 +781,9 @@ impl Value {
         Value { known: Some(value), ..Value::default() }
     }
 
-    /// Somewhere from one to the other. One that is never nothing and at one end at most half again as much as at the
-    /// other is a colour of its own, as a blend of two near colours by a vertex colour, and not light: it counts as the
-    /// middle.
+    /// Somewhere from one to the other. One that is never nothing and at one end at most [`NEAR`] times as much as at
+    /// the other is a colour of its own, as a blend of two near colours by a vertex colour or a mask, and not light: it
+    /// counts as the middle.
     fn between(a: f32, b: f32) -> Self {
         let (least, most) = (a.min(b), a.max(b));
         match least > 0.0 && most <= NEAR * least {
@@ -1517,7 +1518,8 @@ fn run(
                     return Value::whole(which);
                 }
                 let known = known.filter(|(at, _)| *at == from).map(|(_, all)| all[which]);
-                known.or(others).map_or(Value::default(), Value::known)
+                // (one not known is still a texture: from nothing to full)
+                known.or(others).map_or(Value::between(0.0, 1.0), Value::known)
             }
             _ => Value::default(),
         };
@@ -2181,6 +2183,73 @@ pub(crate) mod tests {
                 (Some(0), plain([1.0; 3]), Share::default())
             );
         }
+    }
+
+    #[test]
+    fn a_blend_of_near_colours_by_a_mask_is_the_surface_s_own() {
+        use register::*;
+        const NEGATIVE: u32 = 1 << 24;
+        let [declare, sample] = texture();
+        let (x, y, z) = (0x00, 0x55, 0xaa);
+        let constant = |n: u32| from(CONSTANT, n, PLAIN);
+        let r = |n: u32| from(TEMPORARY, n, PLAIN);
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, 1, ALL)]),
+                sample,
+                // The mask, laid where c4 says, its weights moved by the vertex colour: from 0 to 2
+                step(op::MUL, &[to(TEMPORARY, 2, ALL), from(ADDRESS, 0, PLAIN), constant(4)]),
+                step(op::TEX, &[to(TEMPORARY, 3, ALL), r(2), from(SAMPLER, 1, PLAIN)]),
+                step(
+                    op::MAD,
+                    &[to(TEMPORARY, 3, ALL), r(3), from(INPUT, 0, W), from(INPUT, 0, PLAIN)],
+                ),
+                // From c0 towards c1, c2 and c3 by them
+                step(op::ADD, &[to(TEMPORARY, 4, ALL), constant(1), constant(0) | NEGATIVE]),
+                step(op::MAD, &[to(TEMPORARY, 4, ALL), from(TEMPORARY, 3, x), r(4), constant(0)]),
+                step(op::LRP, &[to(TEMPORARY, 4, ALL), from(TEMPORARY, 3, y), constant(2), r(4)]),
+                step(op::LRP, &[to(TEMPORARY, 4, ALL), from(TEMPORARY, 3, z), constant(3), r(4)]),
+                // Twice the texture times that, lit by something not known
+                step(op::MUL, &[to(TEMPORARY, 0, RGB), r(0), r(4)]),
+                step(op::ADD, &[to(TEMPORARY, 0, RGB), r(0), r(0)]),
+                step(op::MUL, &[to(TEMPORARY, 0, RGB), r(0), from(ADDRESS, 1, PLAIN)]),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), r(0)]),
+            ],
+        );
+        let constants = [[0.5; 4], [0.4; 4], [0.4; 4], [0.4; 4], [1.0; 4]];
+        let found = look(&code, &constants, &[], &Traits::default()).expect("a look");
+        assert_eq!(found.texture, Some(0));
+        assert!(found.tint.plain.iter().all(|n| (0.6..=1.0).contains(n)), "{:?}", found.tint);
+        assert_eq!(found.glow, Share::default());
+    }
+
+    #[test]
+    fn a_light_texture_over_light_that_is_always_there_stays_light() {
+        use register::*;
+        // A light map, given in 0..1, times a light far brighter than what is always there
+        let code = lit_by(&[
+            step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, 1, ALL)]),
+            step(
+                op::TEX,
+                &[to(TEMPORARY, 1, ALL), from(ADDRESS, 1, PLAIN), from(SAMPLER, 1, PLAIN)],
+            ),
+            step(
+                op::MAD,
+                &[
+                    to(TEMPORARY, 1, ALL),
+                    from(TEMPORARY, 1, PLAIN),
+                    from(CONSTANT, 1, PLAIN),
+                    from(CONSTANT, 0, PLAIN),
+                ],
+            ),
+        ]);
+        let found = look(&code, &[[0.1; 4], [4.0; 4]], &[], &Traits::default()).expect("a look");
+        assert_eq!(
+            (found.texture, found.tint, found.glow),
+            (Some(0), plain([1.0; 3]), Share::default())
+        );
     }
 
     #[test]
