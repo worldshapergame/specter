@@ -222,9 +222,9 @@ struct Sight
             if (half > 0)
                 fade(hit.distance - since);
             since = hit.distance;
-            float wide = footprint(s, along, hit.distance, spread);
+            Slant wide = hit.print(along, (gone + hit.distance) * spread);
             Dent dent;
-            if (!hit.sink(m, from, along, spread, wide, layer | own, 32, dent))
+            if (!hit.sink(m, from, along, spread, wide.even(), layer | own, 32, dent))
             {
                 nearest = hit.distance * 1.000001 + 1e-4;
                 plane = {};
@@ -238,7 +238,7 @@ struct Sight
             }
             Shown shown = shownAt(m, s, wide);
             Gloss gloss = glossAt(m, s, wide);
-            Finer finer = finerAt(m, s, wide, gloss.rough);
+            Finer finer = finerAt(m, s, wide.even(), gloss.rough);
             shown.color *= exp(finer.bright);
             gloss.rough = roughWith(finer, gloss.rough);
             hit.bend(m, along, wide, finer.lean);

@@ -43,6 +43,8 @@ pub struct Gpu {
     pub scratch_alignment: u64,
     /// Nanoseconds to a tick of the card's clock.
     pub tick: f32,
+    /// How many times as long as wide what is read of a picture at once may be.
+    pub slants: f32,
     /// What NVIDIA's library is started with, where it can be.
     pub vendor: Option<Card>,
     queue: vk::Queue,
@@ -85,6 +87,7 @@ impl Gpu {
             let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut structure);
             instance.get_physical_device_properties2(physical, &mut properties);
             let tick = properties.properties.limits.timestamp_period;
+            let slants = properties.properties.limits.max_sampler_anisotropy.min(16.0);
             let scratch_alignment =
                 u64::from(structure.min_acceleration_structure_scratch_offset_alignment);
             let allocator = Allocator::new(&AllocatorCreateDesc {
@@ -114,6 +117,7 @@ impl Gpu {
                 family,
                 scratch_alignment: scratch_alignment.max(1),
                 tick,
+                slants,
                 vendor,
                 queue,
                 lock,

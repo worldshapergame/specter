@@ -38,7 +38,7 @@ bool stillThere(int2 at, float depth)
         }
         Veil veil = Veil.at(instance, part, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(),
             query.CandidateObjectToWorld3x4());
-        float wide = query.CandidateTriangleRayT() * frame->spread / max(abs(dot(along, veil.flat)), 0.1) * veil.texelSpread;
+        float wide = footprint(veil.flat, veil.texelSpread, along, query.CandidateTriangleRayT(), frame->spread);
         if (veil.alpha(m, wide) >= m.cutout)
             query.CommitNonOpaqueTriangleHit();
     }

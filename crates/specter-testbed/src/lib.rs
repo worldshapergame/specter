@@ -43,8 +43,10 @@ pub fn device() -> Any<Device> {
             .host_query_reset(true);
         let mut core13 =
             vk::PhysicalDeviceVulkan13Features::default().synchronization2(true).maintenance4(true);
-        let features =
-            vk::PhysicalDeviceFeatures::default().shader_int64(true).texture_compression_bc(true);
+        let features = vk::PhysicalDeviceFeatures::default()
+            .shader_int64(true)
+            .sampler_anisotropy(true)
+            .texture_compression_bc(true);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];

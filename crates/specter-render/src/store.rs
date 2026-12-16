@@ -410,6 +410,9 @@ impl Store {
                     .mag_filter(vk::Filter::LINEAR)
                     .min_filter(vk::Filter::LINEAR)
                     .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    // (only where a shader says both ways through what is seen at once)
+                    .anisotropy_enable(true)
+                    .max_anisotropy(gpu.slants)
                     .max_lod(vk::LOD_CLAMP_NONE),
                 None,
             )?;

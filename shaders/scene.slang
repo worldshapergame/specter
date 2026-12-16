@@ -610,21 +610,60 @@ struct Shown
     float alpha;
 };
 
-// A texture where a ray as wide as `footprint` (in texture widths) meets it.
-float4 texel(int number, float2 uv, float footprint, uint flags)
+// What of a texture a ray sees at once where it meets it, in texture widths.
+interface Print
+{
+    // As wide and high as it is, with as much of the texture in it
+    float even();
+    float4 read(Texture2D t, float2 size, float2 uv, uint flags);
+};
+
+float2 kept(float2 uv, float2 size, float level, uint flags)
+{
+    bool2 clamped = bool2((flags & MATERIAL_CLAMPED_U) != 0, (flags & MATERIAL_CLAMPED_V) != 0);
+    // (half a texel away from the edge, nothing of the far side is mixed in)
+    float2 edge = min(0.5 * exp2(max(level, 0)) / size, 0.5);
+    return select(clamped, clamp(uv, edge, 1 - edge), uv);
+}
+
+// As wide as it is high: enough where nobody looks closely.
+extension float : Print
+{
+    float even() { return this; }
+
+    float4 read(Texture2D t, float2 size, float2 uv, uint flags)
+    {
+        float level = log2(max(this * sqrt(size.x * size.y), 1e-6));
+        return t.SampleLevel(smooth, kept(uv, size, level, flags), level);
+    }
+}
+
+// What a round ray covers of a surface that lies at a slant to it is long and narrow: these are both ways through it.
+struct Slant : Print
+{
+    float2 narrow;
+    float2 wide;
+
+    float even() { return sqrt(abs(narrow.x * wide.y - narrow.y * wide.x)); }
+
+    float4 read(Texture2D t, float2 size, float2 uv, uint flags)
+    {
+        float level = log2(max(min(length(narrow * size), length(wide * size)), 1e-6));
+        return t.SampleGrad(smooth, kept(uv, size, level, flags), narrow, wide);
+    }
+};
+
+// A texture where a ray that sees this much of it meets it.
+float4 texel<P : Print>(int number, float2 uv, P footprint, uint flags)
 {
     Texture2D t = textures[NonUniformResourceIndex(number)];
     uint width, height;
     t.GetDimensions(width, height);
-    float level = log2(max(footprint * sqrt(float(width) * height), 1e-6));
-    bool2 clamped = bool2((flags & MATERIAL_CLAMPED_U) != 0, (flags & MATERIAL_CLAMPED_V) != 0);
-    // (half a texel away from the edge, nothing of the far side is mixed in)
-    float2 edge = min(0.5 * exp2(max(level, 0)) / float2(width, height), 0.5);
-    return t.SampleLevel(smooth, select(clamped, clamp(uv, edge, 1 - edge), uv), level);
+    return footprint.read(t, float2(width, height), uv, flags);
 }
 
 // How much of its second texture shows.
-float secondAt(uint flags, int base2, int mixed, float2 uv, float second, float footprint)
+float secondAt<P : Print>(uint flags, int base2, int mixed, float2 uv, float second, P footprint)
 {
     if (base2 < 0 || second <= 0)
         return 0;
@@ -639,8 +678,8 @@ bool drifts(uint flags, float3 flat)
     return (flags & MATERIAL_DRIFTS) != 0 && abs(dot(flat, frame->eye.forward)) > 0.99995;
 }
 
-// What a material's texture says where a ray as wide as `footprint` (in texture widths) meets it.
-Shown shownAt(Material m, Surface s, float footprint)
+// What a material's texture says where a ray that sees this much of it meets it.
+Shown shownAt<P : Print>(Material m, Surface s, P footprint)
 {
     float2 uv = s.uv;
     float4 color = 1;
@@ -702,8 +741,8 @@ float comesIn(Material m)
     return saturate((frame->time - m.since) / COMES_IN);
 }
 
-// What both maps of a material have at a place: metal, lift, nothing yet, roughness. `even`: what it is without one.
-float4 stuffAt(Material m, uint maps, uint maps2, Surface s, float footprint, float4 even)
+// What both maps of a material have at a place: metal, lift, how much is hidden in gaps, roughness. `even`: what it is without one.
+float4 stuffAt<P : Print>(Material m, uint maps, uint maps2, Surface s, P footprint, float4 even)
 {
     uint first = maps >> 16, other = maps2 >> 16;
     float4 says = first == NO_MAP ? even : texel(int(first), s.uv, footprint, m.flags);
@@ -715,7 +754,7 @@ float4 stuffAt(Material m, uint maps, uint maps2, Surface s, float footprint, fl
     return lerp(says, other == NO_MAP ? even : texel(int(other), s.uv, footprint, m.flags), second);
 }
 
-Gloss glossAt(Material m, Surface s, float footprint)
+Gloss glossAt<P : Print>(Material m, Surface s, P footprint)
 {
     Gloss gloss;
     gloss.rough = float(m.gloss & 0xff) / 255;
@@ -736,7 +775,7 @@ Gloss glossAt(Material m, Surface s, float footprint)
 }
 
 // Which way both maps have it lean there.
-float2 leanAt(Material m, uint maps, uint maps2, Surface s, float footprint)
+float2 leanAt<P : Print>(Material m, uint maps, uint maps2, Surface s, P footprint)
 {
     uint first = maps & 0xffff, other = maps2 & 0xffff;
     float2 lean = first == NO_MAP ? 0 : texel(int(first), s.uv, footprint, m.flags).xy;
@@ -750,8 +789,8 @@ float2 leanAt(Material m, uint maps, uint maps2, Surface s, float footprint)
 
 // Bends the normal of a place on a triangle as the material's pictures have it, and `more` than that. It is looked at
 // `along` this.
-void bend(Material m, uint instance, uint part, uint triangle, float3x4 toWorld, float3 along, float footprint,
-    float2 more, inout Surface s)
+void bend<P : Print>(Material m, uint instance, uint part, uint triangle, float3x4 toWorld, float3 along,
+    P footprint, float2 more, inout Surface s)
 {
     if ((m.maps.both & m.maps2.both & 0xffff) == NO_MAP)
         return;

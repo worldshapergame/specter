@@ -107,9 +107,30 @@ struct Hit
 
     // As the material's pictures of its bumps have it, and `more`.
     [mutating]
-    void bend(Material m, float3 along, float footprint, float2 more = 0)
+    void bend<P : Print>(Material m, float3 along, P footprint, float2 more = 0)
     {
         ::bend(m, instance, part, triangle, toWorld, along, footprint, more, surface);
+    }
+
+    // What a ray sees of the textures there that is `wide` by now.
+    Slant print(float3 along, float wide)
+    {
+        Instance* m = frame->instances + instance;
+        uint* index = m.indices + m.parts[part].firstIndex + triangle * 3;
+        Vertex a = m.vertices[index[0]], b = m.vertices[index[1]], c = m.vertices[index[2]];
+        float3 ab = mul((float3x3)toWorld, b.position - a.position);
+        float3 ac = mul((float3x3)toWorld, c.position - a.position);
+        float3 across = cross(ab, ac);
+        float area = dot(across, across);
+        float3 side = cross(surface.flat, along);
+        float slant = length(side);
+        side = slant > 1e-4 ? side / slant : normalize(ab);
+        float3 ahead = cross(surface.flat, side) * (wide / max(abs(dot(along, surface.flat)), 0.01));
+        side *= wide;
+        // How much nearer to the second and the third corner both go
+        float3 toB = cross(ac, across) / max(area, 1e-30), toC = cross(across, ab) / max(area, 1e-30);
+        float2 u = b.uv - a.uv, v = c.uv - a.uv;
+        return { u * dot(side, toB) + v * dot(side, toC), u * dot(ahead, toB) + v * dot(ahead, toC) };
     }
 
     // Goes on into what depth the surface has, to where the ray meets it there. False: before that it has left again, past
@@ -141,8 +162,7 @@ struct Hit
         float2 far = (ofB * grows.y + ofC * grows.z) * whole;
         uint width, height;
         textures[NonUniformResourceIndex(depth.which())].GetDimensions(width, height);
-        // (a ray that comes in flat covers a long strip: as much is seen as if that was as wide as it is long)
-        float level = max(log2(max(footprint * sqrt(upright * width * height), 1e-6)), 0);
+        float level = max(log2(max(footprint * sqrt(float(width) * height), 1e-6)), 0);
         float places = length(far * float2(width, height)) * exp2(-level);
         float end = depth.meets(surface.uv, far, level, places, most) * whole;
         bool stays = corners.keep(entry, along, surface.flat, layers, end);
@@ -167,9 +187,16 @@ struct Hit
     }
 };
 
+// What a ray that has grown by `spread` on its way sees of a texture at once, as if that was as wide as it is high: where
+// it comes in flat it is a long strip, with as much in it.
+float footprint(float3 flat, float texelSpread, float3 along, float distance, float spread)
+{
+    return distance * spread * texelSpread / sqrt(max(abs(dot(along, flat)), 0.01));
+}
+
 float footprint(Surface s, float3 along, float distance, float spread)
 {
-    return distance * spread / max(abs(dot(along, s.flat)), 0.1) * s.texelSpread;
+    return footprint(s.flat, s.texelSpread, along, distance, spread);
 }
 
 // Says of see-through surfaces a ray comes by whether it stops there.
@@ -253,7 +280,7 @@ Hit find<P : Passing>(float3 from, float3 along, float nearest, uint layers, flo
         }
         Veil veil = Veil.at(instance, part, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(),
             query.CandidateObjectToWorld3x4());
-        float wide = query.CandidateTriangleRayT() * spread / max(abs(dot(along, veil.flat)), 0.1) * veil.texelSpread;
+        float wide = footprint(veil.flat, veil.texelSpread, along, query.CandidateTriangleRayT(), spread);
         if (cutout ? veil.alpha(m, wide) >= m.cutout : passing.stops(m, veil, wide))
             query.CommitNonOpaqueTriangleHit();
     }
@@ -435,7 +462,7 @@ struct Plane
             if (after ? !shown.before(standing) || (found && !standing.before(best)) : !standing.before(best))
                 continue;
             Material* m = frame->materials + materialOf(which.x, which.y);
-            float wide = at * spread / max(abs(dot(along, veil.flat)), 0.1) * veil.texelSpread;
+            float wide = footprint(veil.flat, veil.texelSpread, along, at, spread);
             if ((m.flags & MATERIAL_CUTOUT) != 0 ? veil.alpha(m, wide) < m.cutout
                 : !P.always() && !passing.stops(m, veil, wide))
                 continue;

@@ -233,6 +233,7 @@ pub unsafe fn create(
                 shader_storage_image_write_without_format,
                 shader_storage_buffer_array_dynamic_indexing,
                 shader_storage_image_array_dynamic_indexing,
+                sampler_anisotropy,
             );
             core10 = Some(bits);
         }
