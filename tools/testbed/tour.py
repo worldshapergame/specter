@@ -107,6 +107,8 @@ def main():
     # (however this ends)
     atexit.register(subprocess.run, ["reg", "import", str(saved)], capture_output=True)
     command = [str(GAME / "gmod_win64.exe"), "-game", "garrysmod", "-insecure", "-noworkshop", "-novid", "-condebug",
+               # (what is set here is not to get into the settings the player has in the Steam Cloud)
+               "+cl_cloud_settings", "0",
                "-windowed", "-noborder", "-w", width, "-h", height, "+volume", "0", "+fps_max", "0", "+mat_vsync", "0",
                *aside.ARGUMENTS, "+cl_showhints", "0", "+sv_cheats", "1", "+maxplayers", "1", *args.extra, "+map", args.map]
     start = time.time()

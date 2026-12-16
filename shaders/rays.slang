@@ -177,7 +177,7 @@ struct Standing
 // Where a ray has met something.
 struct Plane
 {
-    float distance;
+    float distance; // to what the ray met of it first
     float3 flat;
     float slack; // what is no further from it lies in it; 0: nothing has been met
 
@@ -203,7 +203,7 @@ struct Plane
         RayDesc ray;
         ray.Origin = from;
         ray.Direction = along;
-        ray.TMin = max(distance - most, 0);
+        ray.TMin = distance * 0.999999; // (nothing of it is nearer, or the ray would have met that first)
         ray.TMax = distance + most;
         RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_NON_OPAQUE> query;
         query.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
@@ -276,6 +276,9 @@ void foremost<P : Passing>(float3 from, float3 along, float nearest, uint layers
         if (plane.other(from, along, layers, spread, after, passing, hit) || !after)
             break;
         looks = false;
+        // On from where the ray got to it, and not from what was shown of it last: that may lie behind something which
+        // crosses the plane, and before what has been shown, and the ray would go round between them for ever
+        nearest = plane.distance * 1.000001 + 1e-4;
     }
     hit.look();
 }

@@ -640,7 +640,13 @@ impl Renderer {
         let start = Instant::now();
         while !self.done(frame) {
             if start.elapsed() > Duration::from_secs(5) {
-                return Err(Error("the card does not finish".into()));
+                let newest = self.frame;
+                let mut ago = (0..SLOTS as u32).rev().map(|ago| newest.wrapping_sub(ago));
+                let oldest = ago.find(|&frame| frame != 0 && !self.done(frame));
+                let part = oldest.and_then(|frame| self.slots[frame as usize % SLOTS].clock.at());
+                let part =
+                    part.map_or(String::new(), |part| format!(", it stands still at {part}"));
+                return Err(Error(format!("the card does not finish{part}")));
             }
             std::thread::sleep(Duration::from_micros(50));
         }

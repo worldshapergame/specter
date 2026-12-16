@@ -1,8 +1,9 @@
 //! The card's own clock: how long each part of a frame takes.
 
 use crate::Result;
-use crate::gpu::Gpu;
+use crate::gpu::{Buffer, Gpu};
 use ash::vk;
+use gpu_allocator::MemoryLocation;
 
 const MOST: usize = 24;
 
@@ -11,6 +12,8 @@ pub struct Clock {
     pool: vk::QueryPool,
     /// What each part is called, in order.
     parts: Vec<&'static str>,
+    /// How many of them the card has got through, which it writes itself: still there once it is lost, unlike its times.
+    reached: Buffer,
 }
 
 impl Clock {
@@ -20,10 +23,13 @@ impl Clock {
             .query_count(MOST as u32 + 1);
         // SAFETY: made from the live device, and freed with `free`.
         let pool = unsafe { gpu.device.create_query_pool(&info, None)? };
-        Ok(Clock { pool, parts: Vec::new() })
+        let usage = vk::BufferUsageFlags::TRANSFER_DST;
+        let reached = gpu.buffer("reached", 4, usage, MemoryLocation::GpuToCpu)?;
+        Ok(Clock { pool, parts: Vec::new(), reached })
     }
 
-    pub fn free(&self, gpu: &Gpu) {
+    pub fn free(&mut self, gpu: &Gpu) {
+        gpu.free(std::mem::take(&mut self.reached));
         // SAFETY: the caller knows the card is done with it.
         unsafe { gpu.device.destroy_query_pool(self.pool, None) };
     }
@@ -37,6 +43,9 @@ impl Clock {
     /// A frame begins.
     pub fn start(&mut self, gpu: &Gpu, commands: vk::CommandBuffer) {
         self.parts.clear();
+        if let Some(bytes) = self.reached.bytes() {
+            bytes.fill(0);
+        }
         // SAFETY: as in `stamp`, and the card is done with the last frame that used the pool.
         unsafe { gpu.device.cmd_reset_query_pool(commands, self.pool, 0, MOST as u32 + 1) };
         self.stamp(gpu, commands, 0);
@@ -47,6 +56,16 @@ impl Clock {
         if self.parts.len() < MOST {
             self.parts.push(name);
             self.stamp(gpu, commands, self.parts.len());
+            // SAFETY: as in `stamp`, outside of any drawing.
+            unsafe {
+                gpu.device.cmd_fill_buffer(
+                    commands,
+                    self.reached.raw,
+                    0,
+                    4,
+                    self.parts.len() as u32,
+                )
+            };
         }
     }
 
@@ -62,6 +81,14 @@ impl Clock {
         let times =
             ticks.windows(2).map(|two| two[1].saturating_sub(two[0]) as f32 * gpu.tick * 1e-6);
         Some(self.parts.iter().copied().zip(times).collect())
+    }
+
+    /// The part the card is at, or stands still at.
+    pub fn at(&mut self) -> Option<&'static str> {
+        // SAFETY: the card writes the whole number at once; it is read anew each time.
+        let read = |bytes: &mut [u8]| unsafe { bytes.as_ptr().cast::<u32>().read_volatile() };
+        let reached = self.reached.bytes().map(read)?;
+        self.parts.get(reached as usize).copied()
     }
 }
 

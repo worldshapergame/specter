@@ -6,6 +6,7 @@
 //! - The same over a floor in a colour, by the eight wavelengths.
 //! - A sealed room under the open sky at noon: nothing at all gets in.
 //! - Surfaces that lie in one plane: the smallest is seen over the rest, everywhere, and through it the next larger.
+//! - Sheets that only add light, two in one plane and one across: all of them are seen, and no ray goes round for ever.
 //! - Rooms that shine, mirror and have panes in them: as the slow way shows them.
 
 use specter_core::levels::{GAME_WHITE, Levels};
@@ -92,37 +93,74 @@ const SQUARES: [(f32, [u8; 3]); 4] =
 const LEAN: [[f32; 3]; 3] = [[0.8, 0.0, 0.6], [0.36, 0.8, -0.48], [-0.48, 0.6, 0.64]];
 const MIDDLE: [f32; 3] = [4000.3, -2900.7, 350.1];
 
+/// Adds a square of its own: half as wide as this, turned in its plane by an angle, and leaning like this in its middle.
+fn square(scene: &mut Scene, half: f32, color: [u8; 3], turn: f32, lean: [[f32; 3]; 3]) {
+    let number = scene.meshes.len() as u32;
+    let (texture, mut material) = material(color, 255);
+    (material.base, material.glow) = (Some(number), Glow::None);
+    let (sin, cos) = turn.sin_cos();
+    let vertices = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| Vertex {
+        // (turned back here, and forth by the instance)
+        position: [half * (a * cos + b * sin), half * (b * cos - a * sin), 0.0],
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.5; 2],
+        second: 0.0,
+    });
+    scene.meshes.push(Mesh {
+        name: "square".into(),
+        vertices: vertices.to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        parts: vec![Part { material: number, first_index: 0, indices: 6 }],
+    });
+    let transform = std::array::from_fn(|i| {
+        let [x, y, z] = [lean[0][i], lean[1][i], lean[2][i]];
+        [x * cos + y * sin, y * cos - x * sin, z, MIDDLE[i]]
+    });
+    scene.instances.push(Instance { mesh: number, transform, layer: Layer::World });
+    scene.textures.push(texture);
+    scene.materials.push(material);
+}
+
 /// Squares around the same place in the same plane, each a mesh of its own that is turned in it by another angle, so that
 /// no two are in exactly the same place in numbers.
 fn flush() -> Scene {
     let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
     for (number, (half, color)) in SQUARES.into_iter().enumerate() {
-        let (texture, mut material) = material(color, 255);
-        (material.base, material.glow) = (Some(number as u32), Glow::None);
-        if number == 3 {
-            (material.blend, material.alpha) = (Blend::Alpha, 0.5);
+        square(&mut scene, half, color, 0.7 * number as f32, LEAN);
+    }
+    (scene.materials[3].blend, scene.materials[3].alpha) = (Blend::Alpha, 0.5);
+    scene
+}
+
+/// How far apart the first two of [`sheets`] are, and by which angle the third leans against them.
+const APART: f32 = 0.02;
+const CROSSES: f32 = 0.2;
+
+/// Three sheets that only add their light, as flames and flashes are drawn: two so close that they count as one plane, the
+/// smaller behind, and one that goes through between them. A ray there gets to the second, the third and then the first.
+fn sheets() -> Scene {
+    let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
+    let (sin, cos) = CROSSES.sin_cos();
+    let [x, y, z] = LEAN;
+    let across = [
+        x,
+        std::array::from_fn(|i| y[i] * cos + z[i] * sin),
+        std::array::from_fn(|i| z[i] * cos - y[i] * sin),
+    ];
+    for (half, color, lean, under) in [
+        (20.0, [120, 0, 0], LEAN, APART),
+        (40.0, [0, 120, 0], LEAN, 0.0),
+        (30.0, [0, 0, 120], across, APART / 2.0),
+    ] {
+        square(&mut scene, half, color, 0.0, lean);
+        let (Some(put), Some(material)) = (scene.instances.last_mut(), scene.materials.last_mut())
+        else {
+            continue;
+        };
+        for (row, up) in put.transform.iter_mut().zip(z) {
+            row[3] -= up * under;
         }
-        let (sin, cos) = (0.7 * number as f32).sin_cos();
-        let vertices = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| Vertex {
-            // (turned back here, and forth by the instance)
-            position: [half * (a * cos + b * sin), half * (b * cos - a * sin), 0.0],
-            normal: [0.0, 0.0, 1.0],
-            uv: [0.5; 2],
-            second: 0.0,
-        });
-        scene.meshes.push(Mesh {
-            name: "square".into(),
-            vertices: vertices.to_vec(),
-            indices: vec![0, 1, 2, 0, 2, 3],
-            parts: vec![Part { material: number as u32, first_index: 0, indices: 6 }],
-        });
-        let transform = std::array::from_fn(|i| {
-            let [x, y, z] = [LEAN[0][i], LEAN[1][i], LEAN[2][i]];
-            [x * cos + y * sin, y * cos - x * sin, z, MIDDLE[i]]
-        });
-        scene.instances.push(Instance { mesh: number as u32, transform, layer: Layer::World });
-        scene.textures.push(texture);
-        scene.materials.push(material);
+        (material.blend, material.two_sided) = (Blend::Add, true);
     }
     scene
 }
@@ -181,6 +219,21 @@ fn fights(
         wrong += f32::from(off.fold(0.0, f32::max) > 0.05);
     }
     Ok(if all > 1000.0 { wrong / all } else { 1.0 })
+}
+
+/// What [`sheets`] add up to, seen from close by, where a ray is to get through all of them.
+fn added(renderer: &mut Renderer) -> Result<[f32; 3], Box<dyn std::error::Error>> {
+    let [x, y, z] = LEAN;
+    let camera = Camera {
+        position: std::array::from_fn(|i| MIDDLE[i] + z[i] * 2.0),
+        forward: z.map(|along| -along),
+        right: x,
+        up: y,
+        tangent: [16.0 / 90.0, 0.1],
+    };
+    let shot = Shot { camera, width: WIDTH, height: HEIGHT, view: View::Plain };
+    renderer.still(&shot, Game::default())?;
+    Ok(mean(renderer.light()?.1.iter().map(|all| [all[0], all[1], all[2]])))
 }
 
 /// The light in the picture, averaged over many frames, for each pixel: 1 is white.
@@ -293,6 +346,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let what = format!("surfaces in one plane, from {over} over them and {aside} aside");
         say(&what, [wrong; 3], [0.0; 3], 0.0);
     }
+    let across = renderer.store().load(&sheets())?;
+    renderer.show(Some(across));
+    let found = added(&mut renderer)?;
+    // (where the third is between the two, the smaller is met again behind it: a strip as narrow as they are close)
+    let strip = APART / CROSSES.tan() / 0.4;
+    let right = [1.0 + strip, 1.0, 1.0].map(|times| times * linear(120));
+    say("sheets that cross where two lie in one plane", found, right, 0.02);
 
     // Whatever mirrors, beside the slow way
     let mut slow = Renderer::new(
