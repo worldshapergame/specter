@@ -9,6 +9,7 @@ use crate::light::{self, Lights};
 use crate::matter::{self, Kept, Matter, Named, Sources, Want, Worn};
 use crate::moving::{BASES, Drawn};
 use crate::shelf::{self, Shelf};
+use crate::through::Through;
 use crate::{Error, Result, textures};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
@@ -129,6 +130,8 @@ pub struct Finish {
     pub mirror: bool,
     pub gloss: Gloss,
     pub told: Told,
+    /// What it says of light that goes through it.
+    pub through: Through,
 }
 
 /// What other textures than that with its colours say of a surface.
@@ -180,7 +183,8 @@ impl Finish {
         let yes = yes.into_iter().fold(0, |all, one| all << 1 | u32::from(one));
         let yes = yes | self.second.map_or(0, |part| 1 + u32::from(part)) << 8;
         let rest = [alpha, gloss.reflects, gloss.rough, gloss.metal];
-        colors.chain(rest).map(f32::to_bits).chain([yes]).chain(self.told.numbers())
+        let numbers = colors.chain(rest).map(f32::to_bits).chain([yes]);
+        numbers.chain(self.told.numbers()).chain(self.through.numbers())
     }
 }
 
@@ -200,6 +204,7 @@ impl Default for Finish {
             mirror: false,
             gloss: Gloss::default(),
             told: Told::default(),
+            through: Through::default(),
         }
     }
 }

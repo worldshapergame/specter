@@ -521,6 +521,10 @@ impl Live {
         self.at_back = narrow && depth[0] >= 0.5;
     }
 
+    pub fn clip_plane(&mut self, index: u32, plane: [f32; 4]) {
+        self.catcher.clip_plane(index, plane);
+    }
+
     /// True where it is nothing to Direct3D.
     pub fn render_state(&mut self, state: u32, value: u32) -> bool {
         self.catcher.state(state, value);
@@ -730,6 +734,7 @@ impl Live {
             }
             if self.on {
                 self.textures.seen(self.target_whole, &self.catcher.matrix());
+                self.catcher.painted(&mut self.textures, self.target_whole);
             }
             return false;
         }
@@ -762,7 +767,7 @@ impl Live {
         }
         // (many only ask a copy how far away things are there, to end softly before them)
         if let Some(call) = call
-            && !(from_copy && self.shows_copy())
+            && !(from_copy && self.shows_copy() && !through_wanted())
             && self.on
         {
             // (what is drawn behind it all may mix with what is there, as clouds with the sky)
@@ -774,6 +779,11 @@ impl Live {
             if drawing == Drawing::Lasting {
                 self.catcher.renew();
             }
+            let copied = self.textures.bound.iter().map(|at| self.copied(*at));
+            let copied = copied
+                .enumerate()
+                .fold(0, |bits, (stage, copied)| bits | u32::from(copied) << stage);
+            self.textures.copied = copied;
             let known = self.known.as_deref();
             match self.catcher.catch(&call, known, &self.textures, self.in_front, drawing) {
                 Ok(true) => {
@@ -1205,6 +1215,13 @@ impl std::fmt::Display for Counted {
         }
         Ok(())
     }
+}
+
+/// Whether what shows a copy of the game's picture is caught (`SPECTER_THROUGH=1`), for what light through it does.
+/// Until the renderer reads [`specter_render::Through`] it is left out, as it was.
+fn through_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| specter_settings::var("SPECTER_THROUGH").as_deref() == Some("1"))
 }
 
 /// Whether Specter's picture is wanted rather than the game's own (`SPECTER_ON=off`).

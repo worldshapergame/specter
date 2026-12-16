@@ -5,9 +5,11 @@ use crate::com::{ADD_REF, Com, Unary};
 use crate::mean::Means;
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
-    Alpha, Code, Look, Made, Matrices, Meaning, Paint, Share, Traits, alike, layer, look, scales,
+    Alpha, Code, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike, layer, look,
+    scales,
 };
 use crate::sun::{self, Suns};
+use crate::through::{self, CLIP_PLANES, Painting};
 use crate::{dxvk, trace};
 use specter_core::clues::{Clue, Clues, Shine};
 use specter_core::game::{Constants, Drawing};
@@ -15,7 +17,9 @@ use specter_core::known::{Corner, Known};
 use specter_core::say;
 use specter_core::scene::{Blend, Camera, Gloss, Layer, Leans, Transform};
 use specter_core::view;
-use specter_render::{BASES, Captured, Drawn, FOLDED, Finish, Kept, Shape, Shown, TEXTURES, Told};
+use specter_render::{
+    BASES, Captured, Drawn, FOLDED, Finish, Kept, Shape, Shown, TEXTURES, Through, Told,
+};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
@@ -262,6 +266,10 @@ pub struct Textures {
     pub painted: HashSet<usize>,
     /// The cameras it has drawn the world into them with, in this frame.
     views: HashMap<usize, Vec<View>>,
+    /// How it drew into them in this frame, as far as light through a surface goes.
+    paintings: HashMap<usize, Painting>,
+    /// Which of those bound now are copies of this frame's picture, a bit for each: set right before a draw is caught.
+    pub copied: u32,
 }
 
 impl Textures {
@@ -281,12 +289,42 @@ impl Textures {
     /// A new frame begins.
     pub fn next(&mut self) {
         self.views.clear();
+        self.paintings.clear();
     }
 
     /// Whether a texture holds what `camera` sees in a mirror.
     fn mirror(&self, texture: usize, camera: &Camera) -> bool {
+        self.mirrored(texture, camera).is_some()
+    }
+
+    /// The camera a texture was drawn with that sees what `camera` sees in a mirror.
+    pub fn mirrored(&self, texture: usize, camera: &Camera) -> Option<Camera> {
+        let views = self.views.get(&texture)?;
+        views.iter().map(|(_, other)| *other).find(|other| view::mirrored(camera, other))
+    }
+
+    /// Whether the world was drawn into a texture in this frame with `camera` itself: it holds what that sees.
+    pub fn drawn_by(&self, texture: usize, camera: &Camera) -> bool {
+        let solid = self.paintings.get(&texture).is_some_and(|painting| painting.solid > 0);
         let views = self.views.get(&texture).map_or(&[][..], |views| views);
-        views.iter().any(|(_, other)| view::mirrored(camera, other))
+        solid && views.iter().any(|(_, other)| through::same_camera(camera, other))
+    }
+
+    /// How the game drew into a texture in this frame.
+    pub fn painting(&self, texture: usize) -> Option<&Painting> {
+        self.paintings.get(&texture)
+    }
+
+    /// The game draws into a texture, cut by these planes in the world and with this fog; `solid`: what it draws
+    /// hides what is behind and keeps how far it is.
+    pub fn painted(
+        &mut self,
+        texture: usize,
+        planes: impl Iterator<Item = [f32; 4]>,
+        fog: Option<specter_render::Fog>,
+        solid: bool,
+    ) {
+        self.paintings.entry(texture).or_default().drawn(planes, fog, solid);
     }
 }
 
@@ -320,6 +358,10 @@ struct Shader {
     matrices: Option<Matrices>,
     /// What it moves bends, as far as that can be told.
     bends: Option<bool>,
+    /// Where a pixel shader reads its flat textures.
+    readings: Vec<Reading>,
+    /// What a vertex shader gives that is a constant less something made of the vertex, with that constant.
+    apart: Vec<(Meaning, u16)>,
 }
 
 /// What another pass over a draw has in common with it: vertices, indices, camera, the rest of the call, and its place.
@@ -426,6 +468,8 @@ pub struct Catcher {
     /// The ways the game's shadows are drawn from, and the sun they come to.
     suns: Suns,
     states: [u32; 256],
+    /// The planes Direct3D 9 is asked to cut what is drawn by, where the render states turn them on.
+    clip_planes: [[f32; 4]; CLIP_PLANES],
     /// The first stream of vertices: buffer, offset, stride.
     vertices: (usize, u32, u32),
     indices: usize,
@@ -617,6 +661,7 @@ impl Catcher {
             suns: Suns::default(),
             game,
             states: [0; 256],
+            clip_planes: [[0.0; 4]; CLIP_PLANES],
             vertices: (0, 0, 0),
             indices: 0,
             haul: Haul::default(),
@@ -638,6 +683,7 @@ impl Catcher {
     /// The device is as new.
     pub fn reset(&mut self) {
         self.states = [0; 256];
+        self.clip_planes = [[0.0; 4]; CLIP_PLANES];
         for (at, value) in [
             (state::Z_TEST, 1),
             (state::Z_WRITE, 1),
@@ -710,7 +756,9 @@ impl Catcher {
         match Code::read(tokens) {
             Some(code) => {
                 let (paints, matrices, bends) = (code.paints(), code.matrices(), code.bends());
-                self.shaders.insert(shader, Shader { number, code, paints, matrices, bends });
+                let (readings, apart) = (code.readings(), code.apart_outputs());
+                let shader_now = Shader { number, code, paints, matrices, bends, readings, apart };
+                self.shaders.insert(shader, shader_now);
             }
             None => drop(self.shaders.remove(&shader)),
         }
@@ -835,6 +883,27 @@ impl Catcher {
 
     pub fn pixel_shader(&mut self, shader: usize) {
         self.pixel_shader = shader;
+    }
+
+    /// The game sets one of the planes Direct3D 9 cuts what is drawn by.
+    pub fn clip_plane(&mut self, index: u32, plane: [f32; 4]) {
+        if let Some(kept) = self.clip_planes.get_mut(index as usize) {
+            *kept = plane;
+        }
+    }
+
+    /// What is drawn now goes into `texture`, one of the game's own pictures: what it is cut by, and its fog.
+    pub fn painted(&self, textures: &mut Textures, texture: usize) {
+        let matrix = self.matrix();
+        if matrix[3][..3] == [0.0; 3] {
+            return;
+        }
+        let model = self.shaders.get(&self.pixel_shader).map(|shader| shader.code.model());
+        let by_shader = self.vertex_shader != 0;
+        let planes = through::clip_planes(&self.states, &self.clip_planes, &matrix, by_shader);
+        let planes = planes.chain(through::tilted_near(&matrix));
+        let solid = self.blend() == Blend::None && self.states[state::Z_WRITE] != 0;
+        textures.painted(texture, planes, through::fog(&self.states, model), solid);
     }
 
     /// The game sets a render state; whether it is another than it was.
@@ -1244,6 +1313,19 @@ impl Catcher {
         {
             let mut shown = shader.code.textures().iter().filter_map(|at| textures.bound.get(*at));
             finish.mirror = shown.any(|texture| textures.mirror(*texture, camera));
+            let constants = &self.pixel_constants[..];
+            let (code, readings) = (&shader.code, &shader.readings[..]);
+            let ways =
+                self.shaders.get(&self.vertex_shader).map_or(&[][..], |vertex| &vertex.apart);
+            let vertex = (ways, &self.constants[..]);
+            let means = &mut self.means;
+            finish.through =
+                through::through(code, readings, constants, vertex, camera, textures, means);
+        }
+        let model = self.shaders.get(&self.pixel_shader).map(|shader| shader.code.model());
+        finish.through.fog_eye = through::fog(&self.states, model);
+        if finish.through != Through::default() {
+            trace::note(|| format!("through {:?}", finish.through));
         }
         const ALWAYS: u32 = 8;
         let tested = self.states[state::Z_TEST] != 0 && self.states[state::Z_FUNCTION] != ALWAYS;
@@ -1565,7 +1647,15 @@ mod tests {
     fn what_is_moved_with_a_world_beside_is_not_kept() {
         let code = crate::shader::tests::lit();
         let (paints, matrices, bends) = (code.paints(), code.matrices(), code.bends());
-        let shader = Shader { number: 1, code, paints, matrices, bends };
+        let shader = Shader {
+            number: 1,
+            code,
+            paints,
+            matrices,
+            bends,
+            readings: Vec::new(),
+            apart: Vec::new(),
+        };
         let nothing = [(u32::MAX, 0..2), (u32::MAX, 0..3), (u32::MAX, 3..4)];
         let needs = Needs::of(&shader, nothing, 4, true, |_, _| false);
         let needed = needs.needed.expect("plain");

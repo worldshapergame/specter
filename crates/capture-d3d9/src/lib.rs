@@ -15,6 +15,7 @@ mod scene;
 mod shader;
 mod sky;
 mod sun;
+mod through;
 mod trace;
 
 use std::ffi::c_void;

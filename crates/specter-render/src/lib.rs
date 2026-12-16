@@ -21,6 +21,7 @@ mod shelf;
 mod spare;
 mod store;
 mod textures;
+mod through;
 
 pub use gpu::{Device, Gpu, QueueLock};
 pub use kept::Kept;
@@ -30,6 +31,7 @@ pub use options::{Light, Options};
 pub use renderer::{Game, Renderer, Shot, Target, View};
 pub use specter_vendor::reconstruction::Model;
 pub use store::{Finish, Shown, Still, Store, Told};
+pub use through::{Behind, Fog, Ramp, Through};
 
 /// Why something on the graphics card could not be done.
 #[derive(Debug)]

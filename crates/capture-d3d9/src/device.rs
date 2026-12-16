@@ -183,6 +183,9 @@ seen! {
     47 set_viewport(to: *const Viewport)
         // SAFETY: null, or the game's viewport.
         |live| if let Some(to) = unsafe { to.as_ref() } { live.viewport(to.area, to.depth) };
+    55 set_clip_plane(index: u32, plane: *const [f32; 4])
+        // SAFETY: null, or the game's four numbers.
+        |live| if let Some(plane) = unsafe { plane.as_ref() } { live.clip_plane(index, *plane) };
     57 set_render_state(state: u32, value: u32)
         |live| live.render_state(state, value);
     65 set_texture(stage: u32, texture: *mut c_void)

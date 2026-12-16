@@ -38,6 +38,8 @@ pub struct Means {
     kept: HashMap<(usize, [u32; 4]), Kept>,
     /// Frames so far.
     frame: u64,
+    /// The colours of strips read in this frame, by address.
+    strips: HashMap<usize, Option<[[f32; 3]; 4]>>,
 }
 
 /// What was read of a texture, and when.
@@ -84,7 +86,6 @@ impl Means {
     /// # Safety
     /// As [`of`](Means::of), and not 0.
     unsafe fn read(&mut self, texture: usize) -> Option<[f32; 4]> {
-        type Desc = unsafe extern "system" fn(*mut c_void, u32, *mut [u32; 8]) -> i32;
         type Lock =
             unsafe extern "system" fn(*mut c_void, u32, *mut Locked, *const c_void, u32) -> i32;
         type Unlock = unsafe extern "system" fn(*mut c_void, u32) -> i32;
@@ -135,11 +136,139 @@ impl Means {
         }
     }
 
+    /// The colours of a strip of a texture, a few texels across or down and many the other way, as light: at 0, 1/3,
+    /// 2/3 and 1 of the way along its long side, through its middle. `None`: it is no strip, or cannot be read here.
+    ///
+    /// # Safety
+    /// As [`of`](Means::of).
+    pub unsafe fn strip(&mut self, texture: usize) -> Option<[[f32; 3]; 4]> {
+        if texture == 0 {
+            return None;
+        }
+        if let Some(strip) = self.strips.get(&texture) {
+            return *strip;
+        }
+        // SAFETY: by the caller's word.
+        let strip = unsafe { read_strip(texture) };
+        self.strips.insert(texture, strip);
+        strip
+    }
+
     /// A new frame begins: what is bound may have been made anew at the same address.
     pub fn next(&mut self) {
         self.now.clear();
+        self.strips.clear();
         self.frame += 1;
     }
+}
+
+type Desc = unsafe extern "system" fn(*mut c_void, u32, *mut [u32; 8]) -> i32;
+
+/// How large a flat texture is at its largest, across and down. `None`: it is no flat one.
+///
+/// # Safety
+/// `texture` is 0 or the address of a live texture of Direct3D 9's.
+pub unsafe fn size(texture: usize) -> Option<(u32, u32)> {
+    if texture == 0 {
+        return None;
+    }
+    let texture_com = Com(texture as *mut c_void);
+    let mut desc = [0_u32; 8];
+    // SAFETY: a live texture, and these are the signatures of the functions in those slots.
+    unsafe {
+        if texture_com.function::<Unary<u32>>(GET_TYPE)(texture_com.0) != FLAT
+            || texture_com.function::<Desc>(GET_LEVEL_DESC)(texture_com.0, 0, &mut desc) < 0
+        {
+            return None;
+        }
+    }
+    Some((desc[6], desc[7]))
+}
+
+/// So few texels across or down at most, and so many the other way at least, make a strip.
+const STRIP: (u32, u32) = (4, 8);
+
+/// Whether a picture so large across and down is a strip.
+pub fn is_strip((width, height): (u32, u32)) -> bool {
+    let (few, many) = STRIP;
+    width <= few && height >= many || height <= few && width >= many
+}
+
+/// # Safety
+/// As [`size`], and not 0.
+unsafe fn read_strip(texture: usize) -> Option<[[f32; 3]; 4]> {
+    type Lock = unsafe extern "system" fn(*mut c_void, u32, *mut Locked, *const c_void, u32) -> i32;
+    type Unlock = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    let texture_com = Com(texture as *mut c_void);
+    // SAFETY: by the caller's word.
+    let (width, height) = unsafe { size(texture)? };
+    if !is_strip((width, height)) {
+        return None;
+    }
+    let mut desc = [0_u32; 8];
+    let mut locked = Locked { pitch: 0, bits: std::ptr::null() };
+    // SAFETY: a live flat texture, and these are the signatures of the functions in those slots.
+    unsafe {
+        texture_com.function::<Desc>(GET_LEVEL_DESC)(texture_com.0, 0, &mut desc);
+        let [format, _, _, pool, ..] = desc;
+        if pool == ON_THE_CARD
+            || texture_com.function::<Lock>(LOCK_RECT)(
+                texture_com.0,
+                0,
+                &mut locked,
+                std::ptr::null(),
+                ONLY_READ,
+            ) < 0
+        {
+            return None;
+        }
+        let rows = if block(format).is_some() { height.div_ceil(4) } else { height };
+        let mut strip = None;
+        if !locked.bits.is_null() && locked.pitch > 0 {
+            let bytes =
+                std::slice::from_raw_parts(locked.bits, locked.pitch as usize * rows as usize);
+            strip = along(format, width, height, locked.pitch as usize, bytes);
+        }
+        texture_com.function::<Unlock>(UNLOCK_RECT)(texture_com.0, 0);
+        strip
+    }
+}
+
+/// Of a picture as in [`average`], the colours at 0, 1/3, 2/3 and 1 of the way along its long side through its
+/// middle, as light.
+fn along(
+    format: u32,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bytes: &[u8],
+) -> Option<[[f32; 3]; 4]> {
+    let (width, height) = (width.max(1) as usize, height.max(1) as usize);
+    let across = width >= height;
+    let long = if across { width } else { height };
+    let mut colors = [[0.0; 3]; 4];
+    for (i, color) in colors.iter_mut().enumerate() {
+        let along = i * (long - 1) / 3;
+        let (x, y) = if across { (along, height / 2) } else { (width / 2, along) };
+        let texel = match block(format) {
+            Some(size) => {
+                let at = y / 4 * pitch + x / 4 * size;
+                unpack(format, bytes.get(at..at + size)?)[y % 4 * 4 + x % 4]
+            }
+            None => {
+                let size = texel_size(format)?;
+                let at = y * pitch + x * size;
+                texel(format, bytes.get(at..at + size)?)?
+            }
+        };
+        *color = std::array::from_fn(|part| light(texel[part]));
+    }
+    Some(colors)
+}
+
+/// Light from a colour as pictures keep it (sRGB).
+pub fn light(color: f32) -> f32 {
+    if color <= 0.04045 { color / 12.92 } else { ((color + 0.055) / 1.055).powf(2.4) }
 }
 
 /// How many bytes a block of four by four texels takes, for a format that is packed so.
@@ -356,6 +485,23 @@ mod tests {
         assert!(near(mean, [0.5, 0.0, 0.5, (1.0 + 128.0 / 255.0) / 2.0]), "{mean:?}");
         assert_eq!(average(50, 1, 1, 4, &[51]), Some([0.2, 0.2, 0.2, 1.0]));
         assert_eq!(average(113, 1, 1, 8, &[0; 8]), None);
+    }
+
+    #[test]
+    fn a_strip_is_read_along_its_long_side_as_light() {
+        // Ten texels across in X8R8G8B8, red rising from 0 to 255 in even steps; twice that many down, green falling
+        let across: Vec<u8> = (0..10).flat_map(|i| [0, 0, (i * 255 / 9) as u8, 0]).collect();
+        let colors = along(22, 10, 1, 40, &across).expect("colours");
+        let red: Vec<f32> = colors.iter().map(|color| color[0]).collect();
+        let expected = [0, 3, 6, 9].map(|i| light((i * 255 / 9) as f32 / 255.0));
+        assert!(red.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{red:?}");
+        assert!(colors.iter().all(|color| color[1] == 0.0 && color[2] == 0.0));
+        let down: Vec<u8> = (0..19).flat_map(|i| [0, 255 - (i * 255 / 18) as u8, 0, 0]).collect();
+        let colors = along(22, 1, 19, 4, &down).expect("colours");
+        assert_eq!(colors[0][1], 1.0);
+        assert_eq!(colors[3][1], 0.0);
+        assert!(colors[1][1] > colors[2][1]);
+        assert!((light(0.5) - 0.214).abs() < 1e-3);
     }
 
     #[test]

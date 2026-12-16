@@ -6,6 +6,9 @@ use specter_core::scene::Says;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+mod places;
+pub use places::Reading;
+
 /// What a value between the two shaders is for: `D3DDECLUSAGE`, and its number.
 pub type Meaning = (u8, u8);
 
@@ -28,6 +31,8 @@ mod register {
     pub const OUTPUT: u32 = 6;
     pub const PIXEL_OUT: u32 = 8;
     pub const SAMPLER: u32 = 10;
+    /// Where the pixel is in the picture (0), and which side of the triangle is seen (1).
+    pub const MISC: u32 = 17;
     /// Whole numbers, yes and no, and how often a loop went round: none of them are followed here.
     pub const UNFOLLOWED: [u32; 3] = [7, 14, 15];
     pub const PREDICATE: u32 = 19;
@@ -106,6 +111,8 @@ struct Step {
     mask: [bool; 4],
     clamped: bool,
     sources: Vec<Source>,
+    /// What its operation token says besides which it is: for `texld`, 1 where the place is divided by its w first.
+    controls: u32,
 }
 
 /// Where a vertex shader has its matrices among the constants.
@@ -299,6 +306,7 @@ impl Code {
                         mask: [false; 4],
                         clamped: false,
                         sources: Vec::new(),
+                        controls: token >> 16 & 0xff,
                     };
                     let writes = !matches!(
                         op,
@@ -331,6 +339,11 @@ impl Code {
         code.reads = reads;
         code.mix = mix(&code);
         Some(code)
+    }
+
+    /// Its shader model: 2 or 3.
+    pub fn model(&self) -> u32 {
+        self.major
     }
 
     /// The second of its textures, where one goes over into another.
@@ -1755,19 +1768,19 @@ pub(crate) mod tests {
     const PLAIN: u32 = 0xe4;
     const W: u32 = 0xff;
 
-    fn reg(kind: u32, number: u32) -> u32 {
+    pub(crate) fn reg(kind: u32, number: u32) -> u32 {
         1 << 31 | (kind & 7) << 28 | (kind & 0x18) << 8 | number
     }
-    fn to(kind: u32, number: u32, mask: u32) -> u32 {
+    pub(crate) fn to(kind: u32, number: u32, mask: u32) -> u32 {
         reg(kind, number) | mask << 16
     }
-    fn from(kind: u32, number: u32, swizzle: u32) -> u32 {
+    pub(crate) fn from(kind: u32, number: u32, swizzle: u32) -> u32 {
         reg(kind, number) | swizzle << 16
     }
-    fn step(op: u32, parts: &[u32]) -> Vec<u32> {
+    pub(crate) fn step(op: u32, parts: &[u32]) -> Vec<u32> {
         [&[op | (parts.len() as u32) << 24], parts].concat()
     }
-    fn shader(version: u32, steps: &[Vec<u32>]) -> Code {
+    pub(crate) fn shader(version: u32, steps: &[Vec<u32>]) -> Code {
         let tokens = [&[version], &steps.concat()[..], &[op::END]].concat();
         Code::read(&tokens).expect("a whole shader")
     }
