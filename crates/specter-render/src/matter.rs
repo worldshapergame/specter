@@ -12,7 +12,7 @@ use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
-use specter_core::clues::Clues;
+use specter_core::clues::{Clue, Clues};
 use specter_core::say;
 use specter_core::scene::{Blend, Gloss, Leans, Says};
 use std::collections::HashMap;
@@ -198,7 +198,7 @@ struct Job {
     learned: u64,
     wide: [u32; 2],
     deep: f32,
-    unused: u32,
+    holes: f32,
 }
 
 /// `Job` in shaders/deepen.slang.
@@ -317,6 +317,7 @@ impl Matter {
             deep: from.heights.map_or(0.0, |(_, deep)| f32::from_bits(deep)),
             learned: learned.map_or(0, |thought| thought.room),
             wide: learned.map_or([0; 2], |thought| thought.size),
+            holes: from.clues.get(Clue::Cut).unwrap_or(0.0),
             ..Job::zeroed()
         };
         let (device, commands) = (&gpu.device, work.commands);
@@ -344,6 +345,7 @@ impl Matter {
                     before: before.map_or([0; 2], |before| before.size),
                     size: level.size,
                     step: if before.is_some() { made::HALVE } else { 0 },
+                    stuff: learned.map_or(0, |thought| thought.kinds),
                     ..all
                 },
                 level.size,

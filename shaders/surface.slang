@@ -12,6 +12,14 @@ static const float GLOSS_STEPS = 32;
 // What is smoother than this mirrors by itself, with a ray of its own.
 static const float POLISHED = 0.3;
 
+// How much it gives back the flattest light of all. Anything does all of that, even water, which gives back 2% of what
+// falls on it straight. What is said to give back less than any solid or fluid is not one surface but many, standing up
+// with gaps in between, as grass: what could mirror the sky at the eye is hidden among the others.
+float flattest(float reflects)
+{
+    return saturate(reflects * 50);
+}
+
 float2 glossOf(Gloss gloss, float upright)
 {
     float2 at = float2(sqrt(saturate(upright)), gloss.rough) * ((GLOSS_STEPS - 1) / GLOSS_STEPS) + 0.5 / GLOSS_STEPS;
@@ -22,7 +30,7 @@ float2 glossOf(Gloss gloss, float upright)
 float givenBack(Gloss gloss, float upright)
 {
     float2 both = glossOf(gloss, upright);
-    return gloss.reflects > 0 ? saturate(gloss.reflects * both.x + both.y) : 0;
+    return gloss.reflects > 0 ? saturate(gloss.reflects * both.x + flattest(gloss.reflects) * both.y) : 0;
 }
 
 // Made by specter-core's metals.rs: across how much of its colour is red, down how much is blue
@@ -51,6 +59,7 @@ Bands asMetal(inout Gloss gloss, float3 color, float upright)
     Bands straight = metalBands(color) * gloss.metal + Bands(gloss.reflects * (1 - gloss.metal));
     gloss.reflects = straight.brightness();
     float2 both = glossOf(gloss, upright);
+    both.y *= flattest(gloss.reflects);
     float all = both.x + both.y;
     Bands once = straight * both.x + Bands(both.y);
     Bands more = straight * (1 / max(all, 0.01) - 1) + Bands(1);
@@ -129,7 +138,7 @@ struct Skin
     {
         float less = saturate(1 - met);
         float square = less * less;
-        return reflects + (1 - reflects) * square * square * less;
+        return reflects + (flattest(reflects) - reflects) * square * square * less;
     }
 
     // How bright it is for each brightness of light from there as from a mirror. `wide`: half the angle of what it comes

@@ -771,6 +771,8 @@ Gloss glossAt<P : Print>(Material m, Surface s, P footprint)
     gloss.rough = says.a;
     gloss.metal = saturate(says.r * 1.25 - 0.125);
     gloss.lifts = says.g * (63.0 / 32);
+    float open = 1 - says.b;
+    gloss.reflects *= open * open;
     return gloss;
 }
 

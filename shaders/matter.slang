@@ -7,7 +7,7 @@ struct Place
     float2 lean;  // right and down
     float spread; // the mean square of that, over all places this one stands for
     float rough;  // the mean fourth power, which adds up as the leaning of tiny mirrors does
-    uint like;    // a byte each: how much is metal, how much brighter than the texture, nothing yet, how far it looks out
+    uint like;    // a byte each: how much is metal, how much brighter than the texture, how much is hidden in gaps, how far it looks out
     // For shaders/deepen.slang: how much higher the next place to the right is and the next one down, going by how it leans;
     // and how high this one is, going by something else. A place is 1 wide; but if it is not known how high the heights of a
     // texture are, what they are counted in is not either
@@ -39,7 +39,7 @@ struct Job
     uint64_t learned_; // a `Verdict`, then what the network says of each place: two times four halves; or 0
     uint2 wide;        // so many places there are, `MARGIN` of them beyond each edge
     float deep;        // how far it is from the lowest to the highest that `heights` has, as a share of the texture's width
-    uint unused;
+    float holes;       // how much of it is cut out along the texture's alpha: leaves one by one, say
 };
 
 // As in shaders/net.slang
@@ -131,6 +131,65 @@ void learned(uint2 at, out float4 first, out float4 second)
     }
 }
 
+// So many kinds of material there are, and for every 4 by 4 places the network says how likely each is.
+static const uint KINDS = 16;
+static const uint CELL = 4;
+
+// What nobody sees in a flat picture of grass or moss, nor in a scan of it: it is all blades that stand up, and lean
+// as much as 2 to 1 and more. Few of them face the sky, and those are deep in between. Earth and snow are crumbs too
+// small to be seen, which lean by some 30 degrees.
+static const uint EARTH = 10;
+static const uint PLANTS = 11;
+static const uint SNOW = 15;
+static const float CRUMBS = 0.3;
+static const float BLADES = 1;
+static const float IN_GAPS = 0.75;
+
+// How likely each kind is for some of it, as logarithms that do not add up to anything.
+void likelyAt(uint2 cell, float share, inout float4 likely[KINDS / 4])
+{
+    Four* first = (Four*)job.stuff + (cell.y * (job.wide.x / CELL) + cell.x) * (KINDS / 4);
+    float4 says[KINDS / 4];
+    float all = 0;
+    for (uint k = 0; k < KINDS / 4; k++)
+    {
+        says[k] = float4(first[k]);
+        all += dot(exp(min(says[k], 60)), 1);
+    }
+    for (uint k = 0; k < KINDS / 4; k++)
+        likely[k] += max(says[k] - log(all), -7) * share;
+}
+
+// How much is hidden in gaps there; and what smaller ones than can be seen make of it leaning, squared.
+float2 gapsAt(uint2 at)
+{
+    Verdict* verdict = (Verdict*)job.learned_;
+    float2 from = (float2(at) + 0.5) / job.size * (job.wide - 2 * MARGIN) / CELL - 0.5 + MARGIN / CELL;
+    uint2 corner = uint2(from);
+    float2 part = from - corner;
+    float4 likely[KINDS / 4];
+    for (uint k = 0; k < KINDS / 4; k++)
+        likely[k] = float4(verdict->likely[k]);
+    for (uint i = 0; i < 4; i++)
+    {
+        uint2 next = uint2(i & 1, i >> 1);
+        float2 by = select(next == 1, part, 1 - part);
+        likelyAt(corner + next, by.x * by.y, likely);
+    }
+    float most = -1e9;
+    for (uint k = 0; k < KINDS; k++)
+        most = max(most, likely[k / 4][k % 4]);
+    float all = 0;
+    for (uint k = 0; k < KINDS / 4; k++)
+    {
+        likely[k] = exp(likely[k] - most);
+        all += dot(likely[k], 1);
+    }
+    float blades = likely[PLANTS / 4][PLANTS % 4] / all * (1 - job.holes);
+    float crumbs = (likely[EARTH / 4][EARTH % 4] + likely[SNOW / 4][SNOW % 4]) / all;
+    return float2(blades * IN_GAPS, blades * BLADES + crumbs * CRUMBS);
+}
+
 // How high it is there by the texture of heights, in places.
 float highAt(int2 at)
 {
@@ -187,6 +246,7 @@ Place look(uint2 at)
     if (job.powers >= 0)
         polished = min(pow(2 / (lerp(job.least, job.most, read(job.powers, at).r) + 2), 0.25), job.rough);
     float rough = lerp(job.rough, polished, polish), metal = job.metal, lift = 1;
+    float2 gaps = 0;
     if (job.learned_ != 0)
     {
         float4 first, second;
@@ -206,10 +266,11 @@ Place look(uint2 at)
         rough = exp(lerp(-log(1 + exp(-first.z)), log(max(rough, 0.02)), says));
         metal = max(metal, 1 / (1 + exp(-first.w - verdict->metal)));
         lift = exp(verdict->light - second.y);
+        gaps = gapsAt(at) * (1 - saturate(metal));
     }
     rough *= rough;
-    place.rough = rough * rough;
-    place.like = bytes(float4(metal, lift * (32.0 / 63), 0, outwards));
+    place.rough = rough * rough + gaps.y;
+    place.like = bytes(float4(metal, lift * (32.0 / 63), gaps.x, outwards));
     return place;
 }
 
@@ -266,29 +327,29 @@ uint2 block(float values[16], float by, int lowest)
     return eighths(values, max(int(round(least * by)), lowest), min(int(round(most * by)), int(by)));
 }
 
-// Two numbers for each of sixteen places, as red and green of two colours and two bits each.
-uint2 colors(float2 values[16])
+// Three numbers for each of sixteen places, as two colours and two bits each.
+uint2 colors(float3 values[16])
 {
-    float2 least = 1, most = 0, middle = 0;
+    float3 least = 1, most = 0, middle = 0;
     for (uint i = 0; i < 16; i++)
     {
         least = min(least, values[i]);
         most = max(most, values[i]);
         middle += values[i] / 16;
     }
-    float together = 0;
+    // (what gets less where the one that changes most gets more goes the other way)
+    float3 range = most - least;
+    uint leads = range.x >= range.y && range.x >= range.z ? 0 : range.y >= range.z ? 1 : 2;
+    float3 together = 0;
     for (uint i = 0; i < 16; i++)
-        together += (values[i].x - middle.x) * (values[i].y - middle.y);
-    if (together < 0)
-    {
-        float swap = least.y;
-        least.y = most.y;
-        most.y = swap;
-    }
-    float2 steps = float2(31, 63);
-    uint2 a = uint2(round(least * steps)), b = uint2(round(most * steps));
-    uint2 all = uint2(a.x << 11 | a.y << 5 | (b.x << 11 | b.y << 5) << 16, 0);
-    float2 way = b / steps - a / steps;
+        together += (values[i][leads] - middle[leads]) * (values[i] - middle);
+    float3 low = select(together < 0, most, least);
+    most = select(together < 0, least, most);
+    least = low;
+    float3 steps = float3(31, 63, 31);
+    uint3 a = uint3(round(least * steps)), b = uint3(round(most * steps));
+    uint2 all = uint2(a.x << 11 | a.y << 5 | a.z | (b.x << 11 | b.y << 5 | b.z) << 16, 0);
+    float3 way = b / steps - a / steps;
     float far = dot(way, way);
     if (far == 0)
         return all;
@@ -301,9 +362,6 @@ uint2 colors(float2 values[16])
     return all;
 }
 
-// So many kinds of material there are, and for every 4 by 4 places the network says how likely each is.
-static const uint KINDS = 16;
-static const uint CELL = 4;
 // Its brightness, as a logarithm, hardly ever changes by more from one place to the next; see shaders/grain.slang
 static const float MOST_CHANGE = 0.5;
 
@@ -330,27 +388,13 @@ void grain(uint2 at)
     uint2 cells = job.size / CELL;
     if (any(at >= cells))
         return;
-    Four* kinds = (Four*)job.stuff;
     Verdict* verdict = (Verdict*)job.learned_;
-    uint across = job.wide.x / CELL;
     float4 likely[KINDS / 4];
     for (uint k = 0; k < KINDS / 4; k++)
         likely[k] = float4(verdict->likely[k]);
     // (what those around it are counts too: a surface is hardly ever another one for so few places)
     for (uint i = 0; i < 9; i++)
-    {
-        uint2 from = at + MARGIN / CELL + uint2(i % 3, i / 3) - 1;
-        uint first = (from.y * across + from.x) * (KINDS / 4);
-        float4 says[KINDS / 4];
-        float all = 0;
-        for (uint k = 0; k < KINDS / 4; k++)
-        {
-            says[k] = float4(kinds[first + k]);
-            all += dot(exp(min(says[k], 60)), 1);
-        }
-        for (uint k = 0; k < KINDS / 4; k++)
-            likely[k] += max(says[k] - log(all), -7) / 9;
-    }
+        likelyAt(at + MARGIN / CELL + uint2(i % 3, i / 3) - 1, 1.0 / 9, likely);
     uint kind = 0;
     float most = -1e9;
     for (uint k = 0; k < KINDS; k++)
@@ -396,7 +440,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Place whole = *job.last;
     bool flat = length(whole.lean) > 0.5 || parts(whole.like).w < 0.35;
     float right[16], down[16], rough[16];
-    float2 like[16];
+    float3 like[16];
     for (uint i = 0; i < 16; i++)
     {
         uint2 from = min(at * 4 + uint2(i % 4, i / 4), job.before - 1);
@@ -405,7 +449,7 @@ void main(uint3 id : SV_DispatchThreadID)
         right[i] = flat ? 0 : one.lean.x;
         down[i] = flat ? 0 : one.lean.y;
         rough[i] = clamp(pow(one.rough + lost, 0.25), 0.02, 1);
-        like[i] = parts(one.like).xy;
+        like[i] = parts(one.like).xyz;
     }
     uint number = at.y * across.x + at.x;
     if (job.leans >= 0 || job.heights >= 0 || job.learned_ != 0)
