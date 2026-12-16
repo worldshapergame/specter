@@ -57,6 +57,7 @@ dependencies = [
  "game-gmod",
  "specter-core",
  "specter-render",
+ "specter-settings",
  "specter-vk",
  "windows-sys",
 ]
@@ -274,7 +275,15 @@ dependencies = [
  "bytemuck",
  "gpu-allocator",
  "specter-core",
+ "specter-settings",
  "specter-vendor",
+]
+
+[[package]]
+name = "specter-settings"
+version = "0.0.1"
+dependencies = [
+ "specter-core",
 ]
 
 [[package]]

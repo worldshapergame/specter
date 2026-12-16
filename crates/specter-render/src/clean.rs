@@ -23,22 +23,44 @@ pub struct Cleaner {
     model: Model,
     /// It was tried, and does not work here.
     failed: bool,
+    /// Pictures are to be cleaned.
+    wanted: bool,
 }
 
 impl Cleaner {
     /// Starts it on a thread of its own: it takes seconds.
     pub fn new(gpu: &Gpu, model: Option<Model>) -> Self {
-        let state = match (&gpu.vendor, model) {
-            (Some(card), Some(_)) => {
+        let state = match model {
+            Some(_) => Self::start(gpu),
+            None => State::Off,
+        };
+        let wanted = model.is_some();
+        let model = model.unwrap_or(Model::Usual);
+        Cleaner { feature: None, old: Vec::new(), state, model, failed: false, wanted }
+    }
+
+    fn start(gpu: &Gpu) -> State {
+        match &gpu.vendor {
+            Some(card) => {
                 let card = *card;
                 let start = move || Session::start(&card);
                 let thread = std::thread::Builder::new().name("specter cleaning".into());
                 thread.spawn(start).map_or(State::Off, State::Starting)
             }
-            _ => State::Off,
-        };
-        let model = model.unwrap_or(Model::Usual);
-        Cleaner { feature: None, old: Vec::new(), state, model, failed: false }
+            None => State::Off,
+        }
+    }
+
+    /// Another model from the next frame on, or none: a session once started is kept, for being chosen again.
+    pub fn choose(&mut self, gpu: &Gpu, model: Option<Model>) {
+        self.wanted = model.is_some();
+        if let Some(model) = model {
+            // (the feature is made anew for it when its sizes are next asked for)
+            self.model = model;
+            if matches!(self.state, State::Off) && !self.failed {
+                self.state = Self::start(gpu);
+            }
+        }
     }
 
     /// Whether the next frame can be cleaned.
@@ -56,7 +78,7 @@ impl Cleaner {
                 Err(_) => say!("no Ray Reconstruction: its start broke"),
             }
         }
-        matches!(self.state, State::On(_)) && !self.failed
+        matches!(self.state, State::On(_)) && !self.failed && self.wanted
     }
 
     /// Waits for it to be ready, or not to be.

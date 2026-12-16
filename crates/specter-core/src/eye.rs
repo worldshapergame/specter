@@ -21,6 +21,19 @@ const FAINTEST: f32 = 1e-4;
 /// to all of the dark.)
 const NERVES: [f32; 2] = [1.5, 3.0];
 const PUPIL: [f32; 2] = [1.0, 3.0];
+
+/// Those, as they may be chosen: seconds to more light and to less.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Speeds {
+    pub nerves: [f32; 2],
+    pub pupil: [f32; 2],
+}
+
+impl Default for Speeds {
+    fn default() -> Self {
+        Speeds { nerves: NERVES, pupil: PUPIL }
+    }
+}
 /// It leaves things as they are up to this many powers of two away, and stops this close.
 const ENOUGH: f32 = 0.2;
 const THERE: f32 = 0.02;
@@ -125,13 +138,14 @@ pub struct Eye {
     wants: f32,
     /// It has not seen anything yet of what it looks at now.
     opens: bool,
+    pub speeds: Speeds,
 }
 
 impl Default for Eye {
     fn default() -> Self {
         let pupil = Slow { at: pupil(DAY), ..Slow::default() };
         let nerves = Slow { at: (BRIGHT / DAY).log2() - pupil.at, ..Slow::default() };
-        Eye { nerves, pupil, wants: nerves.at + pupil.at, opens: true }
+        Eye { nerves, pupil, wants: nerves.at + pupil.at, opens: true, speeds: Speeds::default() }
     }
 }
 
@@ -149,8 +163,8 @@ impl Eye {
             self.nerves = Slow { at: nerves, ..Slow::default() };
             self.pupil = Slow { at: pupil, ..Slow::default() };
         }
-        self.nerves.go(nerves, seconds, NERVES);
-        self.pupil.go(pupil, seconds, PUPIL);
+        self.nerves.go(nerves, seconds, self.speeds.nerves);
+        self.pupil.go(pupil, seconds, self.speeds.pupil);
     }
 
     /// What brightness is multiplied by for the screen, where 1 is white.

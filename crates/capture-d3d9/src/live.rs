@@ -120,6 +120,10 @@ pub struct Live {
     wishes: Option<Sender<Option<String>>>,
     loader: Option<JoinHandle<()>>,
     broken: bool,
+    /// The settings as last taken (`specter_settings::generation`).
+    tuned: u64,
+    /// Specter's picture is wanted: its menu can switch it off, to compare with the game's own.
+    wanted: bool,
 }
 
 /// One picture on its way through DXVK's command thread.
@@ -278,6 +282,8 @@ impl Live {
             wishes: Some(wishes),
             loader: Some(loader),
             broken: false,
+            tuned: specter_settings::generation(),
+            wanted: wanted(),
         };
         live.after_reset();
         // Kept, so that the device cannot go before everything made on it
@@ -775,7 +781,19 @@ impl Live {
                 self.place = place;
             }
         }
-        self.on = !self.broken && self.shared.ready.load(Relaxed);
+        let tuned = specter_settings::generation();
+        if tuned != self.tuned {
+            self.tuned = tuned;
+            let wanted = wanted();
+            if wanted && !self.wanted {
+                // (what was caught before it was switched off is of another time)
+                self.catcher.start_over();
+            }
+            self.wanted = wanted;
+            let options = Options::chosen();
+            self.shared.with(|renderer| renderer.retune(options));
+        }
+        self.on = !self.broken && self.wanted && self.shared.ready.load(Relaxed);
         if let Some(game) = &self.game {
             game.follow(self.on);
         }
@@ -811,7 +829,8 @@ impl Live {
         let Some(matrix) = seen.or(self.world) else { return };
         self.down = true;
         if !self.on {
-            self.shared.waits.store(true, Relaxed);
+            // (switched off in the menu, the game's own picture is not a wait)
+            self.shared.waits.store(self.wanted, Relaxed);
             return;
         }
         let Some(camera) = view::camera(&matrix) else { return };
@@ -960,6 +979,11 @@ impl std::fmt::Display for Counted {
     }
 }
 
+/// Whether Specter's picture is wanted rather than the game's own (`SPECTER_ON=off`).
+fn wanted() -> bool {
+    specter_settings::var("SPECTER_ON").as_deref() != Some("off")
+}
+
 /// The loading thread: makes the renderer, then gets ready whatever place the game goes to.
 fn load(
     shared: &Shared,
@@ -968,7 +992,7 @@ fn load(
     wished: &Receiver<Option<String>>,
 ) -> Result<(), Failed> {
     let start = std::time::Instant::now();
-    let renderer = Renderer::new(Gpu::new(card)?, Options::from_env())?;
+    let renderer = Renderer::new(Gpu::new(card)?, Options::chosen())?;
     let store = renderer.store();
     *shared.renderer.lock().map_err(|_| "the renderer broke")? = Some(renderer);
     say!("renderer ready in {:.2} s", start.elapsed().as_secs_f32());

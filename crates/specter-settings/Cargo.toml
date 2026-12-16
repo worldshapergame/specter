@@ -1,0 +1,10 @@
+[package]
+name = "specter-settings"
+description = "What can be chosen about Specter while it runs: the menu's knobs, the file they are kept in, and presets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+specter-core = { workspace = true }

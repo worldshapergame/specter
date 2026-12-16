@@ -1,0 +1,396 @@
+//! Everything the menu can change, in one table. A knob is known by the name of the environment variable that sets it
+//! too, so a test run and the menu say the same thing in the same words. A knob that is not set has no value at all:
+//! whoever reads it then does as it always did.
+
+/// When a change is seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// From the next frame.
+    Now,
+    /// When the next map is loaded.
+    NextMap,
+    /// When the game starts again.
+    Restart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// On or off. What each of the two is written as; `None`: not set.
+    Toggle { on: Option<&'static str>, off: Option<&'static str> },
+    /// A number. The handle goes over `slider`; a typed one may be anything within `limits`.
+    Number {
+        slider: (f32, f32),
+        limits: (f32, f32),
+        /// Steps on the slider are even on the logarithm.
+        log: bool,
+        unit: &'static str,
+        /// What not setting it means, where that is something else than a number: the eye's own exposure, say.
+        unset: Option<&'static str>,
+    },
+    /// One of a few; `None` as a value: not set.
+    Choice(&'static [(Option<&'static str>, &'static str)]),
+    /// A word or a path.
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Knob {
+    /// Also the environment variable that sets it, which wins over the menu.
+    pub name: &'static str,
+    pub label: &'static str,
+    pub section: &'static str,
+    pub kind: Kind,
+    /// What a number is where it is not set, for the slider; the one who reads the knob decides it.
+    pub usual: f32,
+    pub effect: Effect,
+    /// One sentence for the tooltip.
+    pub help: &'static str,
+}
+
+/// Why a value is not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal(pub String);
+
+impl Knob {
+    /// The value as it is to be kept, or why it cannot be.
+    pub fn accept(&self, value: &str) -> Result<String, Refusal> {
+        let value = value.trim();
+        match self.kind {
+            Kind::Toggle { on, off } => {
+                let known = [on, off].into_iter().flatten().any(|word| word == value);
+                if known {
+                    Ok(value.to_owned())
+                } else {
+                    Err(Refusal(format!("{} takes on or off", self.label)))
+                }
+            }
+            Kind::Number { limits: (least, most), .. } => {
+                let number = value.parse::<f32>().ok().filter(|number| number.is_finite());
+                match number {
+                    Some(number) if (least..=most).contains(&number) => Ok(number.to_string()),
+                    _ => Err(Refusal(format!(
+                        "{} takes {} to {}",
+                        self.label,
+                        short(least),
+                        short(most)
+                    ))),
+                }
+            }
+            Kind::Choice(choices) => {
+                if choices.iter().any(|(word, _)| *word == Some(value)) {
+                    Ok(value.to_owned())
+                } else {
+                    let words: Vec<_> = choices.iter().map(|(_, label)| *label).collect();
+                    Err(Refusal(format!("{} takes {}", self.label, words.join(", "))))
+                }
+            }
+            Kind::Text if value.contains(['\n', '\r']) => {
+                Err(Refusal(format!("{} takes one line", self.label)))
+            }
+            Kind::Text => Ok(value.to_owned()),
+        }
+    }
+
+    /// Whether a toggle with this value (`None`: not set) is on.
+    pub fn is_on(&self, value: Option<&str>) -> bool {
+        match self.kind {
+            Kind::Toggle { on, .. } => value == on,
+            _ => false,
+        }
+    }
+}
+
+/// A number as short as it can be said.
+pub fn short(number: f32) -> String {
+    let text = format!("{number}");
+    if text.len() <= 8 { text } else { format!("{number:.4e}") }
+}
+
+const OFF: Option<&str> = Some("off");
+
+/// The knobs, section by section, in the order the menu shows them.
+pub static KNOBS: &[Knob] = &[
+    Knob {
+        name: "SPECTER_ON",
+        label: "Specter",
+        section: "Specter",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "Off shows the game's own picture, to compare.",
+    },
+    // The picture
+    Knob {
+        name: "SPECTER_MODEL",
+        label: "Ray Reconstruction",
+        section: "Picture",
+        kind: Kind::Choice(&[
+            (None, "NVIDIA's choice"),
+            (Some("d"), "model D"),
+            (Some("e"), "model E"),
+            (Some("f"), "model F"),
+            (OFF, "off"),
+        ]),
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "The network that cleans the traced picture; off shows it as it is traced.",
+    },
+    Knob {
+        name: "SPECTER_SCALE",
+        label: "Traced size",
+        section: "Picture",
+        kind: Kind::Number {
+            slider: (0.33, 1.0),
+            limits: (0.33, 1.0),
+            log: false,
+            unit: "of the screen",
+            unset: None,
+        },
+        usual: 2.0 / 3.0,
+        effect: Effect::Now,
+        help: "How many pixels are traced across and down for each one shown; only a cleaned picture can be smaller.",
+    },
+    Knob {
+        name: "SPECTER_SHARP",
+        label: "Texture sharpness",
+        section: "Picture",
+        kind: Kind::Number {
+            slider: (0.25, 2.0),
+            limits: (0.25, 2.0),
+            log: true,
+            unit: "pixel",
+            unset: None,
+        },
+        usual: 0.75,
+        effect: Effect::Now,
+        help: "How much of a pixel sees a texture at once: the less, the sharper, and the more it shimmers.",
+    },
+    Knob {
+        name: "SPECTER_CONTRAST",
+        label: "Screen contrast",
+        section: "Picture",
+        kind: Kind::Number {
+            slider: (0.5, 2.0),
+            limits: (0.5, 2.0),
+            log: false,
+            unit: "power",
+            unset: None,
+        },
+        usual: 1.15,
+        effect: Effect::Now,
+        help: "How much more contrast the screen has than the light itself; 1 is that of the light.",
+    },
+    Knob {
+        name: "SPECTER_EXPOSURE",
+        label: "Exposure",
+        section: "Picture",
+        kind: Kind::Number {
+            slider: (1e-6, 10.0),
+            limits: (1e-12, 1e12),
+            log: true,
+            unit: "times",
+            unset: Some("as the eye adapts"),
+        },
+        usual: 1.0 / 192.0,
+        effect: Effect::Now,
+        help: "What light is multiplied by to be shown, 1 being white; not set, the eye gets used to each place.",
+    },
+    Knob {
+        name: "SPECTER_JITTER",
+        label: "Jitter uncleaned",
+        section: "Picture",
+        kind: Kind::Toggle { on: Some("1"), off: None },
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "Moves each picture by part of a pixel even when it is not cleaned, for adding many up.",
+    },
+    // The light
+    Knob {
+        name: "SPECTER_LIGHT",
+        label: "Light",
+        section: "Light",
+        kind: Kind::Choice(&[(None, "live"), (Some("truth"), "slow reference")]),
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "The slow reference keeps and guesses nothing: what live light has to come out at.",
+    },
+    Knob {
+        name: "SPECTER_LEVELS",
+        label: "Light levels",
+        section: "Light",
+        kind: Kind::Choice(&[(None, "real"), (Some("game"), "the game's")]),
+        usual: 0.0,
+        effect: Effect::Restart,
+        help: "Real: the sun and lamps as strong as outside; the game's: the balance the map was made with.",
+    },
+    // The eye
+    Knob {
+        name: "SPECTER_EYE_BRIGHTER",
+        label: "Getting used to bright",
+        section: "Eye",
+        kind: Kind::Number {
+            slider: (0.1, 10.0),
+            limits: (0.01, 600.0),
+            log: true,
+            unit: "s",
+            unset: None,
+        },
+        usual: 1.5,
+        effect: Effect::Now,
+        help: "How long the eye's nerves take to get used to more light.",
+    },
+    Knob {
+        name: "SPECTER_EYE_DARKER",
+        label: "Getting used to dark",
+        section: "Eye",
+        kind: Kind::Number {
+            slider: (0.1, 30.0),
+            limits: (0.01, 600.0),
+            log: true,
+            unit: "s",
+            unset: None,
+        },
+        usual: 3.0,
+        effect: Effect::Now,
+        help: "How long the eye's nerves take to get used to less light.",
+    },
+    Knob {
+        name: "SPECTER_PUPIL_CLOSES",
+        label: "Pupil closing",
+        section: "Eye",
+        kind: Kind::Number {
+            slider: (0.1, 10.0),
+            limits: (0.01, 600.0),
+            log: true,
+            unit: "s",
+            unset: None,
+        },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "How long the pupil takes to close in bright light.",
+    },
+    Knob {
+        name: "SPECTER_PUPIL_OPENS",
+        label: "Pupil opening",
+        section: "Eye",
+        kind: Kind::Number {
+            slider: (0.1, 30.0),
+            limits: (0.01, 600.0),
+            log: true,
+            unit: "s",
+            unset: None,
+        },
+        usual: 3.0,
+        effect: Effect::Now,
+        help: "How long the pupil takes to open in the dark.",
+    },
+    // Surfaces
+    Knob {
+        name: "SPECTER_NET",
+        label: "Material recogniser",
+        section: "Surfaces",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Restart,
+        help: "Specter's own network that tells what each surface is made of; off goes by what the game says.",
+    },
+    Knob {
+        name: "SPECTER_FINER",
+        label: "Finer textures",
+        section: "Surfaces",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Restart,
+        help: "The network that draws textures finer than the game has them.",
+    },
+    Knob {
+        name: "SPECTER_GRAIN",
+        label: "Endless detail",
+        section: "Surfaces",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Restart,
+        help: "Grain of real materials, finer and finer however close the eye comes.",
+    },
+    // Changing Specter while it runs
+    Knob {
+        name: "SPECTER_LIVE",
+        label: "Live shaders folder",
+        section: "Live",
+        kind: Kind::Text,
+        usual: 0.0,
+        effect: Effect::Restart,
+        help: "Shaders compiled into this folder (tools/live/shaders.py) replace the built-in ones while the game runs.",
+    },
+];
+
+/// The knob of this name.
+pub fn knob(name: &str) -> Option<&'static Knob> {
+    KNOBS.iter().find(|knob| knob.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_once() {
+        for (at, knob) in KNOBS.iter().enumerate() {
+            assert!(knob.name.starts_with("SPECTER_"), "{}", knob.name);
+            assert!(
+                knob.name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            );
+            assert!(KNOBS[at + 1..].iter().all(|other| other.name != knob.name), "{}", knob.name);
+            assert!(!knob.help.is_empty() && knob.help.ends_with('.'), "{}", knob.name);
+        }
+    }
+
+    #[test]
+    fn numbers_fit() {
+        for knob in KNOBS {
+            if let Kind::Number { slider, limits, log, .. } = knob.kind {
+                assert!(
+                    limits.0 <= slider.0 && slider.0 < slider.1 && slider.1 <= limits.1,
+                    "{}",
+                    knob.name
+                );
+                assert!(!log || slider.0 > 0.0, "{}", knob.name);
+                assert!(
+                    (limits.0..=limits.1).contains(&knob.usual),
+                    "{}: its usual value is out of its limits",
+                    knob.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toggles_have_two_ways() {
+        for knob in KNOBS {
+            if let Kind::Toggle { on, off } = knob.kind {
+                assert_ne!(on, off, "{}", knob.name);
+            }
+        }
+    }
+
+    #[test]
+    fn accepting() {
+        let scale = knob("SPECTER_SCALE").unwrap();
+        assert_eq!(scale.accept(" 0.5 "), Ok("0.5".into()));
+        assert!(scale.accept("2").is_err());
+        assert!(scale.accept("NaN").is_err());
+        assert!(scale.accept("half").is_err());
+        let model = knob("SPECTER_MODEL").unwrap();
+        assert_eq!(model.accept("f"), Ok("f".into()));
+        assert!(model.accept("g").is_err());
+        let net = knob("SPECTER_NET").unwrap();
+        assert_eq!(net.accept("off"), Ok("off".into()));
+        assert!(net.accept("on").is_err());
+        assert!(net.is_on(None) && !net.is_on(Some("off")));
+        let jitter = knob("SPECTER_JITTER").unwrap();
+        assert!(jitter.is_on(Some("1")) && !jitter.is_on(None));
+        assert!(knob("SPECTER_LIVE").unwrap().accept("a\nb").is_err());
+    }
+}

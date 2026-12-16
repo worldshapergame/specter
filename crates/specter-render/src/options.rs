@@ -1,5 +1,6 @@
 //! What may be chosen about the picture.
 
+use specter_core::eye::Speeds;
 use specter_core::levels::Levels;
 use specter_vendor::reconstruction::Model;
 
@@ -27,6 +28,8 @@ pub struct Options {
     pub contrast: f32,
     /// How much of a texture counts as seen at once, as a share of a pixel that is shown: the less, the sharper it is.
     pub sharp: f32,
+    /// How fast the eye gets used to more light and to less.
+    pub eye: Speeds,
 }
 
 /// On a screen in a room, far darker than what it shows, a picture with the contrast of the light itself looks dull
@@ -50,6 +53,7 @@ impl Default for Options {
             exposure: None,
             contrast: CONTRAST,
             sharp: SHARP,
+            eye: Speeds::default(),
         }
     }
 }
@@ -57,10 +61,16 @@ impl Default for Options {
 impl Options {
     /// From `SPECTER_LEVELS` (game: lights as bright as the game has them), and for trying things out, `SPECTER_MODEL`
     /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth), `SPECTER_JITTER` (1),
-    /// `SPECTER_EXPOSURE` (what light is multiplied by), `SPECTER_CONTRAST` (1: that of the light itself) and
-    /// `SPECTER_SHARP` (so much of a pixel sees a texture at once).
+    /// `SPECTER_EXPOSURE` (what light is multiplied by), `SPECTER_CONTRAST` (1: that of the light itself),
+    /// `SPECTER_SHARP` (so much of a pixel sees a texture at once), and the eye's speeds in seconds:
+    /// `SPECTER_EYE_BRIGHTER`, `SPECTER_EYE_DARKER`, `SPECTER_PUPIL_CLOSES`, `SPECTER_PUPIL_OPENS`.
     pub fn from_env() -> Self {
         Self::read(|name| std::env::var(name).ok())
+    }
+
+    /// The same as chosen in the game: the environment, then what Specter's menu set (`specter_settings`).
+    pub fn chosen() -> Self {
+        Self::read(specter_settings::var)
     }
 
     fn read(find: impl Fn(&str) -> Option<String>) -> Self {
@@ -88,6 +98,21 @@ impl Options {
         let exposure = find("SPECTER_EXPOSURE").and_then(|exposure| exposure.parse::<f32>().ok());
         let contrast = find("SPECTER_CONTRAST").and_then(|contrast| contrast.parse::<f32>().ok());
         let sharp = find("SPECTER_SHARP").and_then(|sharp| sharp.parse::<f32>().ok());
+        let seconds = |name, usual| {
+            let seconds = find(name).and_then(|seconds| seconds.parse::<f32>().ok());
+            seconds.filter(|it| (0.01..=600.0).contains(it)).unwrap_or(usual)
+        };
+        let Speeds { nerves, pupil } = usual.eye;
+        let eye = Speeds {
+            nerves: [
+                seconds("SPECTER_EYE_BRIGHTER", nerves[0]),
+                seconds("SPECTER_EYE_DARKER", nerves[1]),
+            ],
+            pupil: [
+                seconds("SPECTER_PUPIL_CLOSES", pupil[0]),
+                seconds("SPECTER_PUPIL_OPENS", pupil[1]),
+            ],
+        };
         Options {
             sharp: sharp.filter(|it| (0.25..=2.0).contains(it)).unwrap_or(usual.sharp),
             contrast: contrast.filter(|it| (0.5..=2.0).contains(it)).unwrap_or(usual.contrast),
@@ -97,6 +122,7 @@ impl Options {
             light,
             levels,
             jitter,
+            eye,
         }
     }
 
@@ -131,5 +157,29 @@ mod tests {
         assert_eq!(with("off", "0.5"), Options { model: None, scale: 0.5, ..usual });
         assert_eq!(with("e", "9"), Options { model: Some(Model::E), scale: 1.0, ..usual });
         assert_eq!(with("what", "NaN"), Options::default());
+    }
+
+    /// The menu shows the values that are used where a knob is not set.
+    #[test]
+    fn menu_knows_the_usual() {
+        let usual = Options::default();
+        let shown = |name| specter_settings::knob(name).map(|knob| knob.usual);
+        assert_eq!(shown("SPECTER_SCALE"), Some(usual.scale));
+        assert_eq!(shown("SPECTER_SHARP"), Some(usual.sharp));
+        assert_eq!(shown("SPECTER_CONTRAST"), Some(usual.contrast));
+        assert_eq!(shown("SPECTER_EYE_BRIGHTER"), Some(usual.eye.nerves[0]));
+        assert_eq!(shown("SPECTER_EYE_DARKER"), Some(usual.eye.nerves[1]));
+        assert_eq!(shown("SPECTER_PUPIL_CLOSES"), Some(usual.eye.pupil[0]));
+        assert_eq!(shown("SPECTER_PUPIL_OPENS"), Some(usual.eye.pupil[1]));
+        // And what it lets be typed is what is taken here
+        for knob in specter_settings::KNOBS {
+            if let specter_settings::Kind::Number { limits, .. } = knob.kind {
+                for value in [limits.0, limits.1] {
+                    let accepted = knob.accept(&value.to_string()).unwrap();
+                    let read = Options::read(|name| (name == knob.name).then(|| accepted.clone()));
+                    assert_ne!(read, Options::default(), "{} {value} is not taken", knob.name);
+                }
+            }
+        }
     }
 }

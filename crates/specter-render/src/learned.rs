@@ -17,26 +17,26 @@ use std::borrow::Cow;
 
 /// What it knows by what tools/matter/train.py taught it; `SPECTER_NET` names another file, or says `off`.
 pub fn known() -> Cow<'static, [u8]> {
-    match std::env::var("SPECTER_NET").as_deref() {
-        Ok("off") => Cow::Borrowed(&[]),
-        Ok(path) => Cow::Owned(std::fs::read(path).unwrap_or_else(|error| {
+    match specter_settings::var("SPECTER_NET").as_deref() {
+        Some("off") => Cow::Borrowed(&[]),
+        Some(path) => Cow::Owned(std::fs::read(path).unwrap_or_else(|error| {
             say!("{path}: {error}");
             Vec::new()
         })),
-        Err(_) => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/net.bin"))),
+        None => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/net.bin"))),
     }
 }
 
 /// And what the one knows that draws textures finer, by what tools/matter/sharpen.py taught it; `SPECTER_FINER` names
 /// another file, or says `off`.
 pub fn finer() -> Cow<'static, [u8]> {
-    match std::env::var("SPECTER_FINER").as_deref() {
-        Ok("off") => Cow::Borrowed(&[]),
-        Ok(path) => Cow::Owned(std::fs::read(path).unwrap_or_else(|error| {
+    match specter_settings::var("SPECTER_FINER").as_deref() {
+        Some("off") => Cow::Borrowed(&[]),
+        Some(path) => Cow::Owned(std::fs::read(path).unwrap_or_else(|error| {
             say!("{path}: {error}");
             Vec::new()
         })),
-        Err(_) => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/finer.bin"))),
+        None => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/finer.bin"))),
     }
 }
 

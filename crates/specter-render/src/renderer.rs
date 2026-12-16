@@ -365,6 +365,8 @@ pub struct Renderer {
     /// The cleaned one, as large as what is shown, and whether it was never used.
     clean: Option<(Image, bool)>,
     times: Times,
+    /// Each part of the last frame the card is done with, in milliseconds.
+    last: Vec<(&'static str, f32)>,
     /// The last frame whose times are in there.
     timed: u32,
     picture: Option<Image>,
@@ -539,7 +541,11 @@ impl Renderer {
                 sky_seen: 0.0,
                 makers,
                 cleaner,
-                eye: eye::Eye::default(),
+                eye: {
+                    let mut eye = eye::Eye::default();
+                    eye.speeds = options.eye;
+                    eye
+                },
                 seen: 0,
                 held: eye::EVERYDAY,
                 meter_counts,
@@ -560,6 +566,7 @@ impl Renderer {
                 traced: None,
                 clean: None,
                 times: Times::default(),
+                last: Vec::new(),
                 timed: 0,
                 picture: None,
                 leaving: Held::default(),
@@ -615,6 +622,7 @@ impl Renderer {
                 && let Some(times) = slot.clock.read(&self.store.gpu)
             {
                 self.times.add(&times);
+                self.last = times;
             }
         }
     }
@@ -642,6 +650,29 @@ impl Renderer {
             }
             self.eye.see(&read, seconds);
         }
+    }
+
+    /// Each part of the last frame the card is done with, in milliseconds; asking takes nothing from `card_times`.
+    pub fn last_times(&self) -> &[(&'static str, f32)] {
+        &self.last
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// Takes what was chosen anew, from the next frame on. The strength of lights (`levels`) is taken with the next
+    /// scene only.
+    pub fn retune(&mut self, options: Options) {
+        if options.light != self.options.light
+            && let Some(old) = self.traced.take()
+        {
+            // (the slow way adds up in images of its own)
+            old.retire(&mut self.leaving);
+        }
+        self.cleaner.choose(&self.store.gpu, options.model);
+        self.eye.speeds = options.eye;
+        self.options = options;
     }
 
     /// The card's mean time for each part of a frame, in milliseconds, since this was asked last, and for how many frames.

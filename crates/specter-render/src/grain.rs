@@ -14,13 +14,13 @@ use std::borrow::Cow;
 
 /// The pieces; `SPECTER_GRAIN` names another file, or says `off`.
 fn known() -> Cow<'static, [u8]> {
-    match std::env::var("SPECTER_GRAIN").as_deref() {
-        Ok("off") => Cow::Borrowed(&[]),
-        Ok(path) => Cow::Owned(std::fs::read(path).unwrap_or_else(|error| {
+    match specter_settings::var("SPECTER_GRAIN").as_deref() {
+        Some("off") => Cow::Borrowed(&[]),
+        Some(path) => Cow::Owned(std::fs::read(path).unwrap_or_else(|error| {
             say!("{path}: {error}");
             Vec::new()
         })),
-        Err(_) => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/grain.bin"))),
+        None => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/grain.bin"))),
     }
 }
 

@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 specter-core = { workspace = true }
 specter-vk = { workspace = true }
 specter-render = { workspace = true }
+specter-settings = { workspace = true }
 game-gmod = { workspace = true }
 ash = { workspace = true }
 windows-sys = { workspace = true, features = [
