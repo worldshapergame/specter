@@ -29,7 +29,7 @@ fn named(so_far: Name, bytes: &[u8]) -> Name {
 const FIRST: Name = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 
 /// Files with more than so many bytes together are too many: the ones not used for longest go.
-const ROOM: u64 = 4 << 30;
+const ROOM: u64 = 12 << 30;
 const ENDING: &str = "matter";
 
 /// `Job` in shaders/peek.slang.

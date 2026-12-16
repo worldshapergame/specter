@@ -1,9 +1,9 @@
-//! Has the network look at pictures, as it does in a game: `guess <net.bin> <folder>`.
+//! Has the network look at pictures, as it does in a game: `guess <net.bin> <folder> [judged, or finer.bin]`.
 //!
 //! For each `<name>.rgba` in the folder (width, height, the clues as 32-bit numbers or none, then four bytes for each
 //! pixel) it writes `<name>.each`, `.kinds`, `.whole` and `.verdict`: what tools/matter/net.py answers, and what follows
 //! from that, as 32-bit numbers. tools/matter/same.py compares the two. With `judged` behind the folder it writes only
-//! the last.
+//! the last; with the file of what draws textures finer, only `<name>.dds`: that texture, with heights for an alpha.
 
 use specter_core::clues::{ALL, CLUES, Clues};
 use specter_core::scene::{Pixels, Texture};
@@ -38,14 +38,28 @@ fn levels(size: [usize; 2], first: Vec<u8>) -> Vec<Vec<u8>> {
     all
 }
 
+/// A file with a texture of BC3 blocks that others can open.
+fn dds([width, height]: [u32; 2], blocks: &[u8]) -> Vec<u8> {
+    let count = width.max(height).ilog2() + 1;
+    let mut head = [0u32; 32];
+    head[0] = u32::from_le_bytes(*b"DDS ");
+    // How large the rest of the head is, what it says, and the texture's own size
+    (head[1], head[2], head[3], head[4]) = (124, 0x000a_1007, height, width);
+    (head[5], head[7]) = (width.div_ceil(4) * height.div_ceil(4) * 16, count);
+    (head[19], head[20], head[21]) = (32, 4, u32::from_le_bytes(*b"DXT5"));
+    head[27] = 0x0040_1008;
+    head.into_iter().flat_map(u32::to_le_bytes).chain(blocks.iter().copied()).collect()
+}
+
 fn main() -> Any<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [net, folder, only @ ..] = &args[..] else {
-        return Err("guess <net.bin> <folder> [judged]".into());
+        return Err("guess <net.bin> <folder> [judged, or finer.bin]".into());
     };
     let renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, Options::from_env())?;
     let store = renderer.store();
-    let net = store.net(&std::fs::read(net)?)?;
+    let finer = only.first().filter(|only| *only != "judged").map(std::fs::read).transpose()?;
+    let net = store.net(&std::fs::read(net)?, finer.as_deref().unwrap_or_default())?;
     let (mut spent, mut count) = (0.0, 0);
     for entry in std::fs::read_dir(folder)? {
         let path = entry?.path();
@@ -69,6 +83,13 @@ fn main() -> Any<()> {
             mips: Arc::new(levels([width as usize, height as usize], pixels.to_vec())),
         };
         let start = Instant::now();
+        if finer.is_some() {
+            let (fine, blocks) = store.draw(&net, &texture, true)?;
+            spent += start.elapsed().as_secs_f64();
+            count += 1;
+            std::fs::write(path.with_extension("dds"), dds(fine.drawn(), &blocks))?;
+            continue;
+        }
         let answers = store.judge(&net, &texture, clues)?;
         spent += start.elapsed().as_secs_f64();
         count += 1;

@@ -57,6 +57,13 @@ struct Maps
     // How high it is, from the deepest to where its triangles are (shaders/relief.slang); and in the upper half what each
     // part of it is like closer up than that (shaders/grain.slang)
     uint heights;
+    // Its colours drawn finer than the game has them (`DRAW` in shaders/net.slang), and what is in the upper half:
+    uint fine;
+
+    // So many times the texture was made twice as fine
+    uint finer() { return (fine & 0xffff) == NO_MAP ? 0 : fine >> 17 & 3; }
+    // Its alpha is how high each place is over what a texel can tell
+    bool high() { return (fine & 0xffff) != NO_MAP && (fine >> 16 & 1) != 0; }
 };
 
 struct Material
@@ -618,6 +625,9 @@ struct Shown
 // What of a texture a ray sees at once where it meets it, in texture widths.
 interface Print
 {
+    // It is told apart as closely as the eye can: what was drawn finer is worth reading
+    static const bool CLOSE;
+
     // As wide and high as it is, with as much of the texture in it
     float even();
     float4 read(Texture2D t, float2 size, float2 uv, uint flags);
@@ -637,6 +647,8 @@ float2 kept(float2 uv, float2 size, float level, uint flags)
 // As wide as it is high: enough where nobody looks closely.
 extension float : Print
 {
+    static const bool CLOSE = false;
+
     float even() { return this; }
 
     This times(float often) { return this * abs(often); }
@@ -653,6 +665,8 @@ struct Slant : Print
 {
     float2 narrow;
     float2 wide;
+
+    static const bool CLOSE = true;
 
     float even() { return sqrt(abs(narrow.x * wide.y - narrow.y * wide.x)); }
 
@@ -694,6 +708,18 @@ bool drifts(uint flags, float3 flat)
     return (flags & MATERIAL_DRIFTS) != 0 && abs(dot(flat, frame->eye.forward)) > 0.99995;
 }
 
+// The colours of one of a material's two textures there, as fine as they were drawn.
+float4 colorsAt<P : Print>(Material m, int number, Maps maps, Maps before, float2 uv, P footprint)
+{
+    if (!P.CLOSE || maps.finer() == 0)
+        return texel(number, uv, footprint, m.flags);
+    float4 color = texel(int(maps.fine & 0xffff), uv, footprint, m.flags);
+    if (maps.high())
+        color.a = 1;
+    float share = before.finer() == 0 ? comesIn(m) : 1;
+    return share < 1 ? lerp(texel(number, uv, footprint, m.flags), color, share) : color;
+}
+
 // A game may lay one more texture over the others, so that they look less blurred from near or less alike from afar. Where
 // that is half as bright as white, which is so on the whole, it changes nothing.
 float3 detailed<P : Print>(Material m, float3 color, float2 uv, P footprint)
@@ -711,10 +737,10 @@ Shown shownAt<P : Print>(Material m, Surface s, P footprint)
     float2 uv = s.uv;
     float4 color = 1;
     if (m.base >= 0)
-        color = texel(m.base, uv, footprint, m.flags);
+        color = colorsAt(m, m.base, m.maps, m.mapsBefore, uv, footprint);
     float second = secondAt(m.flags, m.base2, m.mixed, uv, s.second, footprint);
     if (second > 0)
-        color = lerp(color, texel(m.base2, uv, footprint, m.flags), second);
+        color = lerp(color, colorsAt(m, m.base2, m.maps2, m.mapsBefore2, uv, footprint), second);
     color.rgb = detailed(m, color.rgb, uv, footprint);
     if ((m.flags & MATERIAL_SHAPE) != 0)
         color.rgb = 1;
@@ -817,6 +843,33 @@ float2 leanAt<P : Print>(Material m, uint maps, uint maps2, Surface s, P footpri
     return lerp(lean, other == NO_MAP ? 0 : texel(int(other), s.uv, footprint, m.flags).xy, second);
 }
 
+// As far from the middle as a height can be in what was drawn finer, counted in how wide its places are: as in
+// shaders/net.slang.
+static const float HIGHEST = 2;
+
+// Which way it leans besides, as its colours were drawn finer.
+float2 fineAt<P : Print>(Material m, Maps maps, Maps before, float2 uv, P footprint)
+{
+    if (!P.CLOSE || !maps.high())
+        return 0;
+    Texture2D t = textures[NonUniformResourceIndex(maps.fine & 0xffff)];
+    uint width, height;
+    t.GetDimensions(width, height);
+    float2 size = float2(width, height);
+    float level = max(log2(max(footprint.even() * sqrt(size.x * size.y), 1e-6)), 0);
+    // (from there on all is even)
+    if (level >= maps.finer())
+        return 0;
+    // Three places around it say how high it gets to each side
+    static const float UP = 0.28867513;
+    float wide = exp2(level);
+    float a = t.SampleLevel(smooth, kept(uv + float2(-0.5, -UP) * wide / size, size, level, m.flags), level).a;
+    float b = t.SampleLevel(smooth, kept(uv + float2(0.5, -UP) * wide / size, size, level, m.flags), level).a;
+    float c = t.SampleLevel(smooth, kept(uv + float2(0, 2 * UP) * wide / size, size, level, m.flags), level).a;
+    float2 rises = float2(b - a, (c - (a + b) / 2) / (3 * UP)) * 2 * HIGHEST / wide;
+    return -rises / sqrt(1 + dot(rises, rises)) * (before.high() ? 1 : comesIn(m));
+}
+
 // Bends the normal of a place on a triangle as the material's pictures have it, and `more` than that. It is looked at
 // `along` this.
 void bend<P : Print>(Material m, uint instance, uint part, uint triangle, float3x4 toWorld, float3 along,
@@ -828,6 +881,14 @@ void bend<P : Print>(Material m, uint instance, uint part, uint triangle, float3
     float share = comesIn(m);
     if (share < 1)
         lean = lerp(leanAt(m, m.mapsBefore.both, m.mapsBefore2.both, s, footprint), lean, share);
+    if (P.CLOSE && (m.maps.high() || m.maps2.high()))
+    {
+        float second = s.second > 0 ? secondAt(m.flags, m.base2, m.mixed, s.uv, s.second, footprint) : 0;
+        if (second < 1)
+            lean += (1 - second) * fineAt(m, m.maps, m.mapsBefore, s.uv, footprint);
+        if (second > 0)
+            lean += second * fineAt(m, m.maps2, m.mapsBefore2, s.uv, footprint);
+    }
     lean += more;
     lean *= min(0.95 / max(length(lean), 1e-3), 1);
     // Which ways the texture runs there

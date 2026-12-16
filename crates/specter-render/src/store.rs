@@ -4,7 +4,7 @@
 use crate::geometry::{self, Geometry, PartMaterial, Placed};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
 use crate::grain::Grains;
-use crate::learned::{self, Net, Thought};
+use crate::learned::{self, Fine, Net, Thought};
 use crate::light::{self, Lights};
 use crate::matter::{self, Kept, Matter, Named, Sources, Want, Worn};
 use crate::moving::{BASES, Drawn};
@@ -58,29 +58,40 @@ pub struct GpuMaterial {
     detailed: f32,
 }
 
-/// The numbers of the pictures of a surface in the list of textures: which way it leans and what it is like, in one, and
-/// how high it is.
+/// The numbers of the pictures of a surface in the list of textures: which way it leans and what it is like, in one; how
+/// high it is and what its grain is, in another; and its colours drawn finer, with how much finer, as shaders/scene.slang
+/// says.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct Maps {
     both: u32,
     heights: u32,
+    fine: u32,
 }
 
 impl Maps {
     /// The last number in the list is never one of a map.
     const NO_MAP: u32 = 0xffff;
-    pub const NONE: Maps = Maps { both: u32::MAX, heights: u32::MAX };
+    pub const NONE: Maps = Maps { both: u32::MAX, heights: u32::MAX, fine: u32::MAX };
 
-    fn new([bumps, stuff, heights, grain]: [Option<u32>; 4]) -> Self {
+    fn new([bumps, stuff, heights, grain]: [Option<u32>; 4], fine: Option<(u32, Fine)>) -> Self {
         let number = |one: Option<u32>| one.unwrap_or(Self::NO_MAP) & 0xffff;
         let two = |low, high| number(low) | number(high) << 16;
-        Maps { both: two(bumps, stuff), heights: two(heights, grain) }
+        let fine = fine.map_or(u32::MAX, |(image, fine)| {
+            let twice = if fine.half { 1 } else { 2 };
+            number(Some(image)) | u32::from(fine.heights) << 16 | twice << 17
+        });
+        Maps { both: two(bumps, stuff), heights: two(heights, grain), fine }
     }
 
     fn has(self, number: u32) -> bool {
         let all = [self.both, self.heights].map(|both| [both & 0xffff, both >> 16]);
-        number != Self::NO_MAP && all.as_flattened().contains(&number)
+        let all = all.as_flattened().iter().copied().chain([self.fine & 0xffff]);
+        number != Self::NO_MAP && all.into_iter().any(|one| one == number)
+    }
+
+    pub fn drawn_finer(self) -> bool {
+        self.fine & 0xffff != Self::NO_MAP
     }
 }
 
@@ -454,12 +465,14 @@ impl Store {
                 None,
             )?;
             let matter = Matter::new(&gpu, texture_layout)?;
-            let net = (!learned.is_empty()).then(|| Net::new(&gpu, texture_layout, learned));
+            let finer = learned::finer();
+            let net = || Net::new(&gpu, texture_layout, learned, &finer);
+            let net = (!learned.is_empty()).then(net);
             let net = net.transpose()?;
             let folder = net.as_ref().and_then(|_| shelf::folder());
             let shelf = folder.and_then(|folder| {
                 let ([a, b], net_code) = (matter::CODE, learned::CODE);
-                let judges = [learned, net_code, a, b];
+                let judges = [learned, &finer, net_code, a, b];
                 let made = Shelf::new(&gpu, texture_layout, folder, &judges);
                 made.map_err(|error| say!("nothing is kept of what is recognised: {error}")).ok()
             });
@@ -625,9 +638,9 @@ impl Store {
         Ok((self.name_maps(work, made)?, kept))
     }
 
-    /// The same out of what was on the shelf.
-    pub(crate) fn restore(&self, work: &mut Work, kept: &[u8]) -> Result<(Maps, Named)> {
-        let made = self.matter.restore(work, kept)?;
+    /// The same out of what was on the shelf. What is drawn finer may take `most` bytes.
+    pub(crate) fn restore(&self, work: &mut Work, kept: &[u8], most: u64) -> Result<(Maps, Named)> {
+        let made = self.matter.restore(work, kept, most)?;
         self.name_maps(work, made)
     }
 
@@ -648,6 +661,7 @@ impl Store {
         let bumps = made.bumps.and_then(&mut name);
         let stuff = name(made.stuff);
         let heights = made.heights.and_then(|(image, deep)| Some((name(image)?, deep)));
+        let fine = made.fine.and_then(|(image, fine)| Some((name(image)?, fine)));
         // (without the pieces it is of no use)
         let grain = match &self.grains {
             Some(_) => made.grain.and_then(&mut name),
@@ -668,7 +682,7 @@ impl Store {
             gpu::full_barrier(&work.gpu.device, work.commands);
         }
         let heights = heights.map(|(number, _)| number);
-        Ok((Maps::new([bumps, stuff, heights, grain]), images))
+        Ok((Maps::new([bumps, stuff, heights, grain], fine), images))
     }
 
     /// The number in the list of textures of one in a frame's own part.
@@ -858,7 +872,7 @@ impl Store {
         {
             let Some(look) = want.from.look() else { continue };
             let made = self.gpu.once(|work| {
-                let mut thought = net.look(&look, room.address);
+                let mut thought = net.look(&look, &room);
                 net.go_on(work.gpu, work.commands, self.texture_set, &mut thought, u64::MAX);
                 self.make_one(work, &want.from, Some(&thought))
             });
@@ -918,7 +932,7 @@ impl Store {
                 now.iter().map(|want| want.name.and_then(|name| shelf.read(name))).collect();
             let made = self.gpu.once(|work| {
                 let mut make = |kept: &Option<Vec<u8>>| {
-                    let made = self.restore(work, kept.as_ref()?);
+                    let made = self.restore(work, kept.as_ref()?, u64::MAX);
                     made.map_err(|error| say!("a surface is not brought back: {error}")).ok()
                 };
                 Ok(found.iter().map(&mut make).collect::<Vec<_>>())
@@ -975,7 +989,7 @@ impl Store {
             }
         }
         if self.net.is_some() {
-            still.wants = wants(&shapes, &all);
+            still.wants = wants(scene, &shapes, &all);
         }
         // (a few at a time: the card draws the game meanwhile, and what they are made in takes much memory)
         const AT_ONCE: u64 = 96 << 20;
@@ -1131,21 +1145,48 @@ fn clues(scene: &Scene, shapes: &[[Shape; 2]]) -> HashMap<u32, Clues> {
     ways.into_iter().map(|(texture, ways)| (texture, Clues::mean(ways.iter()))).collect()
 }
 
-/// What the network is to look at, that which covers most of the scene first.
-fn wants(shapes: &[[Shape; 2]], all: &[[Option<Sources>; 2]]) -> VecDeque<Want> {
-    let mut wants: HashMap<Sources, (f32, Want)> = HashMap::new();
+/// What the network is to look at, that which covers most of the scene first; and what of that is to be drawn finer.
+fn wants(scene: &Scene, shapes: &[[Shape; 2]], all: &[[Option<Sources>; 2]]) -> VecDeque<Want> {
+    let mut wants: HashMap<Sources, (Shape, Want)> = HashMap::new();
     for (material, both) in all.iter().enumerate() {
         for (which, from) in both.iter().enumerate() {
             let Some(from) = from.filter(|from| from.color.is_some()) else { continue };
-            let want = || (0.0, Want { from, places: Vec::new(), name: None });
-            let (area, want) = wants.entry(from).or_insert_with(want);
-            *area += shapes[material].iter().map(|shape| shape.area).sum::<f32>();
+            let want = || (Shape::default(), Want { from, places: Vec::new(), name: None });
+            let (all, want) = wants.entry(from).or_insert_with(want);
+            shapes[material].iter().for_each(|shape| all.and(shape));
             want.places.push((material as u32, which));
         }
     }
     let mut wants: Vec<_> = wants.into_values().collect();
-    wants.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-    wants.into_iter().map(|(_, want)| want).collect()
+    wants.sort_by(|(a, _), (b, _)| b.area.total_cmp(&a.area));
+    // Together they may take so many bytes
+    let mut left: u64 = 1536 << 20;
+    // (a texture with smaller places, in meters, is fine enough for the nearest that an eye gets)
+    const SMALL: f32 = 0.0008;
+    let finer = |(all, mut want): (Shape, Want)| {
+        let wears =
+            |&(material, which): &(u32, usize)| (&scene.materials[material as usize], which);
+        let texture = want.places.first().map(wears).and_then(|(material, which)| {
+            let number = [material.base, material.base2][which]?;
+            scene.textures.get(number as usize)
+        });
+        let Some(size) = texture.map(|texture| [texture.width, texture.height]) else {
+            return want;
+        };
+        let count = size[0] as f32 * size[1] as f32 * all.repeats;
+        let free =
+            want.places.iter().map(wears).all(|(material, _)| {
+                material.blend == Blend::None && material.glow != Glow::ByAlpha
+            });
+        let from = want.from.finer(size, free);
+        let bytes = from.fine.map_or(0, |fine| fine.bytes());
+        if count > 0.0 && (all.area / count).sqrt() > SMALL && bytes <= left {
+            left -= bytes;
+            want.from = from;
+        }
+        want
+    };
+    wants.into_iter().map(finer).collect()
 }
 
 /// How rough a material is where no picture says so.

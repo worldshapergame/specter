@@ -3,7 +3,8 @@
 python tools/matter/weigh.py <folder of train.py's net.pt> [--sealed] [--fresh: look at all textures again]
 
 Clues are how the game draws a surface and how it is used, never what it is called. They are those of
-crates/specter-core/src/clues.rs, in that order. How much each tells is learned from two things: the textures for tuning,
+crates/specter-core/src/clues.rs, in that order. Besides what the network answers, it counts what it has in its layers just
+before that. How much each tells is learned from two things: the textures for tuning,
 which were labelled by eye, and the thousands that state a physics type. Those types are often wrong, and wrong in the
 same ways: all that people wear is flesh. So what is learned is also how often each kind of thing is said to be of each
 type, and a type counts only as far as that goes. No type is asked for when a texture is recognised. What is found goes
@@ -104,13 +105,26 @@ def clues(rows, image, models):
     return np.array(list(out.values()) + more, np.float32)
 
 
+class Inner:
+    """What a network has in its layers just before it answers: what all of it is judged by, then the mean of what each part
+    is judged by, and how much that changes. The margin counts too."""
+
+    def __init__(self, net):
+        net.whole[1].register_forward_hook(lambda layer, given, made: setattr(self, "whole", made[0]))
+        net.kinds.register_forward_hook(lambda layer, given, made: setattr(self, "parts", given[0][0].flatten(1)))
+
+    def all(self):
+        return torch.cat([self.whole, self.parts.mean(1), self.parts.std(1, correction=0)]).float()
+
+
 @torch.no_grad()
-def seen(net, image):
+def seen(net, inner, image, device="cuda"):
     """What the network says of a texture: the logarithms of how likely each kind is for all of it, and for its parts on
-    average; how much is metal, how rough that is, and how unevenly."""
+    average; how much is metal, how rough that is, and how unevenly. Then what it has inside."""
     values = train.ready(image)
-    each, kinds, whole = train.asked(net, values, "cuda")
-    return judged(each[0].float(), kinds[0].float(), whole[0].float(), values[3].to(each.device)).cpu().numpy()
+    each, kinds, whole = train.asked(net, values, device)
+    says = judged(each[0].float(), kinds[0].float(), whole[0].float(), values[3].to(each.device))
+    return says.cpu().numpy(), inner.all().cpu().numpy()
 
 
 def judged(each, kinds, whole, solid):
@@ -126,24 +140,45 @@ def judged(each, kinds, whole, solid):
 
 
 def gathered(found, wanted, net, models):
-    kinds, rest = [], []
+    all_, inner = [], Inner(net)
     for place, texture in enumerate(wanted):
         image = pick.picture(score.DATA / "game", texture, any(map(pick.see_through, found[texture])))
-        rest.append(clues(found[texture], image, models))
-        kinds.append(seen(net, image))
+        says, inside = seen(net, inner, image)
+        all_.append((says, clues(found[texture], image, models), inside))
         if place % 1000 == 999:
             print(place + 1, flush=True)
-    return np.stack(kinds), np.stack(rest)
+    return [np.stack(part) for part in zip(*all_)]
+
+
+class Few:
+    """Of what is inside, the few ways in which textures differ most from each other."""
+
+    COUNT = 48
+
+    def __init__(self, inside):
+        self.middle = inside.mean(0)
+        spread = inside.std(0)
+        # (what is hardly ever anything else says nothing, and would say very much where it is)
+        self.by = 1 / np.maximum(spread, 0.1 * np.median(spread))
+        _, sizes, ways = np.linalg.svd((inside - self.middle) * self.by, full_matrices=False)
+        self.ways = ways[: self.COUNT].T * (0.5 * np.sqrt(len(inside)) / sizes[: self.COUNT])
+
+    def of(self, inside):
+        return ((inside - self.middle) * self.by @ self.ways).astype(np.float32)
+
+    def undone(self, weights):
+        """How much what is inside counts as it is, if these count so much; and what is added to that."""
+        each = self.by[:, None] * (self.ways @ weights)
+        return each, -self.middle @ each
 
 
 class Fit:
     """`right`: the kinds that fit the first textures; `types`: what the others are said to be of, a string of kinds."""
 
-    def __init__(self, kinds, rest, right, types):
-        self.whole, self.parts = (torch.tensor(kinds[:, i : i + 16]) for i in (0, 16))
-        values = torch.tensor(np.concatenate([kinds[:, 32:], rest], 1))
-        self.middle = values.nanmean(0)
-        self.values = (values - self.middle).nan_to_num(0)
+    def __init__(self, kinds, rest, inside, right, types):
+        self.few = Few(inside)
+        self.middle = torch.tensor(np.concatenate([kinds[:, 32:], rest], 1)).nanmean(0)
+        self.take(kinds, rest, inside)
         self.right = torch.tensor(np.array([[k in some for k in bake.KINDS] for some in right], np.float32))
         self.sure = len(right)
         names = sorted(set(types))
@@ -155,7 +190,13 @@ class Fit:
                 usual[bake.KINDS.index(kind), which] += 0.6 / sum(kind in other for other in names)
         self.usual = usual / usual.sum(1, keepdim=True)
 
-    def by(self, train_on, hold=0.1, typed=0.1, steps=500):
+    def take(self, kinds, rest, inside):
+        """These are told from here on."""
+        self.whole, self.parts = (torch.tensor(kinds[:, i : i + 16]) for i in (0, 16))
+        known = (torch.tensor(np.concatenate([kinds[:, 32:], rest], 1)) - self.middle).nan_to_num(0)
+        self.values = torch.cat([known, torch.tensor(self.few.of(inside))], 1)
+
+    def by(self, train_on, hold=0.3, typed=0.1, steps=500):
         """The weights that make what is known likely: of the textures for tuning only `train_on` count."""
         weights = torch.zeros((self.values.shape[1], 16), requires_grad=True)
         first = torch.zeros(16, requires_grad=True)
@@ -196,12 +237,12 @@ def main():
     print(len(typed), "textures with a physics type", collections.Counter(k[0] for k in typed.values()).most_common())
     cache = folder / "seen.npz"
     if cache.exists() and "--fresh" not in sys.argv:
-        kinds, rest = (np.load(cache)[name] for name in ("kinds", "rest"))
+        kinds, rest, inside = (np.load(cache)[name] for name in ("kinds", "rest", "inside"))
     else:
         net = train.learned(folder)
-        kinds, rest = gathered(found, [*tuning, *typed], net, models)
-        np.savez(cache, kinds=kinds, rest=rest)
-    fit = Fit(kinds, rest, list(tuning.values()), list(typed.values()))
+        kinds, rest, inside = gathered(found, [*tuning, *typed], net, models)
+        np.savez(cache, kinds=kinds, rest=rest, inside=inside)
+    fit = Fit(kinds, rest, inside, list(tuning.values()), list(typed.values()))
     count = len(tuning)
     alone = torch.tensor(0.5 * (kinds[:count, :16] + kinds[:count, 16:32]))
     score.score(dict(zip(tuning, named(alone))), tuning, "tuning, by the pixels alone")
@@ -215,16 +256,16 @@ def main():
     score.by_kind(own, tuning)
     weights, first, shares = fit.by(torch.ones(count, dtype=torch.bool))
     score.score(dict(zip(tuning, named(fit.tell(weights, first, shares)[:count]))), tuning, "tuning, weighed by all of it")
-    np.savez(folder / "weights.npz", weights=weights, first=first, shares=0.5 * shares.exp(), middle=fit.middle)
+    known = len(fit.middle)
+    inner, more = fit.few.undone(weights[known:].numpy())
+    np.savez(folder / "weights.npz", weights=weights[:known], first=first.numpy() + more, shares=0.5 * shares.exp(), middle=fit.middle, inner=inner)
     if "--show" in sys.argv:
         names = SEEN + CLUES + SOLID
         for k, kind in enumerate(bake.KINDS):
-            order = np.argsort(-np.abs(weights[:, k].numpy()))[:7]
+            order = np.argsort(-np.abs(weights[:known, k].numpy()))[:7]
             print(kind, f"{first[k]:+.2f}", ", ".join(f"{names[i]} {weights[i, k]:+.2f}" for i in order))
     if "--sealed" in sys.argv:
-        kinds, rest = gathered(found, sealed, train.learned(folder), models)
-        fit.whole, fit.parts = (torch.tensor(kinds[:, i : i + 16]) for i in (0, 16))
-        fit.values = (torch.tensor(np.concatenate([kinds[:, 32:], rest], 1)) - fit.middle).nan_to_num(0)
+        fit.take(*gathered(found, sealed, train.learned(folder), models))
         own = dict(zip(sealed, named(fit.tell(weights, first, shares))))
         score.score(own, sealed, "sealed, weighed")
         score.by_kind(own, sealed)

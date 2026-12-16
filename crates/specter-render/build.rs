@@ -21,9 +21,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
-    // What the recogniser learned, and the grain of what it recognises; a build without goes by what a game says of its
-    // surfaces
-    for name in ["net.bin", "grain.bin"] {
+    // What the recogniser learned, what draws textures finer, and the grain of what is recognised; a build without goes by
+    // what a game says of its surfaces
+    for name in ["net.bin", "finer.bin", "grain.bin"] {
         let learned = shaders.join("../data/matter").join(name);
         println!("cargo:rerun-if-changed={}", learned.display());
         let learned = std::fs::read(learned).unwrap_or_default();

@@ -2,6 +2,8 @@
 // is said by tools/matter/net.py, which it was taught with; what it learned is in the weights. There are always four
 // numbers more, and threads beside each other read what lies beside each other: that is what makes it fast.
 
+import blocks;
+
 struct Job
 {
     // Where they are: pointers to halves, which a push constant may not hold everywhere
@@ -23,6 +25,7 @@ struct Job
     uint linear; // 1 where the texture's colours come as light: what was learned is told as they are stored
     uint places; // so many beside each other are worked on by a group
     uint first;  // the row of groups to begin with
+    // For READ and DRAW: where in the texture the piece that is worked on begins, if that is not all of it: hints[0].xy
     // For JUDGE: what else speaks for each kind, as halves. `flags` are two more: how much of it lets through what is
     // behind it, and how much has holes
     uint4 hints[2];
@@ -38,10 +41,18 @@ static const uint LARGER = 6;  // between the places of one that is half as larg
 static const uint WHOLE = 7;   // one answer for all of it
 static const uint JUDGE = 8;   // what it is, going by all answers and what else is known: `Verdict`
 
+static const uint INNER = 11;  // in each row, the mean of each number and of its square
+
+// For textures that are drawn finer than they are, by what tools/matter/finer.py says:
+static const uint DRAW = 9;     // what is said of each place becomes 4 by 4 of them, packed; and half as fine, not packed yet
+static const uint PACK = 10;   // the rest of the levels: the second from those halves, and then as the texture has them
+
 static const uint ONLY_MORE = 1; // what is below 0 becomes 0
 static const uint ADDS = 2;      // `other` is added
 
 static const uint HAS_HOLES = 4; // for READ: the texture's alpha says how solid it is
+static const uint BY_CHANCE = 8; // and the last number of each place is any from 0 to 1
+static const uint HEIGHTS = 16;  // for DRAW and PACK: alpha becomes how high each place is, and not what the texture's is
 
 static const uint LEANS_UP = 1;
 static const uint LEANS_SIDES = 2;
@@ -52,6 +63,8 @@ typealias Fours = float16_t4*;
 [[vk::binding(0, 0)]] Texture2D<float4> textures[];
 
 static const uint THREADS = 64;
+// So many places round a texture are seen again on its other side
+static const uint MARGIN = 32;
 groupshared Four near[768];
 groupshared Four between[960];
 
@@ -111,11 +124,20 @@ float4 shown(int number, int2 place, bool linear)
     return all;
 }
 
+// A number from 0 to 1 for each texel, always the same.
+float chance(uint2 at)
+{
+    uint n = at.x * 0x9e3779b1 ^ (at.y + 0x7f4a7c15) * 0x85ebca77;
+    n = (n ^ n >> 15) * 0x2c1b3c6d;
+    n = (n ^ n >> 12) * 0x297a2d39;
+    return float((n ^ n >> 15) >> 8) / 16777216.0;
+}
+
 void read(uint2 place)
 {
     if (any(place >= job.size))
         return;
-    int2 inside = int2(place) - int2(job.size - job.inner) / 2;
+    int2 inside = int2(place) - int(MARGIN) + int2(job.hints[0].xy);
     float4 color = saturate(shown(job.texture, inside, job.linear != 0));
     float2 lean = 0;
     if (job.leans >= 0)
@@ -134,7 +156,106 @@ void read(uint2 place)
     Fours to = Fours(job.to_) + placeOf(place, job.size, 2);
     float solid = (job.flags & HAS_HOLES) != 0 ? color.a : 1;
     to[0] = Four(float4(color.rgb * 2 - 1, lean.x));
-    to[1] = Four(float4(lean.y, job.leans >= 0 ? 1 : 0, solid * 2 - 1, 0));
+    float any = (job.flags & BY_CHANCE) != 0 ? chance(uint2(inside + 2 * int2(job.inner)) % job.inner) * 2 - 1 : 0;
+    to[1] = Four(float4(lean.y, job.leans >= 0 ? 1 : 0, solid * 2 - 1, any));
+}
+
+// How finer.py was taught: 4 by 4 places for each one, of which it says by how much they are brighter than what lies
+// between the texture's own, and how high they are, counted in how wide they are.
+static const uint FINER = 4;
+static const float LOUD = 0.2;
+// Of the heights only what no texel can have is kept: how far each place is from what lies between the texels' own means.
+// The highest and the lowest are so far from that; shaders/scene.slang has this too
+static const float HIGHEST = 2;
+
+float3 lit(float3 stored)
+{
+    return select(stored < 0.04045, stored / 12.92, pow((stored + 0.055) / 1.055, 2.4));
+}
+
+// The texture itself, which starts again beyond its edge.
+float4 own(int2 at)
+{
+    float4 has = textures[job.texture].Load(int3(uint2(at + int2(job.inner)) % job.inner, 0));
+    return saturate(float4(job.linear != 0 ? stored(has.rgb) : has.rgb, has.a));
+}
+
+void draw(uint2 place)
+{
+    if (any(place >= job.size))
+        return;
+    Fours said = Fours(job.from_);
+    int2 where = int2(place + job.hints[0].xy);
+    float4 near[9];
+    float high[9];
+    for (uint i = 0; i < 9; i++)
+    {
+        int2 beside = int2(i % 3, i / 3) - 1;
+        near[i] = own(where + beside);
+        Fours there = said + placeOf(uint2(int2(place + MARGIN) + beside), job.before, FINER * FINER);
+        high[i] = 0;
+        for (uint n = 0; n < FINER * FINER; n++)
+            high[i] += float(there[n].w) / (FINER * FINER);
+    }
+    said = said + placeOf(place + MARGIN, job.before, FINER * FINER);
+    float3 drawn[16];
+    float rest[16];
+    float4 halves[4];
+    for (uint i = 0; i < 4; i++)
+        halves[i] = 0;
+    for (uint i = 0; i < 16; i++)
+    {
+        uint2 part = uint2(i % 4, i / 4);
+        float2 off = (float2(part) + 0.5) / FINER - 0.5;
+        int2 to = select(off < 0, -1, 1);
+        uint across = 4 + to.x, down = 4 + to.y * 3, both = down + to.x;
+        float4 color = lerp(lerp(near[4], near[across], abs(off.x)), lerp(near[down], near[both], abs(off.x)), abs(off.y));
+        float even = lerp(lerp(high[4], high[across], abs(off.x)), lerp(high[down], high[both], abs(off.x)), abs(off.y));
+        float4 more = said[i];
+        drawn[i] = saturate(color.rgb + LOUD * more.rgb);
+        rest[i] = (job.flags & HEIGHTS) != 0 ? saturate(0.5 + (more.w - even) / (2 * HIGHEST)) : color.a;
+        halves[part.y / 2 * 2 + part.x / 2] += float4(lit(drawn[i]), rest[i]) / 4;
+    }
+    if (job.to_ != 0)
+        ((uint4*)job.to_)[placeOf(uint2(where), job.inner, 1)] = uint4(block(rest, 255, 0), colors(drawn));
+    for (uint i = 0; i < 4; i++)
+        Fours(job.other_)[placeOf(uint2(where) * 2 + uint2(i % 2, i / 2), job.inner * 2, 1)]
+            = Four(float4(stored(halves[i].rgb), halves[i].a));
+}
+
+// Here `kind` is which level it is, `before` how large that is, and `size` how many blocks it has.
+void pack(uint2 place)
+{
+    if (any(place >= job.size))
+        return;
+    float3 drawn[16];
+    float rest[16];
+    Texture2D<float4> t = textures[job.texture];
+    uint2 size;
+    uint levels;
+    t.GetDimensions(0, size.x, size.y, levels);
+    uint wanted = max(job.kind, 2) - 2, level = min(wanted, levels - 1), by = min(1u << (wanted - level), 8);
+    size = max(size >> level, 1);
+    for (uint i = 0; i < 16; i++)
+    {
+        uint2 at = min(place * 4 + uint2(i % 4, i / 4), job.before - 1);
+        float4 has = 0;
+        if (job.kind < 2)
+            has = Fours(job.other_)[placeOf(at, job.before, 1)];
+        else
+        {
+            // (a texture without its smaller levels gets them here)
+            for (uint n = 0; n < by * by; n++)
+            {
+                float2 spot = (float2(at) + (float2(n % by, n / by) + 0.5) / by) / job.before;
+                has += t.Load(int3(min(uint2(spot * size), size - 1), level)) / (by * by);
+            }
+            has = saturate(float4(job.linear != 0 ? stored(has.rgb) : has.rgb, (job.flags & HEIGHTS) != 0 ? 0.5 : has.a));
+        }
+        drawn[i] = has.rgb;
+        rest[i] = has.a;
+    }
+    ((uint4*)job.to_)[placeOf(place, job.size, 1)] = uint4(block(rest, 255, 0), colors(drawn));
 }
 
 // The weights of each number come one place after the other.
@@ -369,7 +490,29 @@ struct Verdict
 };
 
 static const uint KINDS = 16;
-static const uint MARGIN = 32;
+// So many numbers are behind the kinds of each part: they speak for themselves, by how much there is of each on average and
+// how much that changes
+static const uint PARTS = 96;
+
+// Four numbers of a row, of which there are fewer than threads.
+void inner(uint row, uint thread)
+{
+    uint into = job.into / 4;
+    if (thread >= into || row >= job.size.y)
+        return;
+    Fours from = Fours(job.from_) + placeOf(uint2(0, row), job.size, into);
+    float4 mean = 0, square = 0;
+    for (uint x = 0; x < job.size.x; x++)
+    {
+        float4 has = from[x * into + thread];
+        mean += has;
+        square += has * has;
+    }
+    float4* to = (float4*)(job.to_) + (row * into + thread) * 2;
+    to[0] = mean / job.size.x;
+    to[1] = square / job.size.x;
+}
+
 // What else is gathered of all places: how much of it is metal, how rough it is, the square of that, and the light
 static const uint ROWS = KINDS / 4 + 3;
 
@@ -447,6 +590,19 @@ void judge(uint thread)
         float4 of = i < KINDS / 4 ? cells : i == KINDS / 4 ? places : i == ROWS - 2 ? SOME * SOME : float4(cells, places, 1, 1);
         near[thread * ROWS + i] = Four(sums[i] * THREADS / of);
     }
+    // (what INNER found is right behind the kinds)
+    if (thread < PARTS / 4)
+    {
+        float4* rows = (float4*)(job.other_ + uint64_t(across.x * across.y * KINDS * 2));
+        float4 mean = 0, square = 0;
+        for (uint y = 0; y < across.y; y++)
+        {
+            mean += rows[(y * (PARTS / 4) + thread) * 2] / across.y;
+            square += rows[(y * (PARTS / 4) + thread) * 2 + 1] / across.y;
+        }
+        between[thread] = Four(mean);
+        between[PARTS / 4 + thread] = Four(sqrt(max(square - mean * mean, 0)));
+    }
     GroupMemoryBarrierWithGroupSync();
     if (thread != 0)
         return;
@@ -459,7 +615,7 @@ void judge(uint thread)
     for (uint i = 0; i <= KINDS / 4; i++)
         sums[i] /= i < KINDS / 4 ? sums[ROWS - 1].x : sums[ROWS - 1].y;
     // (a pointer less a uint would wrap round at 32 bits)
-    Fours whole = Fours(job.other_ - KINDS * 2);
+    Fours whole = Fours(job.other_ - 2 * KINDS * 2);
     // What each of those speaks for: the two kinds of kinds as logarithms, then the rest
     Fours weights = Fours(job.weights_);
     float4 likely[KINDS / 4];
@@ -469,6 +625,13 @@ void judge(uint thread)
         uint2 two = k % 2 == 0 ? both.xy : both.zw;
         likely[k] = f16tof32(uint4(two.x & 0xffff, two.x >> 16, two.y & 0xffff, two.y >> 16));
     }
+    // (what is behind the answer for all of it was counted along with that)
+    for (uint k = 0; k < KINDS / 4; k++)
+        likely[k] += float4(whole[KINDS / 4 + k]);
+    Fours inside = weights + (2 * KINDS + 7) * (KINDS / 4);
+    for (uint i = 0; i < 2 * PARTS; i++)
+        for (uint k = 0; k < KINDS / 4; k++)
+            likely[k] += float(between[i / 4][i % 4]) * float4(inside[i * (KINDS / 4) + k]);
     float all = 0;
     for (uint i = 0; i < KINDS; i++)
         all += exp(float(whole[i / 4][i % 4]));
@@ -537,6 +700,15 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         break;
     case JUDGE:
         judge(thread);
+        break;
+    case INNER:
+        inner(group.y, thread);
+        break;
+    case DRAW:
+        draw(uint2(group.x * 8 + thread % 8, group.y * 8 + thread / 8));
+        break;
+    case PACK:
+        pack(uint2(group.x * 8 + thread % 8, group.y * 8 + thread / 8));
         break;
     }
 }

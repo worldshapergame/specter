@@ -3,7 +3,7 @@
 
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work, full_barrier};
 use crate::kernel::Kernel;
-use crate::learned::{Look, MARGIN, Net, Thought};
+use crate::learned::{Fine, Look, MARGIN, Net, Thought};
 use crate::moving::{BASES, Drawn};
 use crate::renderer::SLOTS;
 use crate::shelf::{Coming, Name, Shelf};
@@ -41,6 +41,8 @@ pub struct Sources<Texture = u32> {
     pub clues: Clues,
     /// How large the picture is that the network looks at.
     pub looked_at: [u32; 2],
+    /// How its colours are to be drawn finer than they are.
+    pub fine: Option<Fine>,
 }
 
 impl<Texture> Sources<Texture> {
@@ -57,6 +59,7 @@ impl<Texture> Sources<Texture> {
             color: None,
             clues: Clues::default(),
             looked_at: [0; 2],
+            fine: None,
         }
     }
 
@@ -68,6 +71,14 @@ impl<Texture> Sources<Texture> {
         Sources { size, color: Some((color, linear)), clues, looked_at, ..self }
     }
 
+    /// The same with its colours, a texture of this size, drawn finer. `free`: their alpha says nothing.
+    pub fn finer(self, size: [u32; 2], free: bool) -> Self {
+        // (what the game itself has of how it leans may say more than the colours can)
+        let most = |size: [u32; 2]| size[0].max(size[1]);
+        let told = self.leans.is_some() && most(self.size) > most(size).max(most(self.looked_at));
+        Sources { fine: Fine::of(size, free && !told), ..self }
+    }
+
     /// Nothing is different from place to place.
     pub fn even(&self) -> bool {
         let Sources { leans, mask, powers, heights, .. } = self;
@@ -77,12 +88,15 @@ impl<Texture> Sources<Texture> {
     /// The same with no texture, if there is none that it is made of.
     fn alone(&self) -> Option<Sources> {
         let Sources { size, numbers, clues, looked_at, .. } = *self;
-        self.even().then(|| Sources { size, numbers, clues, looked_at, ..Sources::nothing() })
+        // (it was drawn finer already, if it was to be)
+        let fine = self.fine;
+        self.even().then(|| Sources { size, numbers, clues, looked_at, fine, ..Sources::nothing() })
     }
 
     /// What else there is to it than what its pictures show, as bytes.
     pub fn but_pictures(&self) -> Vec<u8> {
-        let Sources { size, leans, mask, powers, heights, numbers, color, clues, looked_at } = self;
+        let Sources { size, leans, mask, powers, heights, numbers, color, clues, looked_at, fine } =
+            self;
         let none = [u32::MAX; 2];
         let numbers = [
             *size,
@@ -93,6 +107,8 @@ impl<Texture> Sources<Texture> {
             mask.as_ref().map_or(none, |(_, says)| [*says as u32, 0]),
             powers.as_ref().map_or(none, |(_, range)| *range),
             heights.as_ref().map_or(none, |(_, deep)| [*deep, 0]),
+            fine.map_or(none, |fine| fine.size),
+            fine.map_or(none, |fine| [u32::from(fine.half), u32::from(fine.heights)]),
         ];
         let numbers = numbers.as_flattened().iter().copied().chain(clues.numbers());
         numbers.flat_map(u32::to_le_bytes).collect()
@@ -116,20 +132,35 @@ pub struct Made {
     pub heights: Option<(Image, (vk::Buffer, u64))>,
     /// What each part of it is made of, and which way what is drawn there runs; where that is known.
     pub grain: Option<Image>,
+    /// Its colours drawn finer.
+    pub fine: Option<(Image, Fine)>,
     /// All of it for `restore`, once the commands have run, if that was wished.
     pub kept: Option<Kept>,
 }
 
 /// What was made, where the CPU can read it.
 pub struct Kept {
-    /// How large the pictures are, and how large that of the grain is.
-    sizes: [[u32; 2]; 2],
+    /// How large the pictures are, and how large that of the grain is; then how large the texture was that was drawn finer,
+    /// and how: the bits of `fine`.
+    sizes: [[u32; 2]; 4],
     blocks: Buffer,
 }
 
 /// What a file begins with that has such pictures: this, then how large they are.
-const HEAD: &[u8; 8] = b"specter2";
-const HEADED: usize = HEAD.len() + 16;
+const HEAD: &[u8; 8] = b"specter3";
+const HEADED: usize = HEAD.len() + 32;
+
+mod fine {
+    pub const THERE: u32 = 1;
+    pub const HALF: u32 = 2;
+    pub const HEIGHTS: u32 = 4;
+    pub const LINEAR: u32 = 8;
+}
+
+/// What its picture is like: one whose colours come as light, if the game's do.
+fn finer(linear: bool) -> (&'static str, vk::Format) {
+    ("finer", if linear { vk::Format::BC3_SRGB_BLOCK } else { vk::Format::BC3_UNORM_BLOCK })
+}
 
 impl Kept {
     /// As `restore` takes it.
@@ -239,9 +270,9 @@ mod step {
 
 /// One level of what is made: how large it is, and where its places and its blocks begin.
 pub struct Level {
-    size: [u32; 2],
+    pub size: [u32; 2],
     places: u64,
-    blocks: u64,
+    pub blocks: u64,
 }
 
 /// What makes the pictures.
@@ -389,12 +420,22 @@ impl Matter {
         let bumps =
             leans.then(|| image(work, "bumps", vk::Format::BC5_SNORM_BLOCK, 0)).transpose()?;
         let stuff = image(work, "stuff", vk::Format::BC3_UNORM_BLOCK, blocks)?;
+        let linear = learned.is_some_and(|thought| thought.linear);
+        let fine = learned.filter(|_| from.fine.is_some()).and_then(|thought| {
+            let (fine, at) = thought.fine?;
+            let (levels, what) = (self::levels(fine.drawn()).0, finer(linear));
+            let made = self::image(work, what, thought.raw, &levels, (at / BLOCK, BLOCK));
+            let made = made.map_err(|error| say!("a texture stays as it is: {error}")).ok()?;
+            Some((made, fine, (thought.raw, at)))
+        });
         // (what has none of the two is made faster than it is read)
         let kept = match (&heights, grain) {
             (Some((_, (high, _))), Some((cells, small, last))) if keep && bumps.is_some() => {
                 let (first, rest) = (2 * blocks * BLOCK, self::whole(high_levels(&levels)) + WHOLE);
                 let told = vk::BufferUsageFlags::TRANSFER_DST;
-                let to = gpu.buffer("kept", first + rest + last, told, MemoryLocation::GpuToCpu)?;
+                let behind = (first + rest + last).next_multiple_of(BLOCK);
+                let drawn = fine.as_ref().map_or(0, |(_, fine, _)| fine.bytes());
+                let to = gpu.buffer("kept", behind + drawn, told, MemoryLocation::GpuToCpu)?;
                 let part =
                     |to: u64, size: u64| [vk::BufferCopy::default().dst_offset(to).size(size)];
                 // SAFETY: all of them are as large as that, and held until the commands have run.
@@ -402,17 +443,29 @@ impl Matter {
                     device.cmd_copy_buffer(commands, raw, to.raw, &part(0, first));
                     device.cmd_copy_buffer(commands, *high, to.raw, &part(first, rest));
                     device.cmd_copy_buffer(commands, cells, to.raw, &part(first + rest, last));
+                    if let Some((_, _, (raw, at))) = fine {
+                        let part = part(behind, drawn).map(|part| part.src_offset(at));
+                        device.cmd_copy_buffer(commands, raw, to.raw, &part);
+                    }
                 }
-                Some(Kept { sizes: [from.size, small], blocks: to })
+                let (size, how) = fine.as_ref().map_or(([0; 2], 0), |(_, fine, _)| {
+                    let half = if fine.half { fine::HALF } else { 0 };
+                    let heights = if fine.heights { fine::HEIGHTS } else { 0 };
+                    let linear = if linear { fine::LINEAR } else { 0 };
+                    (fine.size, fine::THERE | half | heights | linear)
+                });
+                Some(Kept { sizes: [from.size, small, size, [how, 0]], blocks: to })
             }
             _ => None,
         };
         let grain = grain.map(|(raw, cells, _)| marks(work, raw, cells, 0)).transpose()?;
-        Ok(Made { bumps, stuff, heights, grain, kept })
+        let fine = fine.map(|(image, fine, _)| (image, fine));
+        Ok(Made { bumps, stuff, heights, grain, fine, kept })
     }
 
-    /// Records the making of the same pictures out of what was kept of them.
-    pub fn restore(&self, work: &mut Work, kept: &[u8]) -> Result<Made> {
+    /// Records the making of the same pictures out of what was kept of them. `most`: the one that was drawn finer may take
+    /// so many bytes.
+    pub fn restore(&self, work: &mut Work, kept: &[u8], most: u64) -> Result<Made> {
         let bad = || Error("what was kept is broken".into());
         let (head, data) = kept.split_at_checked(HEADED).ok_or_else(bad)?;
         let (name, sizes) = head.split_at(HEAD.len());
@@ -426,7 +479,16 @@ impl Matter {
         let whole = whole(high);
         let last = first + whole + WHOLE;
         let small = u64::from(cells[0]) * u64::from(cells[1]) * CELL_BYTES;
-        if high.len() < 2 || data.len() as u64 != last + small {
+        let (drawn, how) = ([side(4), side(5)], side(6));
+        let fine = match how & fine::THERE {
+            0 => None,
+            _ => Some(Fine::of(drawn, how & fine::HEIGHTS != 0).ok_or_else(bad)?),
+        };
+        let behind = (last + small).next_multiple_of(BLOCK);
+        let drawn = fine.map_or(0, |fine| fine.bytes());
+        let half = fine.is_some_and(|fine| fine.half);
+        if high.len() < 2 || data.len() as u64 != behind + drawn || half != (how & fine::HALF != 0)
+        {
             return Err(bad());
         }
         let from = work.gpu.staging("kept", data)?;
@@ -452,7 +514,13 @@ impl Matter {
         // (the rest does without)
         let grain = marks(work, raw, cells, last);
         let grain = grain.map_err(|error| say!("a surface has no grain: {error}")).ok();
-        Ok(Made { bumps: Some(bumps), stuff, heights, grain, kept: None })
+        let fine = fine.filter(|_| drawn <= most).and_then(|fine| {
+            let (levels, what) = (self::levels(fine.drawn()).0, finer(how & fine::LINEAR != 0));
+            let made = image(work, what, raw, &levels, (behind / BLOCK, BLOCK));
+            let made = made.map_err(|error| say!("a texture stays as it is: {error}")).ok()?;
+            Some((made, fine))
+        });
+        Ok(Made { bumps: Some(bumps), stuff, heights, grain, fine, kept: None })
     }
 
     /// Records the making of the picture of heights from what `make` found out about each place, which begins at `room`.
@@ -610,7 +678,11 @@ impl Wish {
         let looked_at = told.lasts && solid && finish.lit() && !finish.shape && fine(0);
         let from = match there(0).filter(|_| looked_at) {
             // (its first two textures are read as light: what catches them asks for that)
-            Some(color) => from.colored(color, size(0), true, told.clues),
+            Some(color) => {
+                let from = from.colored(color, size(0), true, told.clues);
+                let says = finish.tint_by_alpha != [0.0; 3] || finish.glow_by_alpha != [0.0; 3];
+                from.finer(size(0), draw.blend == Blend::None && !says)
+            }
             None => from,
         };
         let at = |at: usize| (captured.textures[at], captured.layouts[at]);
@@ -633,6 +705,7 @@ impl Wish {
             color: from.color.map(|(_, linear)| Ok::<_, Error>((name(3)?, linear))).transpose()?,
             clues: from.clues,
             looked_at: from.looked_at,
+            fine: from.fine,
         })
     }
 }
@@ -649,6 +722,7 @@ impl Sources {
             color: None,
             clues: Clues::default(),
             looked_at: [0; 2],
+            fine: None,
         }
     }
 
@@ -666,7 +740,8 @@ impl Sources {
     /// What the network is asked, if it is.
     pub(crate) fn look(&self) -> Option<Look> {
         let (color, linear) = self.color?;
-        Some(Look { size: self.looked_at, color, linear, leans: self.leans, clues: self.clues })
+        let Sources { looked_at: size, leans, clues, fine, .. } = *self;
+        Some(Look { size, color, linear, leans, clues, fine })
     }
 }
 
@@ -870,6 +945,18 @@ impl Cache {
         Ok(())
     }
 
+    /// So many bytes may still be drawn finer of what the game draws.
+    fn left(&self) -> u64 {
+        const MOST: u64 = 768 << 20;
+        let finer = |known: &Known| {
+            let coming = known.coming.as_ref().is_some_and(|(_, maps, _)| maps.drawn_finer());
+            coming || known.worn.maps.drawn_finer()
+        };
+        let all = self.known.iter().filter(|(_, known)| finer(known));
+        let all = all.filter_map(|(from, _)| from.fine).map(|fine| fine.bytes());
+        MOST.saturating_sub(all.sum())
+    }
+
     /// Finds out which of what is drawn was thought about before, in this game or in an earlier one, and puts on what
     /// was made of it then.
     fn recall(
@@ -899,7 +986,7 @@ impl Cache {
                 }
             }
         }
-        let mut brought = 0;
+        let (mut brought, mut left) = (0, self.left());
         while let Some(at) = self.coming.iter().position(|(.., coming)| coming.came())
             && brought < BROUGHT
         {
@@ -908,8 +995,11 @@ impl Cache {
             let Some(known) = self.known.get_mut(&from) else { continue };
             known.called = Called::Known(Some(name));
             let Some(bytes) = coming.take() else { continue };
-            match store.restore(work, &bytes) {
+            match store.restore(work, &bytes, left) {
                 Ok((maps, images)) => {
+                    if maps.drawn_finer() {
+                        left = left.saturating_sub(from.fine.map_or(0, |fine| fine.bytes()));
+                    }
                     // (what nobody came to see in the meantime nobody will)
                     let unseen = known.coming.replace((frame, maps, images));
                     unseen.into_iter().for_each(|(_, _, images)| retire(images, work.held));
@@ -959,6 +1049,7 @@ impl Cache {
             }
         }
         let mine = JOBS * (INPUTS + 1);
+        let left = self.left();
         let known = &self.known;
         // (what may be on the shelf waits until that is known)
         let open = |wish: &Wish| {
@@ -982,7 +1073,13 @@ impl Cache {
             })
         };
         if idle {
-            let Some((subject, from)) = next().transpose()? else { return Ok(()) };
+            let Some((mut subject, mut from)) = next().transpose()? else { return Ok(()) };
+            // (what there is no room for is not kept either: there may be some another time)
+            if let Subject::Drawn(_, name) = &mut subject
+                && from.fine.is_some_and(|fine| fine.bytes() > left)
+            {
+                (*name, from.fine) = (None, None);
+            }
             let Some(look) = from.look() else { return Ok(()) };
             let mind = match &mut self.mind {
                 Some(mind) => mind,
@@ -991,7 +1088,7 @@ impl Cache {
                     none.insert(Mind { room, now: None, waits: 0 })
                 }
             };
-            (mind.now, mind.waits) = (Some((subject, net.look(&look, mind.room.address))), 0);
+            (mind.now, mind.waits) = (Some((subject, net.look(&look, &mind.room))), 0);
         }
         let Some(mind) = &mut self.mind else { return Ok(()) };
         let Some((subject, thought)) = &mut mind.now else { return Ok(()) };

@@ -107,7 +107,11 @@ Finer finerAt(Material m, Surface s, float footprint, float rough)
         return all;
     uint width, height;
     textures[NonUniformResourceIndex(base)].GetDimensions(width, height);
+    // (as fine as it was drawn is what counts)
+    Maps maps = second > 0.5 ? m.maps2 : m.maps, old = second > 0.5 ? m.mapsBefore2 : m.mapsBefore;
     float texel = 1 / sqrt(float(width) * height);
+    float2 square = float2(width, height) * texel;
+    texel *= exp2(-lerp(float(old.finer()), float(maps.finer()), comesIn(m)));
     if (footprint >= texel)
         return all;
 
@@ -142,12 +146,12 @@ Finer finerAt(Material m, Surface s, float footprint, float rough)
     // As large as it is, or nearly: the triangles of a thing are to agree on it
     float wide = 1 / (s.texelSpread * frame->unitsPerMeter * grain.wide);
     float scale = exp2(round(log2(wide)));
-    float2 across = float2(width, height) * texel * scale;
+    float2 across = square * scale;
     float level = log2(max(footprint * scale * GRAIN_PLACES, 1e-9));
     float coarse = log2(texel * scale * GRAIN_PLACES);
     // (what is smooth has no deep grain: it would be rough)
-    float square = rough * rough;
-    float deep = min(sqrt(0.5 * square * square / max(grain.spread[0], 1e-9)), sqrt(lively));
+    float sharp = rough * rough;
+    float deep = min(sqrt(0.5 * sharp * sharp / max(grain.spread[0], 1e-9)), sqrt(lively));
     // (there are no threads as wide as an arm)
     int first = int(ceil(coarse / FINER)) - 1;
     for (int layer = grain.turns == TURNS_STRAIGHT ? min(first, 0) : first; level - layer * FINER < LARGEST; layer--)
