@@ -186,20 +186,17 @@ void main(uint3 id : SV_DispatchThreadID)
         if (other != NONE && reach(lit, skin, frame->lamps + other) > 0)
             rest = lampOn(lit, other, random, through) * frame->lampsFixed;
     }
-    Way way = Way.on(lit, leaving(lit.normal, random.both()));
-    if (dot(way.along, lit.flat) > 0)
+    Way way = Way.on(lit, above(leaving(lit.normal, random.both()), lit.flat));
+    Lit there;
+    Bands even, clear;
+    Gloss gloss;
+    if (way.next(NoGlints(), random, there, even, clear, gloss))
     {
-        Lit there;
-        Bands color;
-        Gloss gloss;
-        if (way.next(NoGlints(), random, there, color, gloss))
-        {
-            given = giving(there, -way.along, gloss, way.carried * color, way.carried * PI,
-                distance(there.place, lit.place), false, false, 0, random);
-            rest = rest + given.all + given.moving * -1;
-        }
-        rest = rest + way.found * PI;
+        given = giving(there, -way.along, gloss, even, clear * PI, distance(there.place, lit.place), false, false, 0,
+            random);
+        rest = rest + given.all + given.moving * -1;
     }
+    rest = rest + way.found * PI;
 
     // Where a light just changed, what was found before soon counts for nothing. That news goes from patch to patch, and
     // gets old on the way

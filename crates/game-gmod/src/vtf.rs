@@ -32,6 +32,8 @@ pub struct Vtf {
     pub format: Format,
     /// Whether the file's format holds an alpha channel at all.
     pub has_alpha: bool,
+    /// Its colours say how much light comes from each of three sides.
+    pub sides: bool,
     pub frames: usize,
     /// 6 for a cube, else 1.
     pub faces: usize,
@@ -40,6 +42,7 @@ pub struct Vtf {
 }
 
 const ENVMAP: u32 = 0x4000;
+const SSBUMP: u32 = 0x0800_0000;
 /// Sizes past what any card holds in one texture.
 const LARGEST: usize = 16384;
 
@@ -172,7 +175,8 @@ pub fn read(file: &[u8]) -> Result<Vtf> {
         How::Same(format) => format,
         How::Plain(..) => Format::Rgba8,
     };
-    Ok(Vtf { width, height, format, has_alpha, frames, faces, mips })
+    let sides = flags & SSBUMP != 0;
+    Ok(Vtf { width, height, format, has_alpha, sides, frames, faces, mips })
 }
 
 /// Four texels by four of the colour part of a BC block; `punch` lets the fourth colour be a hole.

@@ -5,10 +5,10 @@ use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
-use specter_core::gloss;
 use specter_core::levels::{Levels, Usual};
 use specter_core::scene::{Beam, Lamp, Scene, Sun};
 use specter_core::spectral::{self, Bands};
+use specter_core::{gloss, metals};
 
 /// `Lamp` in shaders/scene.slang.
 #[repr(C)]
@@ -211,6 +211,23 @@ pub fn gloss(gpu: &Gpu) -> Result<Image> {
     let number = |part: f32| (part.clamp(0.0, 1.0) * 65535.0).round() as u16;
     let numbers: Vec<_> = gloss::table().iter().map(|both| both.map(number)).collect();
     fill(gpu, image, extent.into(), bytemuck::cast_slice(&numbers))
+}
+
+/// The two halves of [`metals::table`] on the card: red across, blue down.
+pub fn metals(gpu: &Gpu) -> Result<[Image; 2]> {
+    let steps = metals::STEPS as u32;
+    let extent = vk::Extent2D { width: steps, height: steps };
+    let make = |half: usize| {
+        let number = |band: f32| ((band / metals::MOST).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let numbers: Vec<[u16; 4]> = metals::table()
+            .iter()
+            .map(|bands| std::array::from_fn(|i| number(bands[half * 4 + i])))
+            .collect();
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let image = gpu.image("metals", extent, vk::Format::R16G16B16A16_UNORM, 1, usage)?;
+        fill(gpu, image, extent.into(), bytemuck::cast_slice(&numbers))
+    };
+    Ok([make(0)?, make(1)?])
 }
 
 /// Puts all there is into an image, and makes it ready to be read.

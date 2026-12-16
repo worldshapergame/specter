@@ -8,6 +8,7 @@ pub mod home;
 pub mod known;
 pub mod levels;
 pub mod log;
+pub mod metals;
 pub mod scene;
 pub mod spectral;
 pub mod view;

@@ -6,8 +6,9 @@
 The results go to runs/NAME: one PNG per stop, times.json, specter.log and DXVK's log. The game runs behind the windows in
 use, at full speed, and leaves the keyboard and the mouse to them (aside.py); --front shows it instead. --stock takes
 Specter's files out first, so the same tour shows the plain game. Ray Reconstruction is there where SPECTER_DLSS_SDK
-names NVIDIA's DLSS SDK. Source keeps its video settings in the registry, shared by every copy of the game, so they are
-saved before the run and put back after it.
+names NVIDIA's DLSS SDK. Specter's files are those in target/release, or in the folder that SPECTER_BUILD names. Source
+keeps its video settings in the registry, shared by every copy of the game, so they are saved before the run and put back
+after it.
 """
 import argparse
 import atexit
@@ -26,7 +27,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 GAME = ROOT / "testbed" / "GarrysMod"
 # Where the 64-bit game looks for d3d9.dll first: the folder of the engine's own DLLs
 PLACE = GAME / "bin/win64"
-OURS = {"d3d9.dll": ROOT / "target/release/d3d9.dll", "specter_dxvk.dll": ROOT / "build/dxvk/specter_dxvk.dll"}
+BUILT = ROOT / os.environ.get("SPECTER_BUILD", "target/release")
+OURS = {"d3d9.dll": BUILT / "d3d9.dll", "specter_dxvk.dll": BUILT / "specter_dxvk.dll"}
+if not OURS["specter_dxvk.dll"].exists():
+    OURS["specter_dxvk.dll"] = ROOT / "build/dxvk/specter_dxvk.dll"
 NVIDIA = "nvngx_dlssd.dll"
 LOGS = ["bin/win64/specter.log", "bin/win64/gmod_win64_d3d9.log", "garrysmod/console.log"]
 # What Specter's log says once the card no longer answers: the game stands still from then on

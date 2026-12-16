@@ -8,7 +8,9 @@ mod glow;
 mod gpu;
 mod kept;
 mod kernel;
+mod learned;
 mod light;
+mod matter;
 mod moving;
 mod options;
 mod renderer;
@@ -17,11 +19,12 @@ mod textures;
 
 pub use gpu::{Device, Gpu, QueueLock};
 pub use kept::Kept;
-pub use moving::{Captured, Drawn, FOLDED, Shape};
+pub use learned::{Answers, Net};
+pub use moving::{BASES, Captured, Drawn, FOLDED, Shape, TEXTURES};
 pub use options::{Light, Options};
 pub use renderer::{Game, Renderer, Shot, Target, View};
 pub use specter_vendor::reconstruction::Model;
-pub use store::{Finish, Shown, Still, Store};
+pub use store::{Finish, Shown, Still, Store, Told};
 
 /// Why something on the graphics card could not be done.
 #[derive(Debug)]

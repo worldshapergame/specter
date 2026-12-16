@@ -3,15 +3,15 @@
 use crate::com::{ADD_REF, Com, Unary};
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
-    Alpha, Code, Look, Made, Matrices, Meaning, Paint, Share, layer, look, scales,
+    Alpha, Code, Look, Made, Matrices, Meaning, Paint, Share, Traits, alike, layer, look, scales,
 };
 use crate::{dxvk, trace};
 use specter_core::game::{Constants, Drawing};
 use specter_core::known::{Corner, Known};
 use specter_core::say;
-use specter_core::scene::{Blend, Camera, Gloss, Layer, Transform};
+use specter_core::scene::{Blend, Camera, Gloss, Layer, Leans, Transform};
 use specter_core::view;
-use specter_render::{Captured, Drawn, FOLDED, Finish, Kept, Shape, Shown};
+use specter_render::{BASES, Captured, Drawn, FOLDED, Finish, Kept, Shape, Shown, TEXTURES, Told};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
@@ -90,7 +90,14 @@ struct Wanted {
     place: u32,
     paint: u32,
     paint_alpha: u32,
-    textures: [*mut c_void; 2],
+    textures: [*mut c_void; TEXTURES],
+}
+
+/// One texture and no other.
+fn only(texture: *mut c_void) -> [*mut c_void; TEXTURES] {
+    let mut all = [std::ptr::null_mut(); TEXTURES];
+    all[0] = texture;
+    all
 }
 
 /// What Specter knows of a draw that DXVK captured.
@@ -374,8 +381,9 @@ impl Levels {
     }
 }
 
-/// What two shaders make of a surface, and of a second texture over the first, where there is one.
-type Looks = (Option<Look>, Option<Look>);
+/// What two shaders make of a surface, and of a second texture over the first, where there is one; and what the second
+/// does with others.
+type Looks = (Option<Look>, Option<Look>, Traits);
 
 /// What the game has set on its device, as far as it says what a draw is.
 pub struct Catcher {
@@ -390,6 +398,8 @@ pub struct Catcher {
     pixel_shader: usize,
     /// What the two make of a texture, with the constants the second one reads as they are now.
     looks: HashMap<(usize, usize, u64), Looks>,
+    /// What a pixel shader does with textures that are not seen, for constants that are alike.
+    traits: HashMap<(usize, u64), Traits>,
     levels: Levels,
     /// Whether a shader's colours are made of those of the texture at a stage.
     shown: HashMap<(usize, usize), bool>,
@@ -569,6 +579,7 @@ impl Catcher {
                 ..Levels::default()
             },
             shown: HashMap::new(),
+            traits: HashMap::new(),
             picture_at: game.map_or(0, |game| game.picture),
             model_at: game.map(|game| game.model),
             game,
@@ -649,6 +660,7 @@ impl Catcher {
         // An address may be given out again
         self.looks.retain(|(vertex, pixel, _), _| *vertex != shader && *pixel != shader);
         self.shown.retain(|(pixel, _), _| *pixel != shader);
+        self.traits.retain(|(pixel, _), _| *pixel != shader);
         self.needs.retain(|(vertex, _), _| *vertex != shader);
         self.made += 1;
         let number = self.made;
@@ -734,11 +746,15 @@ impl Catcher {
 
     /// What the bound shaders make of a surface, if that can be told.
     fn look(&mut self) -> Looks {
-        let Some(pixel) = self.shaders.get(&self.pixel_shader) else { return (None, None) };
-        let rows = pixel.code.reads().iter().map(|at| self.pixel_constants.get(*at));
-        let numbers = rows.flat_map(|row| row.copied().unwrap_or_default());
-        let hash = hash(numbers.map(|number| number.to_bits().into()));
-        let key = (self.vertex_shader, self.pixel_shader, hash);
+        let Some(pixel) = self.shaders.get(&self.pixel_shader) else {
+            return Looks::default();
+        };
+        let numbers = || {
+            let rows = pixel.code.reads().iter().map(|at| self.pixel_constants.get(*at));
+            rows.flat_map(|row| row.copied().unwrap_or_default())
+        };
+        let key = hash(numbers().map(|number| number.to_bits().into()));
+        let key = (self.vertex_shader, self.pixel_shader, key);
         if let Some(look) = self.looks.get(&key) {
             return look.clone();
         }
@@ -761,9 +777,15 @@ impl Catcher {
                 return self.look();
             }
         }
-        let found = look(&pixel.code, constants, paints);
+        if self.traits.len() >= MOST {
+            self.traits.clear();
+        }
+        let traits = (self.pixel_shader, hash(numbers().map(alike)));
+        let traits =
+            self.traits.entry(traits).or_insert_with(|| Traits::of(&pixel.code, constants));
+        let found = look(&pixel.code, constants, paints, traits);
         let over = found.as_ref().and_then(|under| layer(&pixel.code, constants, paints, under));
-        let found = (found, over);
+        let found = (found, over, traits.clone());
         self.looks.insert(key, found.clone());
         found
     }
@@ -911,7 +933,7 @@ impl Catcher {
             place: number(PLACE),
             paint: u32::MAX,
             paint_alpha: u32::MAX,
-            textures: [std::ptr::null_mut(); 2],
+            textures: [std::ptr::null_mut(); TEXTURES],
         };
         let place: Transform = match self.model_at {
             Some(at) => std::array::from_fn(|row| self.constants[(at + row) % CONSTANTS]),
@@ -932,7 +954,7 @@ impl Catcher {
             indices = named.number;
             named_all = true;
         }
-        let (look, over) = self.look();
+        let (look, over, traits) = self.look();
         let stage = look.as_ref().map_or(Some(0), |look| look.texture);
         let bound = |stage: Option<usize>| {
             stage.and_then(|at| textures.bound.get(at)).copied().unwrap_or(0)
@@ -1001,7 +1023,35 @@ impl Catcher {
         finish.second = mix.map(|mix| mix.part as u8);
         let shines = look.as_ref().map_or(0.0, |look| look.mirrored);
         finish.gloss = match blend {
-            Blend::None | Blend::Cutout(_) if finish.lit() => Gloss::solid(shines),
+            Blend::None | Blend::Cutout(_) if finish.lit() => {
+                // What the game paints anew all the time says nothing for long
+                let still = |at: usize| {
+                    let texture = bound(Some(at));
+                    (texture != 0 && !textures.painted.contains(&texture)).then_some(texture)
+                };
+                let bumps = traits.bumps.and_then(still);
+                let by = traits.mirrored_by.filter(|_| shines > 0.0).or(traits.lit_by);
+                let mask = by.and_then(|(at, says)| still(at).zip(Some(says)));
+                let powers = traits.powers.and_then(|(at, range)| still(at).zip(Some(range)));
+                let power = look.as_ref().and_then(|look| look.power);
+                let power = power.or(powers.map(|(_, [least, most])| (least * most).sqrt()));
+                let (mut gloss, polished) = Gloss::seen(shines, mask.is_some(), power);
+                if mask.is_none() {
+                    gloss.rough = polished;
+                }
+                finish.told = Told {
+                    leans: bumps.map(|_| Leans::Down),
+                    mask: mask.map(|(_, says)| says),
+                    powers: powers.map(|(_, range)| range),
+                    polished,
+                    lasts: !textures.painted.contains(&texture),
+                };
+                let told = [bumps, mask.map(|it| it.0), powers.map(|it| it.0)];
+                for (to, texture) in wanted.textures[BASES..].iter_mut().zip(told) {
+                    *to = texture.unwrap_or(0) as *mut c_void;
+                }
+                gloss
+            }
             Blend::Alpha | Blend::Premultiplied if shines > 0.0 => Gloss::GLASS,
             _ => Gloss::default(),
         };
@@ -1043,7 +1093,7 @@ impl Catcher {
             }
         }
         if let Some(over) = over.filter(|over| bound(over.texture) != 0) {
-            wanted.textures = [bound(over.texture) as *mut c_void, std::ptr::null_mut()];
+            wanted.textures = only(bound(over.texture) as *mut c_void);
             wanted.place = number(over.place.unwrap_or(PLACE));
             self.capture(&wanted)?;
             self.keep(bound(over.texture), drawing);
@@ -1154,8 +1204,6 @@ impl Catcher {
         let what = [
             sources,
             shader.number,
-            wanted.textures[0] as u64,
-            wanted.textures[1] as u64,
             u64::from(call.kind) << 32 | u64::from(call.count),
             u64::from(call.base as u32) << 32 | u64::from(wanted.first_vertex),
             indices,
@@ -1163,9 +1211,10 @@ impl Catcher {
             u64::from(wanted.paint_alpha) << 32 | u64::from(self.states[state::CULL]),
             (blend as u64) << 32 | u64::from(f32::to_bits(how)),
         ];
-        let hash = hash(what.into_iter().chain(finish.numbers().map(u64::from)));
-        let rows = Rows { constants, parts: &self.parts, place };
         let textures = wanted.textures.map(|texture| texture as usize);
+        let shown = textures.map(|texture| texture as u64);
+        let hash = hash(what.into_iter().chain(shown).chain(finish.numbers().map(u64::from)));
+        let rows = Rows { constants, parts: &self.parts, place };
         self.resting.meet(hash, &rows, wanted.vertices, textures)
     }
 
@@ -1254,7 +1303,7 @@ impl Catcher {
             place: 0,
             paint: u32::MAX,
             paint_alpha: u32::MAX,
-            textures: [texture.0, std::ptr::null_mut()],
+            textures: only(texture.0),
         })?;
         self.haul.sky = true;
         Ok(())

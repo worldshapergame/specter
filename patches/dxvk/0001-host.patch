@@ -101,10 +101,10 @@ index ce621835..3a49657a 100644
        if (m_d3dCompatibility.test(D3DCompatibility::D3D9Ex))
          return true;
 diff --git a/src/d3d9/d3d9_interop.cpp b/src/d3d9/d3d9_interop.cpp
-index 7594eb15..507d6e53 100644
+index 7594eb15..8c853484 100644
 --- a/src/d3d9/d3d9_interop.cpp
 +++ b/src/d3d9/d3d9_interop.cpp
-@@ -253,6 +253,517 @@ namespace dxvk {
+@@ -253,6 +253,526 @@ namespace dxvk {
      m_lock = D3D9DeviceLock();
    }
  
@@ -153,9 +153,18 @@ index 7594eb15..507d6e53 100644
 +      return texture->GetSampleView(capture.linear & (1u << i));
 +    };
 +
++    auto views = [&view] {
++      std::array<Rc<DxvkImageView>, SpecterTextures> all;
++
++      for (uint32_t i = 0u; i < SpecterTextures; i++)
++        all[i] = view(i);
++
++      return all;
++    };
++
 +    // Textures alone, with nothing drawn
 +    if (!capture.vertexCount) {
-+      pDevice->EmitCs([cTextures = std::array<Rc<DxvkImageView>, 2>{ view(0u), view(1u) }] (DxvkContext* ctx) {
++      pDevice->EmitCs([cTextures = views()] (DxvkContext* ctx) {
 +        ctx->captureForeign(SpecterDraw(), 0u, 0u, DxvkBufferSlice(), { }, cTextures);
 +      });
 +
@@ -246,7 +255,7 @@ index 7594eb15..507d6e53 100644
 +    pDevice->PrepareDraw(D3DPT_FORCE_DWORD, !dynamicVBOs, capture.indexCount && !dynamicIBO);
 +
 +    // (preparing the draw has brought the textures up to date, where the pixel shader reads them)
-+    std::array<Rc<DxvkImageView>, 2> textures = { view(0u), view(1u) };
++    auto textures = views();
 +
 +    SpecterDraw draw = { };
 +    draw.vertexCount = capture.vertexCount;
@@ -622,7 +631,7 @@ index 7594eb15..507d6e53 100644
    static Rc<DxvkPagedResource> GetDxvkResource(IDirect3DResource9 *pResource) {
      switch (pResource->GetType()) {
        case D3DRTYPE_SURFACE:       return static_cast<D3D9Surface*>     (pResource)->GetCommonTexture()->GetImage();
-@@ -398,3 +909,70 @@ namespace dxvk {
+@@ -398,3 +918,70 @@ namespace dxvk {
    }
  
  }
@@ -694,7 +703,7 @@ index 7594eb15..507d6e53 100644
 +    static_cast<dxvk::D3D9DeviceEx*>(pDevice), pAsked);
 +}
 diff --git a/src/d3d9/d3d9_interop.h b/src/d3d9/d3d9_interop.h
-index 9909893f..e71eb9cd 100644
+index 9909893f..d93d8cf9 100644
 --- a/src/d3d9/d3d9_interop.h
 +++ b/src/d3d9/d3d9_interop.h
 @@ -6,6 +6,48 @@
@@ -715,7 +724,7 @@ index 9909893f..e71eb9cd 100644
 +  uint32_t                place = 0u;       ///< Output to keep as the place on the texture: usage << 8 | its number
 +  uint32_t                paint = 0u;       ///< And as the colour; ~0u: none
 +  uint32_t                paintAlpha = 0u;  ///< And as the alpha beside it; ~0u: none
-+  IDirect3DBaseTexture9*  textures[2] = { };
++  IDirect3DBaseTexture9*  textures[SpecterTextures] = { };
 +};
 +
 +/// Specter: where a vertex is, and its place on the first texture. Matches \c Corner in specter-core.
@@ -950,10 +959,10 @@ index 585d1c15..27c7ace4 100644
      
      DxvkDevice*               m_device;
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index 28741ead..7d3d2726 100644
+index 28741ead..725d1fb4 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
-@@ -173,6 +173,146 @@ namespace dxvk {
+@@ -173,6 +173,149 @@ namespace dxvk {
    }
  
    
@@ -1016,7 +1025,7 @@ index 28741ead..7d3d2726 100644
 +          uint32_t            firstIndex,
 +    const DxvkBufferSlice&    outputs,
 +    const std::array<SpecterInput, 2>& inputs,
-+    const std::array<Rc<DxvkImageView>, 2>& textures) {
++    const std::array<Rc<DxvkImageView>, SpecterTextures>& textures) {
 +    if (draw.vertexCount) {
 +      VkDrawIndirectCommand points = { };
 +      points.vertexCount = draw.vertexCount;
@@ -1069,11 +1078,14 @@ index 28741ead..7d3d2726 100644
 +      }
 +    }
 +
-+    for (uint32_t i = 0u; i < 2u; i++) {
++    for (uint32_t i = 0u; i < SpecterTextures; i++) {
 +      if (textures[i] == nullptr)
 +        continue;
 +
++      auto extent = textures[i]->image()->info().extent;
 +      draw.textures[i] = textures[i]->handle();
++      draw.images[i] = textures[i]->image()->cookie();
++      draw.sizes[i] = VkExtent2D { extent.width, extent.height };
 +      draw.layouts[i] = textures[i]->getLayout();
 +
 +      if (m_foreignImages.empty() || m_foreignImages.back().ptr() != textures[i]->image())
@@ -1101,7 +1113,7 @@ index 28741ead..7d3d2726 100644
      m_queryManager.enableQuery(m_cmd, query);
    }
 diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
-index df247b96..cdd0f6b8 100644
+index df247b96..2778bfd1 100644
 --- a/src/dxvk/dxvk_context.h
 +++ b/src/dxvk/dxvk_context.h
 @@ -11,6 +11,8 @@
@@ -1147,7 +1159,7 @@ index df247b96..cdd0f6b8 100644
 +            uint32_t            firstIndex,
 +      const DxvkBufferSlice&    outputs,
 +      const std::array<SpecterInput, 2>& inputs,
-+      const std::array<Rc<DxvkImageView>, 2>& textures);
++      const std::array<Rc<DxvkImageView>, SpecterTextures>& textures);
 +
 +    /// Specter: lets go of the draws captured so far
 +    void forgetForeign();
@@ -1169,13 +1181,16 @@ index df247b96..cdd0f6b8 100644
      DxvkImplicitResolveTracker  m_implicitResolves;
 diff --git a/src/dxvk/dxvk_specter.h b/src/dxvk/dxvk_specter.h
 new file mode 100644
-index 00000000..54948069
+index 00000000..d5523659
 --- /dev/null
 +++ b/src/dxvk/dxvk_specter.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,45 @@
 +#pragma once
 +
 +#include "dxvk_include.h"
++
++/// Specter: so many textures are told of a draw. Matches \c TEXTURES in specter-render.
++constexpr uint32_t SpecterTextures = 5u;
 +
 +/// Specter: a draw whose vertices were captured as its vertex shader left them, and where the rest of what it draws
 +/// lies. Matches \c Captured in specter-render.
@@ -1194,8 +1209,10 @@ index 00000000..54948069
 +  uint32_t normalType = 0u;
 +  uint32_t painted = 0u;          ///< The game gives each vertex a colour: 1, and an alpha, in the second of them: 2
 +  uint32_t spare = 0u;
-+  VkImageView textures[2] = { };
-+  VkImageLayout layouts[2] = { };
++  VkImageView textures[SpecterTextures] = { };
++  uint64_t images[SpecterTextures] = { };      ///< No two images ever have the same number
++  VkExtent2D sizes[SpecterTextures] = { };
++  VkImageLayout layouts[SpecterTextures] = { };
 +};
 +
 +/// Specter: hands over a finished command buffer, or null. While it runs the picture is in VK_IMAGE_LAYOUT_GENERAL, and

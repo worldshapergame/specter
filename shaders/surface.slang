@@ -12,12 +12,49 @@ static const float GLOSS_STEPS = 32;
 // What is smoother than this mirrors by itself, with a ray of its own.
 static const float POLISHED = 0.3;
 
+float2 glossOf(Gloss gloss, float upright)
+{
+    float2 at = float2(sqrt(saturate(upright)), gloss.rough) * ((GLOSS_STEPS - 1) / GLOSS_STEPS) + 0.5 / GLOSS_STEPS;
+    return glossTable.SampleLevel(within, at, 0);
+}
+
 // How much of evenly bright surroundings comes back as from a mirror.
 float givenBack(Gloss gloss, float upright)
 {
-    float2 at = float2(sqrt(saturate(upright)), gloss.rough) * ((GLOSS_STEPS - 1) / GLOSS_STEPS) + 0.5 / GLOSS_STEPS;
-    float2 both = glossTable.SampleLevel(within, at, 0);
+    float2 both = glossOf(gloss, upright);
     return gloss.reflects > 0 ? saturate(gloss.reflects * both.x + both.y) : 0;
+}
+
+// Made by specter-core's metals.rs: across how much of its colour is red, down how much is blue
+[[vk::binding(15, 0)]] Texture2D<float4> metalsLow;
+[[vk::binding(16, 0)]] Texture2D<float4> metalsHigh;
+static const float METAL_STEPS = 64;
+static const float METAL_MOST = 4;
+
+// What bare metal of this colour gives back of light that falls straight on it.
+Bands metalBands(float3 color)
+{
+    float all = color.r + color.g + color.b;
+    float2 at = color.rb / max(all, 1e-6) * ((METAL_STEPS - 1) / METAL_STEPS) + 0.5 / METAL_STEPS;
+    float by = all * METAL_MOST;
+    // (and under the darkest there still is something smooth)
+    return Bands(clamp(metalsLow.SampleLevel(within, at, 0) * by, 0.04, 1),
+        clamp(metalsHigh.SampleLevel(within, at, 0) * by, 0.04, 1));
+}
+
+// Makes a gloss that of something which is partly bare metal in this colour; and tells how much there is of each
+// wavelength of what it gives back as from a mirror, for each that there would be if it was no metal and as bright.
+// What goes to and fro between the tiny mirrors comes out in the end too, but for what the metal takes each time
+// (Turquin, "Practical multiple scattering compensation for microfacet models", 2019).
+Bands asMetal(inout Gloss gloss, float3 color, float upright)
+{
+    Bands straight = metalBands(color) * gloss.metal + Bands(gloss.reflects * (1 - gloss.metal));
+    gloss.reflects = straight.brightness();
+    float2 both = glossOf(gloss, upright);
+    float all = both.x + both.y;
+    Bands once = straight * both.x + Bands(both.y);
+    Bands more = straight * (1 / max(all, 0.01) - 1) + Bands(1);
+    return once * more * (1 / max(gloss.reflects * both.x + both.y, 1e-4));
 }
 
 // The same for a pane, that has two such sides: what the far one gives back comes out again, but for what the near one
@@ -26,6 +63,12 @@ float givenBackByPane(Gloss gloss, float upright)
 {
     float once = givenBack(gloss, upright);
     return 2 * once / (1 + once);
+}
+
+// How much of a surface's own light gets out. It comes from under what mirrors; but metal shines by itself.
+float letsOut(Gloss gloss, bool pane, float upright)
+{
+    return 1 - (1 - gloss.metal) * (pane ? givenBackByPane(gloss, upright) : givenBack(gloss, upright));
 }
 
 // A surface that is looked at from somewhere.

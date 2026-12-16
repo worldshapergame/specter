@@ -6,8 +6,11 @@
 //!
 //! With `SPECTER_SUM=1` the light of all frames but the first quarter is also averaged, and written beside the picture as
 //! `<name>.light`: width and height, then three numbers for each pixel. tools/testbed/same_light.py compares such files.
+//!
+//! With `SPECTER_POLISH=<rough> <metal>` every solid surface is like that, for finding out what mirrors cost at most.
 
 use game_gmod::{files::Files, world};
+use specter_core::scene::Gloss;
 use specter_core::spectral::brightness;
 use specter_render::{Game, Gpu, Options, Renderer, Shot, View};
 use std::path::Path;
@@ -76,14 +79,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out)?;
     let start = Instant::now();
     let mut files = Files::open(Path::new(root))?;
-    let (scene, _) = world::build(&mut files, map)?;
+    let (mut scene, _) = world::build(&mut files, map)?;
+    if let Ok(polish) = std::env::var("SPECTER_POLISH") {
+        let (rough, metal) = polish.split_once(' ').unwrap_or((&polish, "0"));
+        let gloss = Gloss { rough: rough.parse()?, metal: metal.parse()?, ..Gloss::solid(0.0) };
+        for material in scene
+            .materials
+            .iter_mut()
+            .filter(|one| one.gloss.reflects > 0.0 && one.medium.is_none())
+        {
+            (material.gloss, material.polish) = (gloss, [None; 2]);
+        }
+    }
     println!("scene read in {:?}", start.elapsed());
     let start = Instant::now();
     let mut renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, Options::from_env())?;
     let cleaned = renderer.settle();
     println!("card ready in {:?}, Ray Reconstruction: {cleaned}", start.elapsed());
     let start = Instant::now();
-    let scene = renderer.store().load(&scene)?;
+    let mut scene = renderer.store().load(&scene)?;
+    renderer.store().think(&mut scene, || true)?;
     renderer.show(Some(scene));
     println!("scene on the card in {:?}", start.elapsed());
     let sum = std::env::var_os("SPECTER_SUM").is_some();

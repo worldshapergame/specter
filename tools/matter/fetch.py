@@ -1,5 +1,6 @@
-"""Fetches the scanned materials that the recogniser learns from: all of ambientCG's and Poly Haven's, each at 1024
-pixels, which are free of rights (CC0). About 20 GB. What is there already is not fetched again.
+"""Fetches the scanned materials that the recogniser learns from: all of ambientCG's and Poly Haven's, and the textures
+of Poly Haven's models, each at 1024 pixels, which are free of rights (CC0). About 20 GB. What is there already is not
+fetched again.
 
     python tools/matter/fetch.py [FOLDER]        (datasets/, if not said)
 """
@@ -85,11 +86,27 @@ def haven(folder):
                 yield one["url"], folder / name / f"{part}.jpg", one["size"]
 
 
+def models(folder):
+    """The textures of things, where wood, cloth and metal share a picture as they do in games. One thing may have
+    several sets, each with a word before the names of its parts."""
+    about = listed(HAVEN + "assets?t=models")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "about.json").write_text(json.dumps(about, indent=1), encoding="utf-8")
+    for name in about:
+        files = listed(HAVEN + "files/" + name)
+        for kind, parts in files.items():
+            word, _, part = kind.rpartition("_") if not kind.endswith("nor_gl") else (kind[:-7], "", "nor_gl")
+            one = parts.get("1k", {}).get("jpg") if part in ("Diffuse", "diff", "nor_gl", "arm", "Displacement", "disp") else None
+            if one and "url" in one:
+                part = {"Diffuse": "diff", "Displacement": "disp"}.get(part, part)
+                yield one["url"], folder / name / f"{word}.{part}.jpg", one["size"]
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "datasets")
     total, start = 0, time.time()
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        for name, jobs in (("ambientcg", ambient), ("polyhaven", haven)):
+        for name, jobs in (("ambientcg", ambient), ("polyhaven", haven), ("havenmodels", models)):
             for done, size in enumerate(pool.map(fetch, jobs(root / name)), 1):
                 total += size
                 if done % 100 == 0:

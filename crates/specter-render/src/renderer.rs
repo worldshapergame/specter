@@ -11,7 +11,7 @@ use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
 use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
 use crate::store::{Shown, Still, Store};
-use crate::{Error, Light, Options, Result};
+use crate::{Error, Light, Options, Result, learned, matter};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
@@ -104,7 +104,8 @@ struct Frame {
     held: f32,
     /// How many triangles all glares have together.
     glare_count: u32,
-    spare: u32,
+    /// In seconds, since the renderer was made.
+    time: f32,
     /// How much of the picture is how bright.
     meter: u64,
     shiners: u64,
@@ -207,6 +208,8 @@ pub struct Game<'a> {
 
 /// How many frames may be on their way at once; DXVK lets three wait.
 pub const SLOTS: usize = 4;
+/// About so many multiplications the recogniser does in a frame.
+const THOUGHTS: u64 = 600 << 20;
 /// One frame may be the last to show what stayed before, and each one after it bring something else that stays.
 pub const TURNS: u32 = SLOTS as u32 + 1;
 
@@ -268,7 +271,8 @@ const TRACED: [(&str, vk::Format); 7] = [
     ("motion", vk::Format::R16G16_SFLOAT),
     ("mirrored motion", vk::Format::R16G16_SFLOAT),
 ];
-/// Where the table of what surfaces give back is bound, with its sampler behind it, and then that of their gloss.
+/// Where the table of what surfaces give back is bound, with its sampler behind it, and then those of their gloss and of
+/// metals.
 const SURFACES: u32 = 11;
 const CLEAN: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
@@ -327,6 +331,8 @@ pub struct Renderer {
     /// What the card counts the brightnesses in.
     meter_counts: Buffer,
     slots: Vec<Slot>,
+    /// Times in the picture are counted from here.
+    began: Instant,
     /// The number of the last frame the card finished, which the card writes itself.
     finished: Buffer,
     frame: u32,
@@ -335,6 +341,8 @@ pub struct Renderer {
     lasting: Moving,
     lasting_placed: Vec<Placed>,
     resting: Resting,
+    /// What the textures of things that are drawn say of them besides their colours.
+    maps: matter::Cache,
     /// The last frame was to show something that is not kept here.
     lost: bool,
     /// Which part of the store's lists is the next one for that.
@@ -354,7 +362,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(gpu: Gpu, options: Options) -> Result<Self> {
-        let store = Arc::new(Store::new(gpu, options.levels)?);
+        let store = Arc::new(Store::new(gpu, options.levels, &learned::known())?);
         let gpu = &store.gpu;
         let device = &gpu.device;
         let cleaner = Cleaner::new(gpu, options.model);
@@ -363,7 +371,8 @@ impl Renderer {
             vec![vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, vk::DescriptorType::SAMPLER];
         kinds.resize(2 + 1 + TRACED.len() + 1, vk::DescriptorType::STORAGE_IMAGE);
         kinds.extend([vk::DescriptorType::SAMPLED_IMAGE; 2]);
-        kinds.extend([vk::DescriptorType::SAMPLER, vk::DescriptorType::SAMPLED_IMAGE]);
+        kinds.push(vk::DescriptorType::SAMPLER);
+        kinds.extend([vk::DescriptorType::SAMPLED_IMAGE; 3]);
         let bindings: Vec<_> = (0..)
             .zip(&kinds)
             .map(|(number, kind)| {
@@ -458,6 +467,8 @@ impl Renderer {
                     (SURFACES + 1, image(&store.surfaces[1])),
                     (SURFACES + 2, sampler(store.within)),
                     (SURFACES + 3, image(&store.gloss)),
+                    (SURFACES + 4, image(&store.metals[0])),
+                    (SURFACES + 5, image(&store.metals[1])),
                 ];
                 let writes = infos.each_ref().map(|(binding, info)| {
                     vk::WriteDescriptorSet::default()
@@ -519,12 +530,14 @@ impl Renderer {
                 meter_counts,
                 options,
                 slots,
+                began: Instant::now(),
                 finished,
                 frame: 0,
                 still: None,
                 lasting: Moving::default(),
                 lasting_placed: Vec::new(),
                 resting: Resting::default(),
+                maps: matter::Cache::default(),
                 lost: false,
                 turn: 0,
                 trail: Trail::default(),
@@ -550,6 +563,7 @@ impl Renderer {
         if let Some(old) = std::mem::replace(&mut self.still, still) {
             old.retire(&mut self.leaving);
         }
+        self.maps.forget_still();
         self.before = None;
         self.cells.forget();
         self.summed = (0, None);
@@ -760,13 +774,13 @@ impl Renderer {
         store.free(&mut slot.held);
         std::mem::swap(&mut slot.held, &mut self.leaving);
         let commands = slot.commands;
-        let placed = self.still.as_ref().map_or(&[][..], |still| &still.placed);
         let (Some(picture), Some(images), Some((clean, clean_fresh))) =
             (&self.picture, &mut self.traced, &mut self.clean)
         else {
             return Err(Error("no picture".into()));
         };
         let now = Instant::now();
+        let time = now.duration_since(self.began).as_secs_f32();
         let moved = cleaned || self.options.jitter;
         let jitter = if moved { jitter(number, self.options.scale) } else { [0.0; 2] };
         // SAFETY: the slot's last frame is finished, so nothing of it is in use but its vertices, by the frame after it,
@@ -780,27 +794,32 @@ impl Renderer {
             slot.clock.start(gpu, commands);
             let mut work = Work { gpu, commands, held: &mut slot.held };
             let around = Around { camera: shot.camera, far_scale };
-            let part = (&*store, at as u32);
-            let trail = &mut self.trail;
+            let (trail, maps) = (&mut self.trail, &mut self.maps);
+            maps.begin(number, time);
+            let part = (&*store, at as u32, &mut *maps);
             let mut moving =
                 slot.moving.make(&mut work, &self.makers, part, game.drawn, &around, trail)?;
             if let Some(drawn) = game.lasting {
                 self.lasting.retire(work.held);
                 self.lasting_placed.clear();
-                let part = (&*store, SLOTS as u32 + self.turn);
+                let part = (&*store, SLOTS as u32 + self.turn, &mut *maps);
                 self.turn = (self.turn + 1) % TURNS;
                 let trail = &mut Trail::default();
                 self.lasting_placed =
                     self.lasting.make(&mut work, &self.makers, part, drawn, &around, trail)?;
             }
             self.resting.let_go(game.gone, work.held);
-            self.resting.make(&mut work, &self.makers, &store, game.keep)?;
+            self.resting.make(&mut work, &self.makers, &store, maps, game.keep)?;
             let mut resting = Vec::new();
-            let all = self.resting.show(number, game.kept, &around, &mut moving, &mut resting);
+            let both = (&*store, &mut *maps);
+            let all =
+                self.resting.show(number, game.kept, &around, &mut moving, &mut resting, both);
+            maps.make(&mut work, &store, at as u32, self.still.as_mut(), THOUGHTS)?;
             self.lost |= !all;
             slot.clock.part(gpu, commands, "moving");
             moving.extend_from_slice(&self.lasting_placed);
             let sky = game.sky.map(|sky| store.name_sky(at as u32, sky)).transpose()?;
+            let placed = self.still.as_ref().map_or(&[][..], |still| &still.placed);
             let (top, instances) = slot.top.build(&mut work, (placed, still_number), &moving)?;
             slot.clock.part(gpu, commands, "top");
             let lights = self.still.as_ref().map(|still| &still.lights);
@@ -892,7 +911,7 @@ impl Renderer {
                 exposure,
                 held: self.held,
                 glare_count,
-                spare: 0,
+                time,
                 meter: self.meter_counts.address,
                 shiners: shiners.shiners,
                 embers: shiners.embers,
@@ -1107,20 +1126,10 @@ impl Renderer {
         let image = clean.filter(|clean| clean.extent.width > 1).or(traced);
         let image = image.ok_or_else(|| Error("no picture".into()))?;
         let bytes = self.bring_back(image, 8)?;
-        let whole = |half: &[u8; 2]| {
-            let half = u16::from_le_bytes(*half);
-            let (power, rest) = (i32::from(half >> 10 & 31), f32::from(half & 1023));
-            let size = match power {
-                0 => rest * 2f32.powi(-24),
-                31 => f32::INFINITY,
-                _ => (1.0 + rest / 1024.0) * 2f32.powi(power - 15),
-            };
-            if half >> 15 == 1 { -size } else { size }
-        };
         let pixels = bytes.as_chunks::<8>().0.iter();
         let pixels = pixels.map(|pixel| {
             let halves = pixel.as_chunks::<2>().0;
-            let wide: [f32; 4] = std::array::from_fn(|i| whole(&halves[i]) / self.held);
+            let wide: [f32; 4] = std::array::from_fn(|i| gpu::from_half(halves[i]) / self.held);
             // As `narrow` in shaders/scene.slang
             let of = |by: [f32; 3]| by.iter().zip(wide).map(|(by, wide)| by * wide).sum();
             [
@@ -1243,6 +1252,7 @@ impl Drop for Renderer {
             return;
         }
         self.show(None);
+        self.maps.retire(&mut self.leaving);
         self.glows.retire(&mut self.leaving);
         self.leaving.images.extend(self.picture.take());
         if let Some(traced) = self.traced.take() {

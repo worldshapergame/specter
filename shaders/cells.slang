@@ -93,7 +93,12 @@ uint wantCell(Lit lit)
     if (cell == NONE)
         return cell;
     if (made)
-        putSpot(cell, lit);
+    {
+        // (one of its bumps does not stand for all of it)
+        Lit plain = lit;
+        plain.normal = lit.flat;
+        putSpot(cell, plain);
+    }
     if (frame->cells.used[cell] != frame->number)
         frame->cells.used[cell] = frame->number;
     return cell;
@@ -374,21 +379,19 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
             return given;
         counted = false;
         float share = 0;
-        Way way = Way.on(lit, glance ? glanced(skin, lit.flat, random.both(), share) : leaving(lit.normal, random.both()));
+        Way way = Way.on(lit, glance ? glanced(skin, lit.flat, random.both(), share)
+            : above(leaving(lit.normal, random.both()), lit.flat));
         Bands both = glance ? clear * (share / often) : matt * (PI / (1 - often));
-        if (dot(way.along, lit.flat) <= 0)
-            return given;
         Lit next;
-        Bands color;
-        bool on = way.next(NoGlints(), random, next, color, gloss);
+        bool on = way.next(NoGlints(), random, next, even, clear, gloss);
         given.all = given.all + both * way.found;
         if (!on)
             return given;
-        float left = clamp((way.carried * color).most() + gloss.reflects, 0.05, 0.9);
+        float left = clamp(even.most() + clear.most() * gloss.reflects, 0.05, 0.9);
         if (random.next() >= left)
             return given;
-        clear = both * way.carried * (1 / left);
-        even = clear * color * (1 / PI);
+        even = both * even * (1 / (left * PI));
+        clear = both * clear * (1 / left);
         view = -way.along;
         distance = length(next.place - lit.place);
         lit = next;

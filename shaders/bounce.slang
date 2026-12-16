@@ -36,16 +36,15 @@ void main(uint3 id : SV_DispatchThreadID)
     float share;
     float3 along = random.next() < glance ? skin.glance(random.both(), share) : leaving(lit.normal, random.both());
     float upright = dot(along, lit.normal);
-    if (upright <= 0 || dot(along, lit.flat) <= 0)
+    if (upright <= 0)
         return;
     float likely = (1 - glance) * upright / PI + (glance > 0 ? glance * skin.chance(along) : 0);
-    Way way = Way.on(lit, along);
+    Way way = Way.on(lit, above(along, lit.flat));
     way.carried = (even + clear * skin.mirrors(along, 0)) * (upright / max(likely, 1e-9));
     Lit there;
-    Bands color;
-    if (way.next(NoGlints(), random, there, color, gloss))
+    if (way.next(NoGlints(), random, there, even, clear, gloss))
     {
-        even = way.carried * color * (1 / PI);
+        even = even * (1 / PI);
         uint other = meetCell(there);
         Gist gist = {};
         float asked = 1;
@@ -57,27 +56,27 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             Skin back = Skin.of(there.normal, -way.along, gloss, 0, 1);
             float part = givenBack(gloss, back.upright);
-            Bands known = givenOn(gist, back, part, even, way.carried);
+            Bands known = givenOn(gist, back, part, even, clear);
             way.found = way.found + known;
             // What moving lamps bring there is looked for as often as that matters beside the rest, and so is what it
             // mirrors of other surfaces
             float most = movingOn(there);
             float least = max(MATTERS * gist.all.brightness(), BARELY * PI / frame->exposure);
-            float looks = glances(gist, part, way.carried, known);
+            float looks = glances(gist, part, clear, known);
             asked = max(min(most / least, 1), looks);
             how = LATER_MOVING | uint(min(ceil(looks / max(asked, 1e-9) * 15), 15)) << LATER_GLANCES;
         }
         if (random.next() < asked)
         {
             even = even * (1 / asked);
-            way.carried = way.carried * (1 / asked);
+            clear = clear * (1 / asked);
             Seen later;
             later.place = there.place;
             later.flat = packDirection(there.flat);
             later.color = pack(even, random.next());
             later.normal = packDirection(there.normal);
             later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | how | number << 8;
-            later.clear = pack(way.carried, random.next());
+            later.clear = pack(clear, random.next());
             later.view = packDirection(-way.along);
             later.gloss = gloss.pack();
             if (any(later.color != 0) || gloss.reflects > 0)

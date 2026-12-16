@@ -25,6 +25,10 @@ pub struct Vmt {
     pub base2: Option<String>,
     pub normal: Option<String>,
     pub normal2: Option<String>,
+    /// Those say how much light comes from each of three sides, whatever their files say.
+    pub sides: bool,
+    /// Says where the second texture begins sooner or later.
+    pub mixed: Option<String>,
     pub blend: Blend,
     pub two_sided: bool,
     pub color: [f32; 3],
@@ -39,11 +43,22 @@ pub struct Vmt {
     pub mirrored: Option<f32>,
     /// And where, if not everywhere.
     pub mirrored_by: Option<Mirrored>,
+    pub highlight: Option<Highlight>,
+}
+
+/// The engine draws the highlights of lamps on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Highlight {
+    /// As a cosine to this power, or to the one that the red of `powers` says.
+    pub power: f32,
+    pub powers: Option<String>,
+    pub by: Mirrored,
 }
 
 /// What says where a surface shows mirrored things.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mirrored {
+    BaseAlpha,
     /// What the base texture's alpha lacks.
     BaseAlphaLess,
     NormalAlpha,
@@ -144,6 +159,16 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
     });
     let mirrored = text("$envmap").map(|_| color("$envmaptint").into_iter().fold(0.0, f32::max));
     let mirrored = if bends { Some(1.0) } else { mirrored };
+    let power = number("$phongexponent").filter(|power| *power > 0.0);
+    let highlight = on("$phong") && number("$phongboost") != Some(0.0);
+    let highlight = highlight.then(|| Highlight {
+        power: power.unwrap_or(5.0),
+        powers: texture("$phongexponenttexture").filter(|_| power.is_none()),
+        by: match on("$basemapalphaphongmask") {
+            true => Mirrored::BaseAlpha,
+            false => Mirrored::NormalAlpha,
+        },
+    });
     Vmt {
         medium,
         mirrored: mirrored.filter(|tint| *tint > 0.0),
@@ -156,6 +181,9 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         base2: texture("$basetexture2"),
         normal: texture("$bumpmap").or_else(|| texture("$normalmap")),
         normal2: texture("$bumpmap2"),
+        sides: on("$ssbump"),
+        mixed: texture("$blendmodulatetexture"),
+        highlight,
         blend,
         two_sided: on("$nocull"),
         color: std::array::from_fn(|i| one[i] * two[i]),
@@ -197,5 +225,11 @@ mod tests {
         );
         let deep = Medium { color: [0.2, 0.0, 1.0], half: 200.0, leaving: true };
         assert_eq!(lake.medium, Some(deep));
+        let gun = read("VertexLitGeneric { $bumpmap a/n $phong 1 $phongexponenttexture a/e }");
+        let shines = gun.highlight.unwrap();
+        assert_eq!((shines.powers.as_deref(), shines.by), (Some("a/e"), Mirrored::NormalAlpha));
+        let coat = read("VertexLitGeneric { $phong 1 $phongexponent 30 $basemapalphaphongmask 1 }");
+        let shines = coat.highlight.unwrap();
+        assert_eq!((shines.power, shines.powers, shines.by), (30.0, None, Mirrored::BaseAlpha));
     }
 }

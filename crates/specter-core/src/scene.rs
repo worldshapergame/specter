@@ -74,20 +74,24 @@ pub struct Gloss {
     pub reflects: f32,
     /// From 0, as smooth as a mirror, to 1.
     pub rough: f32,
-    /// It is as rough as [`Polish::rough`] where this says so.
-    pub polish: Option<Polish>,
+    /// How much of it is bare metal, from 0 to 1. That gives back light as from a mirror only, by its colour.
+    pub metal: f32,
 }
 
+/// Where a surface is smoother than the rest of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Polish {
-    /// The place in [`Scene::textures`] of the one that says where.
-    pub texture: u32,
-    pub by: Says,
+    /// The place in [`Scene::textures`] of the one that says where; none: it is everywhere.
+    pub mask: Option<(u32, Says)>,
+    /// So rough it is there,
     pub rough: f32,
+    /// or as the red of this one has it: the power of the highlights that the game draws, where that is nothing and
+    /// where it is full.
+    pub powers: Option<(u32, [f32; 2])>,
 }
 
 /// What of a texture says how much of something there is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Says {
     Alpha,
     /// What its alpha lacks to 1.
@@ -103,11 +107,48 @@ impl Gloss {
     /// `shown` says, from 0 to 1.
     pub fn solid(shown: f32) -> Self {
         let dull = 1.0 - shown.clamp(0.0, 1.0);
-        Gloss { reflects: Self::PLAIN, rough: (0.85 * dull * dull).max(0.02), polish: None }
+        Gloss { reflects: Self::PLAIN, rough: (0.85 * dull * dull).max(0.02), ..Self::MATT }
     }
 
-    pub const GLASS: Gloss = Gloss { reflects: Self::PLAIN, rough: 0.02, polish: None };
-    pub const WATER: Gloss = Gloss { reflects: 0.02, rough: 0.02, polish: None };
+    /// What a game shows of surroundings and of lamps in something solid is one thing here, and the smoother of the two
+    /// counts. `shown` is how much of surroundings there is, by a picture that says where if they are `masked`; `power`
+    /// that of the highlights. Gives how it is all over, and how rough where a picture says that it is polished.
+    pub fn seen(shown: f32, masked: bool, power: Option<f32>) -> (Self, f32) {
+        let mut gloss = Self::solid(if masked { 0.0 } else { shown });
+        let polished = Self::solid(shown).rough.min(power.map_or(1.0, Self::rough_of));
+        gloss.rough = gloss.rough.max(polished);
+        (gloss, polished)
+    }
+
+    /// Something that mirrors nothing.
+    pub const MATT: Gloss = Gloss { reflects: 0.0, rough: 0.0, metal: 0.0 };
+    pub const GLASS: Gloss = Gloss { reflects: Self::PLAIN, rough: 0.02, ..Self::MATT };
+    pub const WATER: Gloss = Gloss { reflects: 0.02, rough: 0.02, ..Self::MATT };
+
+    /// How rough a surface is whose highlights a game draws as a cosine to the power of this.
+    pub fn rough_of(power: f32) -> f32 {
+        (2.0 / (power.max(0.0) + 2.0)).powf(0.25)
+    }
+}
+
+/// A picture of which way a surface leans in each place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bumps {
+    /// The place in [`Scene::textures`].
+    pub texture: u32,
+    pub kind: Leans,
+}
+
+/// How such a picture says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Leans {
+    /// Red to the right, green downwards and blue outwards, as DirectX has it.
+    #[default]
+    Down,
+    /// With green upwards, as OpenGL does.
+    Up,
+    /// How much light comes from each of three sides, as Source has it: right, left and down, left and up.
+    Sides,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,6 +159,13 @@ pub struct Material {
     pub base: Option<u32>,
     /// Shown by as much as a vertex's `second` says.
     pub base2: Option<u32>,
+    /// Which way each of the two leans.
+    pub bumps: [Option<Bumps>; 2],
+    /// Says where the second begins sooner or later than that: as much later as its green is, over a range as wide as
+    /// twice its red.
+    pub mixed: Option<u32>,
+    /// Where each of the two is smoother than `gloss` has it.
+    pub polish: [Option<Polish>; 2],
     pub blend: Blend,
     pub two_sided: bool,
     /// Multiplies the texture, in the same curve as the texture's own values.

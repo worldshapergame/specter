@@ -33,6 +33,13 @@ struct Hit
     {
         surface = surfaceAt(instance, part, triangle, corner, toWorld);
     }
+
+    // As the material's pictures of its bumps have it.
+    [mutating]
+    void bend(Material m, float3 along, float footprint)
+    {
+        ::bend(m, instance, part, triangle, toWorld, along, footprint, surface);
+    }
 };
 
 float footprint(Surface s, float3 along, float distance, float spread)
@@ -536,14 +543,18 @@ Lit litAt(Seen seen)
     return litAt(seen.place, seen.flat, seen.normal, seen.layer);
 }
 
+// A normal may lean so far that a way goes into the surface itself. There it would meet the next bump, and go on.
+float3 above(float3 along, float3 flat)
+{
+    float into = dot(along, flat);
+    return into <= 0 ? normalize(along - (2 * into - 1e-3) * flat) : along;
+}
+
 // Which way light goes on that came along a way to a surface that gives it back as from a mirror, for each that comes
 // evenly from all around; and how much of it does.
 float3 glanced(Skin skin, float3 flat, float2 random, out float share)
 {
-    float3 along = skin.glance(random, share);
-    // (a normal between corners may lean so far that this goes into the surface)
-    float into = dot(along, flat);
-    return into < 0 ? normalize(along - (2 * into - 1e-3) * flat) : along;
+    return above(skin.glance(random, share), flat);
 }
 
 // The sun's light on a surface. `mirrored`: how bright that is for each of it, as from a mirror.
@@ -761,21 +772,23 @@ struct Way
         met = true;
     }
 
-    // Whether it is mirrored by a surface that does so by itself. If so it goes on from there, unless it `ends`.
+    // Whether it is mirrored by a surface that does so by itself, as all `metal` does that is so smooth. If so it goes on
+    // from there, unless it `ends`. `sheen`: what metal makes of it.
     [mutating]
-    bool mirrors<G : Glints>(Lit here, Gloss gloss, bool pane, G glints, inout Random random, out bool ends)
+    bool mirrors<G : Glints>(Lit here, Gloss gloss, bool pane, bool metal, Bands sheen, G glints, inout Random random,
+        out bool ends)
     {
         ends = false;
         if (gloss.reflects <= 0 || gloss.rough >= POLISHED)
             return false;
         Skin skin = Skin.of(here.normal, -along, gloss, 0, carried.brightness());
-        found = found + carried * glints.shown(here, skin, random);
+        found = found + carried * sheen * glints.shown(here, skin, random);
         float part = pane ? givenBackByPane(gloss, skin.upright) : givenBack(gloss, skin.upright);
-        if (random.next() >= part)
+        if (!metal && random.next() >= part)
             return false;
         float share;
         along = glanced(skin, here.flat, random.both(), share);
-        carried = carried * (share / givenBack(gloss, skin.upright));
+        carried = carried * sheen * (metal ? share : share / givenBack(gloss, skin.upright));
         glows = true;
         from = here.start();
         spread = max(spread, skin.lean);
@@ -787,13 +800,15 @@ struct Way
         return true;
     }
 
-    // Goes on to the next surface that light falls on, and gathers what shines on the way. False: there is none.
+    // Goes on to the next surface that light falls on, and gathers what shines on the way. False: there is none. `even`:
+    // how much of what that surface gives back evenly gets back to the start, if nothing mirrors; and `clear`, of what it
+    // does as from a mirror.
     [mutating]
-    bool next<G : Glints>(G glints, inout Random random, out Lit lit, out Bands color, out Gloss gloss)
+    bool next<G : Glints>(G glints, inout Random random, out Lit lit, out Bands even, out Bands clear, out Gloss gloss)
     {
         Bands flamed = Bands(0);
         float onScreen = 0;
-        bool on = follow(glints, random, lit, color, gloss, flamed, onScreen);
+        bool on = follow(glints, random, lit, even, clear, gloss, flamed, onScreen);
         if (onScreen > 0)
             found = found + flamed * frame->flaming(onScreen);
         return on;
@@ -801,12 +816,13 @@ struct Way
 
     // The same; `flamed` is what came from flames, and `onScreen` how bright that is on the game's.
     [mutating]
-    bool follow<G : Glints>(G glints, inout Random random, out Lit lit, out Bands color, out Gloss gloss,
-        inout Bands flamed, inout float onScreen)
+    bool follow<G : Glints>(G glints, inout Random random, out Lit lit, out Bands even, out Bands clear,
+        out Gloss gloss, inout Bands flamed, inout float onScreen)
     {
         lit = {};
         gloss = {};
-        color = Bands(0);
+        even = Bands(0);
+        clear = Bands(0);
         float nearest = 0;
         // The water it is in: its surface, where it gets stuck, and its colour
         Lit water = {};
@@ -828,7 +844,7 @@ struct Way
             if (stuck >= 0 && (!hit.any || hit.distance > stuck))
             {
                 lit = water;
-                color = surfaceBands(waterColor);
+                even = carried * surfaceBands(waterColor);
                 return true;
             }
             Material m = {};
@@ -861,7 +877,7 @@ struct Way
             {
                 bool leaves = (m.flags & MATERIAL_LEAVING) != 0;
                 bool ends = false;
-                if (!leaves && mirrors(here, glossAt(m, s, 0), false, glints, random, ends))
+                if (!leaves && mirrors(here, glossAt(m, s, 0), false, false, Bands(1), glints, random, ends))
                 {
                     meet(hit);
                     if (ends)
@@ -880,7 +896,7 @@ struct Way
                 if (leaves && depth < hit.distance)
                 {
                     lit = water;
-                    color = surfaceBands(waterColor);
+                    even = carried * surfaceBands(waterColor);
                     return true;
                 }
                 stuck = leaves ? -1 : hit.distance + depth;
@@ -917,22 +933,20 @@ struct Way
             }
             if (lies)
                 continue;
-            Gloss polish = glossAt(m, s, wide);
-            bool ends;
-            if (mirrors(here, polish, (m.flags & MATERIAL_ALPHA) != 0, glints, random, ends))
+            // (seen through something, or over another surface, all its bumps are one)
+            if (G.sharp())
             {
-                meet(hit);
-                if (ends)
-                    return false;
-                nearest = 0;
-                continue;
+                hit.bend(m, along, wide);
+                here.normal = hit.surface.normal;
             }
+            float upright = max(dot(here.normal, -along), 0.002);
+            Gloss polish = glossAt(m, s, wide);
+            shown.color *= polish.lifts;
             float alpha = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
             float share = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : alpha;
             if (any(shown.glow > 0) && (glows || (m.flags & MATERIAL_FOUND) == 0))
             {
-                // (it comes from under what mirrors)
-                float through = polish.rough < POLISHED ? 1 : 1 - givenBack(polish, max(dot(s.normal, -along), 0.002));
+                float through = letsOut(polish, (m.flags & MATERIAL_ALPHA) != 0, upright);
                 Bands glow = carried * lightBands(shown.glow) * (share * through);
                 if (flames(m))
                 {
@@ -941,6 +955,24 @@ struct Way
                 }
                 else
                     found = found + glow;
+            }
+            // Some of it may be metal, and the rest not: by chance it is the one or the other
+            Bands sheen = Bands(1);
+            bool metal = polish.metal > 0 && random.next() < polish.metal;
+            if (metal)
+            {
+                polish.metal = 1;
+                sheen = asMetal(polish, shown.color, upright);
+                shown.color = 0;
+            }
+            bool ends;
+            if (mirrors(here, polish, (m.flags & MATERIAL_ALPHA) != 0, metal, sheen, glints, random, ends))
+            {
+                meet(hit);
+                if (ends)
+                    return false;
+                nearest = 0;
+                continue;
             }
             if ((m.flags & MATERIAL_ADD) != 0)
                 continue;
@@ -951,7 +983,8 @@ struct Way
             lit = here;
             if (polish.rough >= POLISHED)
                 gloss = polish;
-            color = surfaceBands(shown.color * (share / max(alpha, 1e-3)));
+            even = carried * surfaceBands(shown.color * (share / max(alpha, 1e-3)));
+            clear = carried * sheen;
             return true;
         }
     }

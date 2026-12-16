@@ -8,7 +8,7 @@ use crate::{Result, mdl};
 use specter_core::levels::Usual;
 use specter_core::say;
 use specter_core::scene::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Source's unit is an inch by the engine's own scale for its players and doors.
@@ -48,10 +48,15 @@ pub fn camera(position: [f32; 3], angles: [f32; 3], fov: f32, width: u32, height
 
 /// A texture by its name in materials.
 pub fn texture(files: &Files, name: &str, color: bool) -> Option<Texture> {
+    read(files, name, color).map(|(texture, _)| texture)
+}
+
+/// And whether its colours say how much light comes from each of three sides.
+fn read(files: &Files, name: &str, color: bool) -> Option<(Texture, bool)> {
     let name = name.strip_suffix(".vtf").unwrap_or(name);
     let file = files.read(&format!("materials/{name}.vtf"))?;
     let read = vtf::read(&file).ok().filter(|read| read.faces == 1)?;
-    Some(Texture {
+    let texture = Texture {
         name: name.to_owned(),
         width: read.width as u32,
         height: read.height as u32,
@@ -64,13 +69,16 @@ pub fn texture(files: &Files, name: &str, color: bool) -> Option<Texture> {
         },
         color,
         mips: Arc::new(read.mips),
-    })
+    };
+    Some((texture, read.sides))
 }
 
 struct Builder<'a> {
     files: &'a Files,
     scene: Scene,
     textures: HashMap<(String, bool), Option<u32>>,
+    /// Those that say how much light comes from each of three sides.
+    sided: HashSet<u32>,
     materials: HashMap<String, u32>,
     /// Those the game has nothing to show for either.
     missing: Vec<String>,
@@ -81,9 +89,13 @@ impl Builder<'_> {
         if let Some(known) = self.textures.get(&(name.to_owned(), color)) {
             return *known;
         }
-        let place = texture(self.files, name, color).map(|read| {
-            self.scene.textures.push(read);
-            self.scene.textures.len() as u32 - 1
+        let place = read(self.files, name, color).map(|(texture, sides)| {
+            let place = self.scene.textures.len() as u32;
+            self.scene.textures.push(texture);
+            if sides {
+                self.sided.insert(place);
+            }
+            place
         });
         self.textures.insert((name.to_owned(), color), place);
         place
@@ -103,10 +115,22 @@ impl Builder<'_> {
             self.missing.push(name.to_owned());
         }
         let tint = if gone { [UNKNOWN; 3] } else { vmt.color };
+        let (gloss, polish) = self.gloss(&vmt);
+        // (how water moves is not for a picture to say)
+        let solid = !vmt.unlit && vmt.medium.is_none();
+        let mut bumps = |name: &Option<String>| {
+            let texture = self.texture(name.as_deref().filter(|_| solid)?, false)?;
+            let sides = vmt.sides || self.sided.contains(&texture);
+            Some(Bumps { texture, kind: if sides { Leans::Sides } else { Leans::Down } })
+        };
+        let bumps = [bumps(&vmt.normal), bumps(&vmt.normal2)];
         let material = Material {
             name: name.to_owned(),
             base,
             base2: vmt.base2.as_deref().and_then(|name| self.texture(name, true)),
+            bumps,
+            mixed: vmt.mixed.as_deref().and_then(|name| self.texture(name, false)),
+            polish,
             blend: match vmt.blend {
                 vmt::Blend::None => Blend::None,
                 vmt::Blend::Cutout(least) => Blend::Cutout(least),
@@ -123,7 +147,7 @@ impl Builder<'_> {
                 _ => Glow::None,
             },
             medium: vmt.medium,
-            gloss: self.gloss(&vmt),
+            gloss,
         };
         self.scene.materials.push(material);
         let place = self.scene.materials.len() as u32 - 1;
@@ -131,34 +155,44 @@ impl Builder<'_> {
         place
     }
 
-    /// How a surface mirrors, as far as the way the engine draws it tells.
-    fn gloss(&mut self, vmt: &Vmt) -> Gloss {
+    /// How a surface mirrors, as far as the way the engine draws it tells; and where each of its two textures is smoother.
+    fn gloss(&mut self, vmt: &Vmt) -> (Gloss, [Option<Polish>; 2]) {
         let shown = vmt.mirrored.unwrap_or(0.0);
-        match (&vmt.medium, vmt.blend) {
+        let gloss = match (&vmt.medium, vmt.blend) {
             (Some(medium), _) if medium.leaving => Gloss::default(),
             (Some(_), _) => Gloss::WATER,
             _ if vmt.unlit => Gloss::default(),
             (_, vmt::Blend::Add) => Gloss::default(),
             (_, vmt::Blend::Alpha) if shown == 0.0 => Gloss::default(),
             (_, vmt::Blend::Alpha) => Gloss::GLASS,
-            _ => {
-                let place = match &vmt.mirrored_by {
-                    None => return Gloss::solid(shown),
-                    Some(Mirrored::BaseAlphaLess) => vmt.base.as_deref().map(|n| (n, true)),
-                    Some(Mirrored::NormalAlpha) => vmt.normal.as_deref().map(|n| (n, false)),
-                    Some(Mirrored::Texture(own)) => Some((own.as_str(), false)),
+            _ => return self.solid(vmt, shown),
+        };
+        (gloss, [None; 2])
+    }
+
+    /// The same of something solid. What shows surroundings and what shows lamps are one thing here: the smoother counts.
+    fn solid(&mut self, vmt: &Vmt, shown: f32) -> (Gloss, [Option<Polish>; 2]) {
+        let masked = vmt.mirrored_by.as_ref().filter(|_| shown > 0.0);
+        let light = vmt.highlight.as_ref();
+        let (gloss, rough) = Gloss::seen(shown, masked.is_some(), light.map(|light| light.power));
+        let Some(by) = masked.or(light.map(|light| &light.by)) else { return (gloss, [None; 2]) };
+        let powers = light.and_then(|light| self.texture(light.powers.as_deref()?, false));
+        // (the engine's own: 149 times that and 1)
+        let powers = powers.map(|texture| (texture, [1.0, 150.0]));
+        let polish =
+            [(&vmt.base, &vmt.normal), (&vmt.base2, &vmt.normal2)].map(|(base, normal)| {
+                let (place, color, says) = match by {
+                    Mirrored::BaseAlpha => (base.as_deref(), true, Says::Alpha),
+                    Mirrored::BaseAlphaLess => (base.as_deref(), true, Says::AlphaLess),
+                    Mirrored::NormalAlpha => (normal.as_deref(), false, Says::Alpha),
+                    Mirrored::Texture(own) => (Some(own.as_str()), false, Says::Color),
                 };
-                let by = match &vmt.mirrored_by {
-                    Some(Mirrored::BaseAlphaLess) => Says::AlphaLess,
-                    Some(Mirrored::Texture(_)) => Says::Color,
-                    _ => Says::Alpha,
-                };
-                let texture = place.and_then(|(name, color)| self.texture(name, color));
-                let rough = Gloss::solid(shown).rough;
-                let polish = texture.map(|texture| Polish { texture, by, rough });
-                Gloss { polish, ..Gloss::solid(0.0) }
-            }
-        }
+                // (what is not there says it is so everywhere)
+                let mask = place.and_then(|name| self.texture(name, color)).map(|at| (at, says));
+                Polish { mask, rough, powers }
+            });
+        let [first, second] = polish;
+        (gloss, [Some(first), vmt.base2.as_ref().map(|_| second)])
     }
 
     /// Adds a mesh made of pieces with one material each.
@@ -287,6 +321,7 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         files,
         scene: Scene { units_per_meter: UNITS_PER_METER, usual: USUAL, ..Scene::default() },
         textures: HashMap::new(),
+        sided: HashSet::new(),
         materials: HashMap::new(),
         missing: Vec::new(),
     };

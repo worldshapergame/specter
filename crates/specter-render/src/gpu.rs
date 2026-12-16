@@ -374,6 +374,30 @@ impl Work<'_> {
 }
 
 /// All levels of a colour image.
+/// A number that is kept in half the room.
+pub fn from_half(half: [u8; 2]) -> f32 {
+    let half = u16::from_le_bytes(half);
+    let (power, rest) = (i32::from(half >> 10 & 31), f32::from(half & 1023));
+    let size = match power {
+        0 => rest * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + rest / 1024.0) * 2f32.powi(power - 15),
+    };
+    if half >> 15 == 1 { -size } else { size }
+}
+
+/// The nearest one that fits there; what is too large for it becomes the largest, and what is too small nothing.
+pub fn to_half(number: f32) -> u16 {
+    let bits = number.to_bits();
+    let sign = (bits >> 16) as u16 & 0x8000;
+    let size = number.abs().min(65504.0);
+    if size < 2f32.powi(-14) {
+        return sign | (size * 2f32.powi(24)).round() as u16;
+    }
+    // (rounded where it is cut off, which may well make the power one more)
+    sign | (((size.to_bits() + 0x1000) >> 13) - (112 << 10)).min(0x7bff) as u16
+}
+
 pub fn whole(mips: u32) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -436,6 +460,24 @@ pub fn transitions(
         device.cmd_pipeline_barrier2(
             commands,
             &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halves_come_back() {
+        for number in [0.0, 1.0, -1.0, 0.5, 1.0 / 3.0, -65504.0, 6.1e-5, 3e-6, 1234.5, 2047.9] {
+            let back = from_half(to_half(number).to_le_bytes());
+            assert!((back - number).abs() <= number.abs() * 5e-4 + 3e-8, "{number} {back}");
+        }
+        assert_eq!(from_half(to_half(1e9).to_le_bytes()), 65504.0);
+        assert_eq!(
+            (0..0x7c00u16).find(|half| to_half(from_half(half.to_le_bytes())) != *half),
+            None
         );
     }
 }

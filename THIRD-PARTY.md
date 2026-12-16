@@ -9,6 +9,8 @@
 | [Slang](https://github.com/shader-slang/slang) | Compiles the kernels; only at build time | Apache-2.0 with LLVM exception |
 | [windows-rs](https://github.com/microsoft/windows-rs) | Windows from Rust | MIT or Apache-2.0 |
 | [CIE](https://cie.co.at/data-tables) tables of how eyes see colour, and of daylight, in `data/spectral` | The eight wavelengths and their colours; read by `tools/spectral` and a test, not by what is installed | CC BY-SA 4.0, for those tables only |
+| [refractiveindex.info](https://refractiveindex.info) database | What six bare metals give back of each wavelength, worked out by `tools/spectral/metals.py` | CC0 |
+| [ambientCG](https://ambientcg.com) and [Poly Haven](https://polyhaven.com) scans | What `tools/matter` learns materials from; fetched by whoever trains it, not in this repository | CC0 |
 | [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) | Ray Reconstruction; optional, fetched by whoever builds it, not in this repository | [NVIDIA RTX SDKs licence](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt) |
 
 DXVK's own licence and those of what it includes are in `third_party/dxvk`.

@@ -41,6 +41,8 @@ struct Shared {
     ready: AtomicBool,
     /// What the renderer should have kept from earlier frames it does not have.
     lost: AtomicBool,
+    /// The game has drawn its world since the last place was asked for, and had to show it as it was.
+    waits: AtomicBool,
     /// What is in it, for telling it from all else the game draws.
     known: Mutex<Option<Arc<Known>>>,
     /// Nothing is known about the game, so there is no scene but what it draws.
@@ -215,6 +217,7 @@ impl Live {
             renderer: Mutex::new(None),
             ready: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            waits: AtomicBool::new(false),
             known: Mutex::new(None),
             stranger: game.is_none(),
         });
@@ -657,6 +660,7 @@ impl Live {
         let Some(matrix) = seen.or(self.world) else { return };
         self.down = true;
         if !self.on {
+            self.shared.waits.store(true, Relaxed);
             return;
         }
         let Some(camera) = view::camera(&matrix) else { return };
@@ -794,6 +798,7 @@ fn load(
             wish = later;
         }
         shared.with(|renderer| renderer.show(None));
+        shared.waits.store(false, Relaxed);
         let (Some(place), Some(game)) = (wish, game) else { continue };
         let start = std::time::Instant::now();
         let scene = match game.scene(&place) {
@@ -806,7 +811,14 @@ fn load(
         let read = start.elapsed().as_secs_f32();
         let known = Arc::new(Known::of(&scene));
         match store.load(&scene) {
-            Ok(still) => {
+            Ok(mut still) => {
+                // Better now than later, but not while anyone waits
+                let (loaded, all) = (start.elapsed(), still.open());
+                store.think(&mut still, || !shared.waits.load(Relaxed))?;
+                if all > 0 {
+                    let (seen, took) = (all - still.open(), start.elapsed() - loaded);
+                    say!("{seen} of {all} textures looked at in {:.2} s", took.as_secs_f32());
+                }
                 shared.with(|renderer| renderer.show(Some(still)));
                 *shared.known.lock().map_err(|_| "the known scene broke")? = Some(known);
                 shared.ready.store(true, Relaxed);

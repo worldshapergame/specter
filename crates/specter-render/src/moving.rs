@@ -4,13 +4,15 @@
 use crate::geometry::{GLARE, GpuPart, GpuVertex, NOT_SEEN, Placed, Sizes, Structure, mask};
 use crate::glow::Shiner;
 use crate::gpu::{Buffer, Held, Work, full_barrier};
-use crate::store::{Finish, GpuMaterial, MOVING_MATERIALS, MOVING_TEXTURES, Store};
+use crate::matter::{Cache, Wish, Worn};
+use crate::store::{Finish, GpuMaterial, MOVING_FREE, MOVING_MATERIALS, Store};
 use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::scene::{Blend, Camera, IN_PLACE, Layer};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// What DXVK says of a captured draw: `SpecterDraw` in patches/dxvk.
 #[repr(C)]
@@ -35,9 +37,17 @@ pub struct Captured {
     /// The game gives each vertex a colour: 1, and an alpha: 2.
     pub painted: u32,
     pub spare: u32,
-    pub textures: [vk::ImageView; 2],
-    pub layouts: [vk::ImageLayout; 2],
+    /// Its own and the one that goes over into it, then what else says something of it: [`crate::store::Told`].
+    pub textures: [vk::ImageView; TEXTURES],
+    /// No two images have the same number.
+    pub images: [u64; TEXTURES],
+    pub sizes: [vk::Extent2D; TEXTURES],
+    pub layouts: [vk::ImageLayout; TEXTURES],
 }
+
+pub const TEXTURES: usize = 5;
+/// The first of them have its colours.
+pub const BASES: usize = 2;
 
 /// How corners make triangles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +395,8 @@ pub struct Moving {
     /// Those of them whose light is looked for by itself.
     shiners: Vec<Shiner>,
     glares: Vec<Glare>,
+    /// What they wear, which stays as long as it is here.
+    worn: Vec<Arc<Worn>>,
 }
 
 /// Those with a structure of their own. One more is for what dazzles the eye, wherever its source is.
@@ -443,6 +455,7 @@ impl Moving {
     pub fn retire(&mut self, held: &mut Held) {
         self.shiners.clear();
         self.glares.clear();
+        self.worn.clear();
         let Moving { vertices, indices, lists, sizes, scratch, .. } = self;
         for buffer in [vertices, indices, lists, sizes, scratch] {
             held.buffers.push(std::mem::take(buffer));
@@ -460,7 +473,7 @@ impl Moving {
         &mut self,
         work: &mut Work,
         makers: &Makers,
-        (store, slot): (&Store, u32),
+        (store, slot, cache): (&Store, u32, &mut Cache),
         drawn: &[Drawn],
         around: &Around,
         trail: &mut Trail,
@@ -468,6 +481,7 @@ impl Moving {
         let gpu = work.gpu;
         self.shiners.clear();
         self.glares.clear();
+        self.worn.clear();
         let mut before = std::mem::take(trail);
         // Layer by layer, and in the game's order within each
         let mut draws: Vec<&Drawn> = drawn
@@ -522,12 +536,11 @@ impl Moving {
                     size: self.sizes.address + number as u64 * 4,
                 },
             ));
-            let shown = [0, 1].map(|i| match captured.textures[i] {
+            let shown: [_; BASES] = std::array::from_fn(|i| match captured.textures[i] {
                 view if view == vk::ImageView::null() => None,
                 view => numbers.get(&view).copied().or_else(|| {
                     let number = textures.len() as u32;
-                    // (the last number is the sky's)
-                    (number < MOVING_TEXTURES - 1).then(|| {
+                    (number < MOVING_FREE).then(|| {
                         textures.push((view, captured.layouts[i]));
                         numbers.insert(view, number);
                         number
@@ -535,7 +548,10 @@ impl Moving {
                 }),
             });
             let shown = shown.map(|one| one.map(|number| Store::moving_texture(slot, number)));
-            materials.push(GpuMaterial::moving(shown, draw, store.levels));
+            let worn = Wish::of(draw).and_then(|wish| cache.ask(&wish).0);
+            let bare = worn.as_deref().unwrap_or(&Worn::BARE);
+            materials.push(GpuMaterial::moving(shown, bare, draw, store.levels));
+            self.worn.extend(worn);
             let material = Store::moving_material(slot, number as u32);
             let shines = draw.shines() && !draw.glare;
             if shines && matches!(draw.layer, Layer::World | Layer::Held) {
@@ -659,7 +675,7 @@ mod tests {
 
     #[test]
     fn layouts() {
-        assert_eq!(size_of::<Captured>(), 96);
+        assert_eq!(size_of::<Captured>(), 216);
         assert_eq!(size_of::<Moved>(), 152);
         assert_eq!(size_of::<Glare>(), 40);
     }

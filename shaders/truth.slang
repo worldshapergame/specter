@@ -26,23 +26,25 @@ void main(uint3 id : SV_DispatchThreadID)
     way.carried = Bands(1);
     way.found = Bands(0);
     Lit lit;
-    Bands color;
+    Bands even, clear;
     Gloss gloss;
     // (what shows in a mirror that the eye does not look at, or into, is light that mirrors throw: still to come)
     bool sharp = true;
-    while (sharp ? way.next(AllGlints(), random, lit, color, gloss) : way.next(NoGlints(), random, lit, color, gloss))
+    while (sharp ? way.next(AllGlints(), random, lit, even, clear, gloss)
+        : way.next(NoGlints(), random, lit, even, clear, gloss))
     {
         sharp = false;
         // What is given back evenly, of what is not mirrored, and that as by many tiny mirrors
         float part = givenBack(gloss, max(dot(lit.normal, -way.along), 0.002));
-        color = color * (1 - part);
-        Skin skin = Skin.of(lit.normal, -way.along, gloss, color.brightness(), 1);
+        even = even * ((1 - part) / PI);
+        Skin skin = Skin.of(lit.normal, -way.along, gloss, even.brightness() * PI, clear.brightness());
         float mirrored;
         Bands falls = sunOn(lit, skin, random, mirrored);
-        way.found = way.found + way.carried * falls * (color * (1 / PI) + Bands(mirrored));
+        way.found = way.found + falls * (even + clear * mirrored);
         falls = lampsOn(lit, skin, true, random, mirrored);
-        way.found = way.found + way.carried * falls * (color * (1 / PI) + Bands(mirrored));
-        float glance = part / max(part + skin.even, 1e-6);
+        way.found = way.found + falls * (even + clear * mirrored);
+        float glance = skin.clear * part;
+        glance /= max(glance + skin.even, 1e-12);
         float3 along;
         float unused;
         if (random.next() < glance)
@@ -50,10 +52,10 @@ void main(uint3 id : SV_DispatchThreadID)
         else
             along = leaving(lit.normal, random.both());
         float upright = dot(along, lit.normal);
-        if (upright <= 0 || dot(along, lit.flat) <= 0)
+        if (upright <= 0)
             break;
         float likely = (1 - glance) * upright / PI + (glance > 0 ? glance * skin.chance(along) : 0);
-        way.carried = way.carried * (color * (1 / PI) + Bands(skin.mirrors(along, 0))) * (upright / max(likely, 1e-9));
+        way.carried = (even + clear * skin.mirrors(along, 0)) * (upright / max(likely, 1e-12));
         // The less is left to carry, the sooner a path ends, and what goes on counts for more. (Between walls that take
         // nothing away, it ends all the same.)
         float left = min(way.carried.most(), 0.98);
@@ -61,7 +63,7 @@ void main(uint3 id : SV_DispatchThreadID)
             break;
         way.carried = way.carried * (1 / left);
         way.from = lit.start();
-        way.along = along;
+        way.along = above(along, lit.flat);
         way.spread = 0.2;
         way.layers = lit.far ? LAYER_FAR : LAYER_WORLD | LAYER_OPENING;
         way.own = LAYER_OWN;

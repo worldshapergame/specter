@@ -21,6 +21,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+    // What the recogniser learned; a build without it goes by what a game says of its surfaces
+    let learned = shaders.join("../data/matter/net.bin");
+    println!("cargo:rerun-if-changed={}", learned.display());
+    let learned = std::fs::read(learned).unwrap_or_default();
+    std::fs::write(out.join("net.bin"), learned).expect("a place for what is learned");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&shaders)
         .expect("the shaders folder")
         .flatten()

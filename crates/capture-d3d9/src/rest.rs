@@ -2,6 +2,7 @@
 //! again for as long as nothing about them changes.
 
 use crate::com::{ADD_REF, Com, Unary};
+use specter_render::TEXTURES;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ops::Range;
@@ -83,7 +84,7 @@ struct Thing {
     number: u32,
     vertices: u32,
     /// Each with a reference while it is kept: the game may let go of them.
-    textures: [usize; 2],
+    textures: [usize; TEXTURES],
 }
 
 /// Things that differ in nothing but those numbers.
@@ -114,7 +115,13 @@ pub struct Resting {
 }
 
 impl Resting {
-    pub fn meet(&mut self, hash: u64, rows: &Rows, vertices: u32, textures: [usize; 2]) -> Rest {
+    pub fn meet(
+        &mut self,
+        hash: u64,
+        rows: &Rows,
+        vertices: u32,
+        textures: [usize; TEXTURES],
+    ) -> Rest {
         let frame = self.frame;
         let likes = self.likes.entry(hash).or_default();
         let count = likes.things.len();
@@ -243,7 +250,7 @@ mod tests {
     fn meet(resting: &mut Resting, hash: u64, at: f32, vertices: u32) -> Rest {
         let place = [[1.0, 0.0, 0.0, at], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let rows = Rows { constants: &[], parts: &[], place: Some(place) };
-        resting.meet(hash, &rows, vertices, [0; 2])
+        resting.meet(hash, &rows, vertices, [0; TEXTURES])
     }
 
     #[test]

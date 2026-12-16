@@ -11,7 +11,7 @@ struct Guide
     float weight; // how much of the pixel it is
     bool any;     // false: it is the sky
     float3 color;
-    float mirrors; // how much of evenly bright surroundings it gives back as from a mirror, and how rough that one is
+    float3 mirrors; // how much of evenly bright surroundings it gives back as from a mirror, and how rough that one is
     float rough;
     uint normal;
     float away;    // how far from the eye it seems to be
@@ -69,7 +69,7 @@ struct Sight
     Bands shineClear;
     float shineWeights;
     // The most any of them does, and how rough that one is
-    float shineMost;
+    float3 shineMost;
     float shineRough;
     // From the world to where what the ray meets now seems to be
     Turn turn;
@@ -77,7 +77,7 @@ struct Sight
     Guide guide;
 
     [mutating]
-    void see(Hit hit, float3 shown, float mirrors, float rough, float share)
+    void see(Hit hit, float3 shown, float mirrors, Bands sheen, float rough, float share)
     {
         float weight = clear.brightness() * share;
         if (weight <= guide.weight)
@@ -85,7 +85,7 @@ struct Sight
         guide.weight = weight;
         guide.any = true;
         guide.color = shown * (1 - mirrors);
-        guide.mirrors = mirrors;
+        guide.mirrors = sheen.color() * mirrors;
         guide.rough = rough;
         guide.normal = packDirection(turn.of(hit.surface.normal));
         guide.away = gone + hit.distance;
@@ -93,9 +93,10 @@ struct Sight
         guide.step = turn.of(places.now - places.before);
     }
 
-    // A surface that gives back this much of the light that falls on it evenly, and `mirrors` as from many tiny mirrors
+    // A surface that gives back this much of the light that falls on it evenly, and `mirrors` as from many tiny mirrors,
+    // of which metal makes as much of each wavelength as `sheen` says
     [mutating]
-    void offer(Seen here, float3 color, float mirrors, float share)
+    void offer(Seen here, float3 color, float mirrors, Bands sheen, float share)
     {
         if (frame->view != VIEW_COLOR)
         {
@@ -109,24 +110,24 @@ struct Sight
         {
             lit = here;
             this.share = part * (1 / weight);
-            shareClear = mirrors > 0 ? clear * (share / weight) : Bands(0);
+            shareClear = mirrors > 0 ? clear * sheen * (share / weight) : Bands(0);
         }
     }
 
     // A surface that mirrors by itself, so much of evenly bright surroundings
     [mutating]
-    void mirror(Seen here, float mirrors, float rough)
+    void mirror(Seen here, float mirrors, Bands sheen, float rough)
     {
         float weight = clear.brightness() * mirrors;
         shineWeights += weight;
         if (weight > 0 && random.next() * shineWeights < weight)
         {
             shine = here;
-            shineClear = clear * (1 / weight);
+            shineClear = clear * sheen * (1 / weight);
         }
-        if (weight > shineMost)
+        if (weight > luminance(shineMost))
         {
-            shineMost = weight;
+            shineMost = sheen.color() * weight;
             shineRough = rough;
         }
         clear = clear * (1 - mirrors);
@@ -137,7 +138,7 @@ struct Sight
     void fade(float length)
     {
         float gone = 1 - exp2(-length / half);
-        offer(water, within, 0, gone);
+        offer(water, within, 0, Bands(1), gone);
         clear = clear * (1 - gone);
     }
 
@@ -194,8 +195,8 @@ struct Sight
                 {
                     here.gloss = gloss.pack();
                     float mirrors = givenBack(gloss, upright);
-                    see(hit, m.glow, mirrors, gloss.rough, mirrors);
-                    mirror(here, mirrors, gloss.rough);
+                    see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors);
+                    mirror(here, mirrors, Bands(1), gloss.rough);
                     here.gloss = 0;
                 }
                 water = here;
@@ -216,6 +217,10 @@ struct Sight
             since = hit.distance;
             float wide = footprint(s, along, hit.distance, spread);
             Shown shown = shownAt(m, s, wide);
+            hit.bend(m, along, wide);
+            s.normal = hit.surface.normal;
+            here.normal = packDirection(s.normal);
+            upright = max(dot(s.normal, -along), 0.002);
             if (frame->view == VIEW_PLAIN && m.bright > 0)
                 shown.glow /= m.bright;
             if (frame->view == VIEW_NORMAL || frame->view == VIEW_MATERIAL)
@@ -254,31 +259,42 @@ struct Sight
             float amount = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : a;
             Gloss gloss = glossAt(m, s, wide);
             bool pane = (m.flags & MATERIAL_ALPHA) != 0;
-            float mirrors = pane ? givenBackByPane(gloss, upright) : givenBack(gloss, upright);
-            here.gloss = gloss.pack();
-            bool add = (m.flags & MATERIAL_ADD) != 0;
-            if (!add)
-                see(hit, shown.color, mirrors, gloss.rough, mirrors + (1 - mirrors) * a);
-            if (mirrors > 0 && gloss.rough < POLISHED && frame->view == VIEW_COLOR)
-            {
-                mirror(here, mirrors, gloss.rough);
-                here.gloss = 0;
-                mirrors = 0;
-            }
             if (any(shown.glow > 0))
             {
-                Bands glow = clear * lightBands(shown.glow) * (amount * (1 - mirrors));
+                float through = amount * letsOut(gloss, pane, upright);
+                Bands glow = clear * lightBands(shown.glow) * through;
                 if (flames(m) && frame->view == VIEW_COLOR)
                 {
                     flamed = flamed + glow;
-                    onScreen += max(shown.glow.x, max(shown.glow.y, shown.glow.z)) * amount * (1 - mirrors)
-                        * clear.most() / frame->flame;
+                    onScreen += max(shown.glow.x, max(shown.glow.y, shown.glow.z)) * through * clear.most() / frame->flame;
                 }
                 else
                     found = found + glow;
             }
+            Bands sheen = Bands(1);
+            if (frame->view == VIEW_COLOR)
+            {
+                shown.color *= gloss.lifts;
+                if (gloss.metal > 0)
+                {
+                    float bare = gloss.metal;
+                    sheen = asMetal(gloss, shown.color, upright);
+                    shown.color *= 1 - bare;
+                }
+            }
+            float mirrors = pane ? givenBackByPane(gloss, upright) : givenBack(gloss, upright);
+            here.gloss = gloss.pack();
+            bool add = (m.flags & MATERIAL_ADD) != 0;
+            if (!add)
+                see(hit, shown.color, mirrors, sheen, gloss.rough, mirrors + (1 - mirrors) * a);
+            if (mirrors > 0 && gloss.rough < POLISHED && frame->view == VIEW_COLOR)
+            {
+                mirror(here, mirrors, sheen, gloss.rough);
+                here.gloss = 0;
+                mirrors = 0;
+            }
             if (any(shown.color > 0) || mirrors > 0)
-                offer(here, shown.color, mirrors, amount);
+                offer(here, shown.color, mirrors, sheen, amount);
             if (add)
                 continue;
             if (a >= 1)
@@ -292,6 +308,11 @@ struct Sight
 };
 
 static const float FAINT = 0.05;
+
+float luminance(float3 color)
+{
+    return dot(color, float3(0.2126, 0.7152, 0.0722));
+}
 
 // For shaders/fresh.slang: how far what a pixel shows is, and was.
 void remember(uint number, float now, float before)
@@ -359,8 +380,8 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 before = now - guide.step;
     diffuseGuide[pixel] = wide(guide.color);
     // (what one that is not the one shown most of mirrors, too)
-    bool rather = sight.shineMost > guide.weight * guide.mirrors;
-    specularGuide[pixel] = max(sight.shineMost, guide.mirrors);
+    bool rather = luminance(sight.shineMost) > guide.weight * luminance(guide.mirrors);
+    specularGuide[pixel] = max(wide(rather ? sight.shineMost : guide.mirrors), 0);
     normalGuide[pixel] = float4(unpackDirection(guide.normal), rather ? sight.shineRough : guide.rough);
     // 1 a unit away from the eye, 0 at no end
     float depth = 1 / max(dot(now - eye.position, eye.forward), 1);

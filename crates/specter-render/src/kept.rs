@@ -4,8 +4,9 @@
 use crate::geometry::{GpuPart, GpuVertex, Placed, Sizes, Structure, mask};
 use crate::glow::Shiner;
 use crate::gpu::{Buffer, Held, Work, full_barrier};
-use crate::moving::{Around, Drawn, Makers, Moved, To, dispatch, geometry, range, sides};
-use crate::store::{GpuMaterial, Store};
+use crate::matter::{Cache, Wish, Worn};
+use crate::moving::{Around, BASES, Drawn, Makers, Moved, To, dispatch, geometry, range, sides};
+use crate::store::{GpuMaterial, Maps, Store};
 use crate::{Error, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -56,8 +57,19 @@ struct Thing {
     batch: Arc<Batch>,
     placed: Placed,
     shiner: Option<Shiner>,
+    material: u32,
+    dress: Dress,
     /// Where it stood when it was seen last, and in which frame that was.
     stood: (u32, Transform),
+}
+
+/// What is known of each place on something.
+#[derive(Default)]
+struct Dress {
+    /// As long as there is more to come.
+    wish: Option<Box<Wish>>,
+    /// These stay as long as it does.
+    worn: Option<Arc<Worn>>,
 }
 
 #[derive(Default)]
@@ -101,6 +113,7 @@ impl Resting {
         work: &mut Work,
         makers: &Makers,
         store: &Store,
+        cache: &mut Cache,
         keep: &[(u32, Drawn)],
     ) -> Result<()> {
         let gpu = work.gpu;
@@ -129,7 +142,7 @@ impl Resting {
 
         let (mut records, mut parts) = (Vec::new(), Vec::new());
         let (mut textures, mut materials) = (HashMap::new(), Vec::new());
-        let mut shiners = Vec::new();
+        let (mut shiners, mut wardrobe) = (Vec::new(), Vec::new());
         let (mut first_vertex, mut first_triangle) = (0, 0);
         for (at, (number, drawn)) in some.iter().enumerate() {
             let indices = data.address + indices_at + u64::from(first_triangle) * 12;
@@ -143,7 +156,7 @@ impl Resting {
                     size: data.address + sizes_at + at as u64 * 4,
                 },
             ));
-            let mut shown = [None; 2];
+            let mut shown = [None; BASES];
             for (i, texture) in shown.iter_mut().enumerate() {
                 let view = drawn.captured.textures[i];
                 *texture = match (view == vk::ImageView::null(), textures.get(&view)) {
@@ -156,7 +169,13 @@ impl Resting {
                     }
                 };
             }
-            let material = GpuMaterial::moving(shown, drawn, store.levels);
+            let dress = Wish::of(drawn).map_or_else(Dress::default, |wish| {
+                let (worn, full) = cache.ask(&wish);
+                Dress { wish: (!full).then(|| Box::new(wish)), worn }
+            });
+            let worn = dress.worn.as_deref().unwrap_or(&Worn::BARE);
+            let material = GpuMaterial::moving(shown, worn, drawn, store.levels);
+            wardrobe.push(dress);
             let material = store.name_material(material)?;
             materials.push(material);
             shiners.push(
@@ -222,8 +241,9 @@ impl Resting {
             textures: textures.into_values().collect(),
             materials,
         });
-        let things = some.iter().zip(&structures).zip(shiners).enumerate();
-        for (at, (((number, _), structure), shiner)) in things {
+        let things = some.iter().zip(&structures).zip(shiners).zip(wardrobe).enumerate();
+        for (at, ((((number, _), structure), shiner), dress)) in things {
+            let material = batch.materials[at];
             let at = at as u64;
             let own = (
                 batch.data.address,
@@ -232,8 +252,8 @@ impl Resting {
             );
             let sizes = Sizes::Parts(batch.data.address + sizes_at + at * 4);
             let placed = Placed::at(structure.address, own, sizes, &IN_PLACE, mask(Layer::World));
-            let thing = Thing { batch: batch.clone(), placed, shiner, stood: (0, IN_PLACE) };
-            self.things.insert(*number, thing);
+            let (batch, stood) = (batch.clone(), (0, IN_PLACE));
+            self.things.insert(*number, Thing { batch, placed, shiner, material, dress, stood });
         }
         Ok(())
     }
@@ -246,6 +266,7 @@ impl Resting {
         around: &Around,
         placed: &mut Vec<Placed>,
         shiners: &mut Vec<Shiner>,
+        (store, cache): (&Store, &mut Cache),
     ) -> bool {
         let mut all = true;
         for one in kept {
@@ -253,6 +274,20 @@ impl Resting {
                 all = false;
                 continue;
             };
+            if let Some(wish) = &thing.dress.wish {
+                let (worn, full) = cache.ask(wish);
+                if let Some(next) = &worn
+                    && thing.dress.worn.as_ref().is_none_or(|old| !Arc::ptr_eq(old, next))
+                {
+                    let [before, now] = [next.before, next.maps].map(|maps| [maps, Maps::NONE]);
+                    if store.wear(thing.material, before, now, next.since).is_ok() {
+                        thing.dress.worn = worn;
+                    }
+                }
+                if full {
+                    thing.dress.wish = None;
+                }
+            }
             let now = place(one, around);
             let before = match thing.stood {
                 (last, stood) if last == frame.wrapping_sub(1) => stood,

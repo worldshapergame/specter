@@ -2,7 +2,8 @@
 //! tint; what reaches the picture with nothing unknown on the way gives its own light; anything else it is multiplied
 //! with is light that falls on it, or a texture of another kind.
 
-use std::collections::HashMap;
+use specter_core::scene::Says;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// What a value between the two shaders is for: `D3DDECLUSAGE`, and its number.
@@ -61,6 +62,7 @@ mod op {
     pub const DCL: u32 = 31;
     pub const POW: u32 = 32;
     pub const ABS: u32 = 35;
+    pub const NRM: u32 = 36;
     pub const REP: u32 = 38;
     pub const ENDREP: u32 = 39;
     pub const IF: u32 = 40;
@@ -74,6 +76,7 @@ mod op {
     pub const CND: u32 = 80;
     pub const DEF: u32 = 81;
     pub const CMP: u32 = 88;
+    pub const DP2ADD: u32 = 90;
     pub const TEXLDD: u32 = 93;
     pub const TEXLDL: u32 = 95;
     pub const COMMENT: u32 = 0xfffe;
@@ -700,6 +703,13 @@ impl Value {
         Value { known: Some(value), ..Value::default() }
     }
 
+    /// Just that component.
+    fn whole(which: usize) -> Self {
+        let mut share = [[0.0; DEGREES]; 2];
+        share[0][0] = 1.0;
+        Value { part: Some((which, share)), ..Value::default() }
+    }
+
     fn scaled(self, by: f32) -> Self {
         if by == 0.0 {
             return Value::known(0.0);
@@ -824,6 +834,8 @@ pub struct Look {
     pub paint_alpha: Option<Meaning>,
     /// How much of a picture of what is around it shows, from 0 to 1, where it shows most.
     pub mirrored: f32,
+    /// The power of the sharpest highlight that lamps make on it.
+    pub power: Option<f32>,
     /// Its texture only says how solid it is, or which way it faces, and nothing of its colour.
     pub shape: bool,
     /// Something else is laid over it, as far as that is solid.
@@ -861,13 +873,34 @@ struct Given<'a> {
     part: Option<(Meaning, usize, f32)>,
     /// What every texture has all over that is not the one followed.
     others: Option<f32>,
+    /// And what one of them has.
+    known: Option<(usize, [f32; 4])>,
+}
+
+/// What a pixel shader is followed for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Followed {
+    Nothing,
+    /// The texture bound there.
+    Texture(usize),
+    /// What this step makes, which takes a number to a power.
+    Highlight(usize),
+}
+
+/// What following one gave.
+struct Ran {
+    out: [Value; 4],
+    /// The place it reads the texture at.
+    place: Option<Meaning>,
+    /// The steps that take something to a power, and which, if that is known.
+    powers: Vec<(usize, Option<f32>)>,
 }
 
 impl<'a> Given<'a> {
     /// As it is where the first shows of two textures that go over into each other.
     fn new(code: &Code, constants: &'a [[f32; 4]], paints: &'a [Paint]) -> Self {
         let part = code.mix.map(|mix| (mix.by, mix.part, 0.0));
-        Given { constants, paints, part, others: None }
+        Given { constants, paints, part, others: None, known: None }
     }
 }
 
@@ -893,7 +926,7 @@ fn mix(code: &Code) -> Option<Mix> {
         let seen = |texture: usize, at: f32| {
             // (another texture may say where it goes faster and where slower: in the middle, then)
             let (part, others) = (Some((by, part, at)), Some(0.5));
-            let given = Given { constants: &SOME, paints: &[], part, others };
+            let given = Given { constants: &SOME, paints: &[], part, others, known: None };
             shown(code, given, Some(texture)).filter(|look| look.shows())
         };
         let goes = |from: f32| {
@@ -908,7 +941,13 @@ fn mix(code: &Code) -> Option<Mix> {
 
 /// Puts together what a pixel shader does, with the constants it is used with and the vertex colours it is given.
 /// `None`: there is no telling.
-pub fn look(code: &Code, constants: &[[f32; 4]], paints: &[Paint]) -> Option<Look> {
+/// `traits` are its own.
+pub fn look(
+    code: &Code,
+    constants: &[[f32; 4]],
+    paints: &[Paint],
+    traits: &Traits,
+) -> Option<Look> {
     if !code.pixel {
         return None;
     }
@@ -918,7 +957,7 @@ pub fn look(code: &Code, constants: &[[f32; 4]], paints: &[Paint]) -> Option<Loo
     let textured = bound.iter().find_map(|sampler| shown(code, given, Some(*sampler)));
     let shaped = || bound.iter().find_map(|sampler| shape(code, given, *sampler));
     let mut found = textured.or_else(shaped).or_else(|| shown(code, given, None))?;
-    found.mirrored = mirrored(code, constants);
+    found.mirrored = mirrored(code, constants, traits.mirrored_by);
     Some(found)
 }
 
@@ -929,7 +968,7 @@ pub fn scales(
     constants: &[[f32; 4]],
     paints: &[Paint],
 ) -> Option<Vec<(usize, usize)>> {
-    let texture = look(code, constants, paints)?.texture?;
+    let texture = look(code, constants, paints, &Traits::default())?.texture?;
     let mut changed = constants.to_vec();
     let mut numbers = Vec::new();
     for number in code.reads.iter().copied().filter(|number| *number < constants.len()) {
@@ -954,14 +993,215 @@ pub fn scales(
     Some(numbers)
 }
 
-/// How much of a picture of what is around a shader adds to what it shows.
-fn mirrored(code: &Code, constants: &[[f32; 4]]) -> f32 {
+/// What a pixel shader does with textures that are not seen themselves. It is the same for all constants that are
+/// [alike](alike).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Traits {
+    /// Where the one is bound that says which way the surface leans.
+    pub bumps: Option<usize>,
+    /// What says where surroundings are mirrored in it.
+    pub mirrored_by: Option<(usize, Says)>,
+    /// And where there are highlights of lamps.
+    pub lit_by: Option<(usize, Says)>,
+    /// The one whose red says to which power those are taken, and that where it is nothing and where it is full.
+    pub powers: Option<(usize, [f32; 2])>,
+}
+
+/// What of the constants that a shader reads decides its [`Traits`]: what is nothing, what leaves a number as it is, and
+/// what is less than nothing.
+pub fn alike(number: f32) -> u64 {
+    match number {
+        0.0 => 0,
+        1.0 => 1,
+        less if less < 0.0 => 2,
+        _ => 3,
+    }
+}
+
+/// What is taken to this or less is a curve, or how much more is mirrored from the side.
+const HIGHLIGHT: f32 = 5.0;
+
+/// The power of the sharpest highlight, and the step that makes it.
+fn sharpest(powers: &[(usize, Option<f32>)]) -> Option<(usize, f32)> {
+    let known = powers.iter().filter_map(|(step, power)| Some((*step, (*power)?)));
+    known.filter(|(_, power)| *power > HIGHLIGHT).max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+impl Traits {
+    pub fn of(code: &Code, constants: &[[f32; 4]]) -> Self {
+        let mut found = Traits::default();
+        if !code.pixel {
+            return found;
+        }
+        let given = Given::new(code, constants, &[]);
+        found.bumps = bumps(code, constants);
+        let mut flat = code.flat.clone();
+        flat.sort_unstable();
+        flat.dedup();
+        let base = flat.iter().copied().find(|at| shown(code, given, Some(*at)).is_some());
+        let by = |followed| says_where(code, given, followed, &flat, base);
+        found.mirrored_by = code.around.iter().find_map(|at| by(Followed::Texture(*at)));
+        let powers =
+            |given| run(code, given, Followed::Nothing).map_or(Vec::new(), |ran| ran.powers);
+        if let Some((step, _)) = sharpest(&powers(given)) {
+            found.lit_by = by(Followed::Highlight(step));
+            return found;
+        }
+        for at in flat.iter().copied() {
+            let with =
+                |red: f32| powers(Given { known: Some((at, [red, 0.0, 0.0, 0.0])), ..given });
+            let Some((step, most)) = sharpest(&with(1.0)) else { continue };
+            let least = with(0.0).into_iter().find(|(one, _)| *one == step);
+            if let Some((_, Some(least))) = least
+                && least < most
+            {
+                found.powers = Some((at, [least.max(0.0), most]));
+                found.lit_by = by(Followed::Highlight(step));
+                break;
+            }
+        }
+        found
+    }
+}
+
+/// Which texture says where there is anything of what is followed, if one does. `base` is the one that gives the surface
+/// its colour.
+fn says_where(
+    code: &Code,
+    given: Given,
+    followed: Followed,
+    flat: &[usize],
+    base: Option<usize>,
+) -> Option<(usize, Says)> {
+    const NONE: f32 = 1e-3;
+    let with = |at: usize, color: f32, alpha: f32| {
+        let given = Given { known: Some((at, [color, color, color, alpha])), ..given };
+        let out = run(code, given, followed).map_or([Value::default(); 4], |ran| ran.out);
+        let parts = out[..3].iter().filter_map(|value| value.part);
+        let each = parts.map(|(_, share)| share.as_flattened().iter().map(|n| n.abs()).sum());
+        each.fold(0.0_f32, f32::max)
+    };
+    let others = || flat.iter().copied().filter(|at| Followed::Texture(*at) != followed);
+    let by_alpha = others().find_map(|at| {
+        let (full, empty) = (with(at, 1.0, 1.0), with(at, 1.0, 0.0));
+        match (full > LEAST, empty > LEAST) {
+            (true, _) if empty <= NONE * full => Some((at, Says::Alpha)),
+            (_, true) if full <= NONE * empty => Some((at, Says::AlphaLess)),
+            _ => None,
+        }
+    });
+    let mut by_color = others().filter(|at| Some(*at) != base);
+    by_alpha.or_else(|| {
+        let dark = |at: &usize| {
+            let full = with(*at, 1.0, 1.0);
+            full > LEAST && with(*at, 0.0, 1.0) <= NONE * full
+        };
+        by_color.find(dark).map(|at| (at, Says::Color))
+    })
+}
+
+/// Finds a texture that says which way the surface leans: its red and green go from -1 to 1 in place of from 0 to 1, and
+/// then are turned into a way in the world, or are put together with one.
+fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<usize> {
+    /// So many times a part of a texture, and so much more.
+    type Line = Option<(usize, usize, f32, f32)>;
+    let mut lines: HashMap<(u32, usize), [Line; 4]> = HashMap::new();
+    // Where there is something in a register of a texture that was taken to -1 to 1
+    let mut held: HashMap<(u32, usize), [Option<usize>; 4]> = HashMap::new();
+    let mut whole: HashMap<usize, [bool; 2]> = HashMap::new();
+    let mut turned = HashSet::new();
+    for step in code.steps.iter().filter(|step| step.kind != u32::MAX) {
+        let constant = |source: &Source, i: usize| {
+            let value = code.own.get(&source.number).or_else(|| constants.get(source.number))?;
+            let value = value[source.from[i]];
+            (source.kind == register::CONSTANT && !source.odd && !source.absolute)
+                .then_some(if source.negative { -value } else { value })
+        };
+        let line = |source: &Source, i: usize| -> Line {
+            let found = lines.get(&(source.kind, source.number))?[source.from[i]];
+            let (at, part, by, more) = found.filter(|_| !source.odd && !source.absolute)?;
+            let sign = if source.negative { -1.0 } else { 1.0 };
+            Some((at, part, by * sign, more * sign))
+        };
+        let plus = |a: Line, b: Line| match (a, b) {
+            (Some((at, part, x, y)), Some((other, same, z, w))) if (at, part) == (other, same) => {
+                Some((at, part, x + z, y + w))
+            }
+            _ => None,
+        };
+        let more = |line: Line, by: f32| line.map(|(at, part, x, y)| (at, part, x, y + by));
+        let times = |line: Line, by: f32| line.map(|(at, part, x, y)| (at, part, x * by, y * by));
+        let product = |i: usize| {
+            let (a, b) = (step.sources.first()?, step.sources.get(1)?);
+            let other = || times(line(b, i), constant(a, i)?);
+            constant(b, i).and_then(|by| times(line(a, i), by)).or_else(other)
+        };
+        let sum = |a: Line, (n, i): (usize, usize), sign: f32| {
+            let b = step.sources.get(n)?;
+            let both = || plus(a, times(line(b, i), sign));
+            constant(b, i).and_then(|by| more(a, by * sign)).or_else(both)
+        };
+        let of = |n: usize, i: usize| step.sources.get(n).and_then(|source| line(source, i));
+        let value = |i: usize| match step.op {
+            op::TEX | op::TEXLDD | op::TEXLDL => {
+                let from = step.sources.get(1)?;
+                code.flat.contains(&from.number).then_some((from.number, from.from[i], 1.0, 0.0))
+            }
+            op::MOV => of(0, i),
+            op::ADD => sum(of(0, i), (1, i), 1.0).or_else(|| sum(of(1, i), (0, i), 1.0)),
+            op::SUB => sum(of(0, i), (1, i), -1.0),
+            op::MUL => product(i),
+            op::MAD => sum(product(i), (2, i), 1.0),
+            _ => None,
+        };
+        let made: [Line; 4] = std::array::from_fn(value);
+        let holds = |source: &Source, i: usize| {
+            held.get(&(source.kind, source.number)).and_then(|held| held[source.from[i]])
+        };
+        let sees = |source: &Source| (0..3).find_map(|i| holds(source, i));
+        let across =
+            matches!(step.op, op::DP3 | op::DP4 | op::NRM | op::DP2ADD | op::M4X4..=op::M3X2);
+        let by_way = matches!(step.op, op::MUL | op::MAD)
+            && step.sources[..step.sources.len().min(2)]
+                .iter()
+                .any(|source| matches!(source.kind, register::INPUT | register::ADDRESS));
+        if across || by_way {
+            turned.extend(step.sources.iter().filter_map(sees));
+        }
+        let holding: [Option<usize>; 4] = std::array::from_fn(|i| match made[i] {
+            Some((at, part, by, more)) if by != 0.0 && (more / by + 0.5).abs() < 0.02 => {
+                if let Some(known) = whole.entry(at).or_default().get_mut(part) {
+                    *known = true;
+                }
+                Some(at)
+            }
+            _ if across => step.sources.iter().find_map(sees),
+            _ => step.sources.iter().find_map(|source| holds(source, i)),
+        });
+        let to = (step.kind, step.number);
+        let (line, hold) = (lines.entry(to).or_default(), held.entry(to).or_default());
+        for i in (0..4).filter(|i| step.mask[*i]) {
+            (line[i], hold[i]) = (made[i], holding[i]);
+        }
+    }
+    let mut found =
+        whole.into_iter().filter(|(at, both)| *both == [true; 2] && turned.contains(at));
+    let first = found.next()?.0;
+    Some(found.fold(first, |first, (at, _)| first.min(at)))
+}
+
+/// How much of a picture of what is around a shader adds to what it shows, where that is most. `by` says where it is.
+fn mirrored(code: &Code, constants: &[[f32; 4]], by: Option<(usize, Says)>) -> f32 {
     // Where something unknown has a say in it, that is mostly a texture which is dark in most places
     const PARTLY: f32 = 0.4;
     let most = |share: Share| {
         (0..3).map(|i| share.plain[i].max(share.plain[i] + share.by_alpha[i])).fold(0.0, f32::max)
     };
-    let given = Given::new(code, constants, &[]);
+    let known = by.map(|(at, says)| match says {
+        Says::AlphaLess => (at, [1.0, 1.0, 1.0, 0.0]),
+        Says::Alpha | Says::Color => (at, [1.0; 4]),
+    });
+    let given = Given { known, ..Given::new(code, constants, &[]) };
     let looks = code.around.iter().filter_map(|at| shown(code, given, Some(*at)));
     let each = looks.map(|look| most(look.glow).max(most(look.tint) * PARTLY));
     each.fold(0.0, f32::max).min(1.0)
@@ -988,7 +1228,7 @@ fn shape(code: &Code, given: Given, texture: usize) -> Option<Look> {
     if code.shows(texture, false) {
         return None;
     }
-    let (out, place) = run(code, given, Some(texture))?;
+    let Ran { out, place, powers } = run(code, given, Followed::Texture(texture))?;
     let Value { part: Some((3, _)), .. } = out[3] else { return None };
     // (how the light falls on it cannot be told, so its colour is any that is read at all)
     let read = |paint: &&Paint| {
@@ -1004,21 +1244,23 @@ fn shape(code: &Code, given: Given, texture: usize) -> Option<Look> {
         paint: paints.iter().filter(|paint| paint.color).find(read).map(|paint| paint.meaning),
         paint_alpha: first(paints, out[3].paints, true),
         mirrored: 0.0,
+        power: sharpest(&powers).map(|(_, power)| power),
         shape: true,
         covered: false,
     })
 }
 
-/// What a shader gives out, as far as it can be told, and the place it reads the texture at.
+/// What a shader gives out, as far as it can be told.
 fn run(
     code: &Code,
-    Given { constants, paints, part, others }: Given,
-    texture: Option<usize>,
-) -> Option<([Value; 4], Option<Meaning>)> {
+    Given { constants, paints, part, others, known }: Given,
+    followed: Followed,
+) -> Option<Ran> {
+    let mut powers = Vec::new();
     let mut registers: HashMap<(u32, usize), [Value; 4]> = HashMap::new();
     let mut place = None;
     let mut depth = 0;
-    for step in &code.steps {
+    for (number, step) in code.steps.iter().enumerate() {
         match step.op {
             op::IF | op::IFC => depth += 1,
             op::ENDIF => depth -= 1,
@@ -1091,6 +1333,7 @@ fn run(
                 part @ Value { part: Some(_), .. } => part,
                 other => other.map(f32::abs),
             },
+            op::POW if followed == Followed::Highlight(number) => Value::whole(0),
             // A curve over the texture's colours is still the texture
             op::POW => match (of(0, i), of(1, i).known) {
                 (part @ Value { part: Some(_), .. }, _) => part,
@@ -1113,24 +1356,27 @@ fn run(
             },
             op::TEX | op::TEXLDD | op::TEXLDL => {
                 let from = step.sources.get(1).map(|source| source.number);
-                if from != texture || texture.is_none() {
-                    return others.map_or(Value::default(), Value::known);
-                }
-                let mut share = [[0.0; DEGREES]; 2];
-                share[0][0] = 1.0;
+                let Some(from) = from else { return Value::default() };
                 let which = step.sources[1].from[i];
-                Value { known: None, part: Some((which, share)), paints: 0 }
+                if Followed::Texture(from) == followed {
+                    return Value::whole(which);
+                }
+                let known = known.filter(|(at, _)| *at == from).map(|(_, all)| all[which]);
+                known.or(others).map_or(Value::default(), Value::known)
             }
             _ => Value::default(),
         };
         let mut values: [Value; 4] = std::array::from_fn(value);
+        if step.op == op::POW {
+            powers.push((number, of(1, 0).known));
+        }
         if step.clamped {
             values = values.map(|v| Value { known: v.known.map(|x| x.clamp(0.0, 1.0)), ..v });
         }
         if step.op == op::TEX
             && place.is_none()
             && let [at, sampler, ..] = step.sources[..]
-            && Some(sampler.number) == texture
+            && Followed::Texture(sampler.number) == followed
             && at.from[..2] == [0, 1]
         {
             place = code.meaning(at.kind, at.number);
@@ -1141,7 +1387,7 @@ fn run(
         }
     }
 
-    Some((*registers.get(&(register::PIXEL_OUT, 0))?, place))
+    Some(Ran { out: *registers.get(&(register::PIXEL_OUT, 0))?, place, powers })
 }
 
 /// How many times as small a number counts as none.
@@ -1160,7 +1406,8 @@ fn solid(alpha: Value) -> Alpha {
 
 fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
     let paints = given.paints;
-    let (out, place) = run(code, given, texture)?;
+    let followed = texture.map_or(Followed::Nothing, Followed::Texture);
+    let Ran { out, place, powers } = run(code, given, followed)?;
     let mut look = Look {
         texture,
         place,
@@ -1170,6 +1417,7 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
         paint: None,
         paint_alpha: None,
         mirrored: 0.0,
+        power: sharpest(&powers).map(|(_, power)| power),
         shape: false,
         covered: false,
     };
@@ -1294,14 +1542,131 @@ mod tests {
         );
         assert_eq!(code.reads(), [1, 2]);
         let constants = [[0.0; 4], [1.0, 0.25, 0.5, 0.75], [0.1, 0.2, 0.3, 0.0]];
-        let lit = look(&code, &constants, &[]).expect("a look");
+        let lit = look(&code, &constants, &[], &Traits::default()).expect("a look");
         assert_eq!((lit.tint, lit.glow), (plain([1.0, 0.25, 0.5]), Share::default()));
         assert_eq!((lit.alpha, lit.paint), (Alpha::Texture(0.75), None));
         assert_eq!((lit.texture, lit.place), (Some(0), Some((TEXCOORD, 0))));
         // The same, with the vertices' own colour where the light was
-        let painted = look(&code, &constants, &[all((TEXCOORD, 2))]).expect("a look");
+        let painted =
+            look(&code, &constants, &[all((TEXCOORD, 2))], &Traits::default()).expect("a look");
         assert_eq!((painted.tint, painted.glow), (Share::default(), plain([1.0, 0.25, 0.5])));
         assert_eq!(painted.paint, Some((TEXCOORD, 2)));
+    }
+
+    /// A surface with bumps, in which there is a picture of surroundings by the bumps' alpha, and highlights by the
+    /// first texture's, to a power that a third one says or a constant.
+    #[test]
+    fn bumps_and_what_shines_on_them() {
+        use register::*;
+        let [declare, sample] = texture();
+        let sampler =
+            |number, kind: u32| step(op::DCL, &[1 << 31 | kind << 27, to(SAMPLER, number, ALL)]);
+        let read = |number| {
+            step(
+                op::TEX,
+                &[
+                    to(TEMPORARY, number, ALL),
+                    from(ADDRESS, 0, PLAIN),
+                    from(SAMPLER, number, PLAIN),
+                ],
+            )
+        };
+        let (x, y, z) = (0x00, 0x55, 0xaa);
+        let own = |number, [a, b, c, d]: [f32; 4]| {
+            let parts = [a, b, c, d].map(f32::to_bits);
+            step(op::DEF, &[&[to(CONSTANT, number, ALL)], &parts[..]].concat())
+        };
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                sampler(1, 2),
+                sampler(2, 2),
+                sampler(3, 3),
+                own(9, [2.0, -1.0, 149.0, 1.0]),
+                sample,
+                read(1),
+                read(2),
+                // From 0 and 1 to -1 and 1, then along a way
+                step(
+                    op::MAD,
+                    &[
+                        to(TEMPORARY, 4, RGB),
+                        from(TEMPORARY, 1, PLAIN),
+                        from(CONSTANT, 9, x),
+                        from(CONSTANT, 9, y),
+                    ],
+                ),
+                step(
+                    op::DP3,
+                    &[to(TEMPORARY, 5, ALL), from(TEMPORARY, 4, PLAIN), from(ADDRESS, 1, PLAIN)],
+                ),
+                // The power: the constant's, or if that is less than nothing, the third texture's
+                step(
+                    op::MAD,
+                    &[
+                        to(TEMPORARY, 6, ALL),
+                        from(TEMPORARY, 2, x),
+                        from(CONSTANT, 9, z),
+                        from(CONSTANT, 9, W),
+                    ],
+                ),
+                step(
+                    op::CMP,
+                    &[
+                        to(TEMPORARY, 6, ALL),
+                        from(CONSTANT, 1, x),
+                        from(CONSTANT, 1, x),
+                        from(TEMPORARY, 6, PLAIN),
+                    ],
+                ),
+                step(op::POW, &[to(TEMPORARY, 5, 1), from(TEMPORARY, 5, x), from(TEMPORARY, 6, x)]),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 5, RGB), from(TEMPORARY, 5, x), from(TEMPORARY, 0, W)],
+                ),
+                step(
+                    op::TEX,
+                    &[to(TEMPORARY, 7, ALL), from(ADDRESS, 2, PLAIN), from(SAMPLER, 3, PLAIN)],
+                ),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 7, RGB), from(TEMPORARY, 7, PLAIN), from(TEMPORARY, 1, W)],
+                ),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 7, RGB), from(TEMPORARY, 7, PLAIN), from(CONSTANT, 2, PLAIN)],
+                ),
+                // All of it together
+                step(
+                    op::MAD,
+                    &[
+                        to(TEMPORARY, 5, RGB),
+                        from(TEMPORARY, 0, PLAIN),
+                        from(ADDRESS, 3, PLAIN),
+                        from(TEMPORARY, 5, PLAIN),
+                    ],
+                ),
+                step(
+                    op::ADD,
+                    &[to(TEMPORARY, 0, RGB), from(TEMPORARY, 5, PLAIN), from(TEMPORARY, 7, PLAIN)],
+                ),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 0, PLAIN)]),
+            ],
+        );
+        let with = |power: f32| [[0.0; 4], [power, 0.0, 0.0, 0.0], [0.3, 0.2, 0.1, 0.0]];
+        let mut right = Traits {
+            bumps: Some(1),
+            mirrored_by: Some((1, Says::Alpha)),
+            lit_by: Some((0, Says::Alpha)),
+            powers: None,
+        };
+        let traits = Traits::of(&code, &with(20.0));
+        assert_eq!(traits, right);
+        let seen = look(&code, &with(20.0), &[], &traits).expect("a look");
+        assert_eq!((seen.texture, seen.power, seen.mirrored), (Some(0), Some(20.0), 0.3));
+        right.powers = Some((2, [1.0, 150.0]));
+        assert_eq!(Traits::of(&code, &with(-1.0)), right);
     }
 
     #[test]
@@ -1361,7 +1726,8 @@ mod tests {
                 step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 0, PLAIN)]),
             ],
         );
-        let flame = look(&code, &[[3.0; 4]], &[all((COLOR, 0))]).expect("a look");
+        let flame =
+            look(&code, &[[3.0; 4]], &[all((COLOR, 0))], &Traits::default()).expect("a look");
         assert_eq!(flame.glow, Share { plain: [0.0; 3], by_alpha: [4.0; 3] });
         assert_eq!(flame.tint, Share::default());
         assert_eq!((flame.paint, flame.paint_alpha), (None, Some((COLOR, 0))));
@@ -1404,7 +1770,8 @@ mod tests {
         );
         assert!(!code.shows(1, true) && code.shows(0, true) && !code.shows(0, false));
         let light = Paint { color: false, ..all((COLOR, 0)) };
-        let smoke = look(&code, &[], &[light, all((TEXCOORD, 2))]).expect("a look");
+        let smoke =
+            look(&code, &[], &[light, all((TEXCOORD, 2))], &Traits::default()).expect("a look");
         assert!(smoke.shape && smoke.texture == Some(0));
         assert_eq!((smoke.paint, smoke.paint_alpha), (Some((TEXCOORD, 2)), Some((COLOR, 0))));
         assert_eq!((smoke.tint, smoke.glow), (plain([1.0; 3]), Share::default()));
@@ -1445,9 +1812,9 @@ mod tests {
             )
         };
         let constants = [[0.0; 4], [0.5, 0.25, 0.25, 0.0], [1.0; 4]];
-        let pane = look(&code(true), &constants, &[]).expect("a look");
+        let pane = look(&code(true), &constants, &[], &Traits::default()).expect("a look");
         assert_eq!((pane.texture, pane.tint, pane.mirrored), (Some(0), plain([1.0; 3]), 0.5));
-        let partly = look(&code(false), &constants, &[]).expect("a look");
+        let partly = look(&code(false), &constants, &[], &Traits::default()).expect("a look");
         assert!((partly.mirrored - 0.2).abs() < 1e-6);
     }
 
@@ -1456,7 +1823,7 @@ mod tests {
         use register::*;
         let code =
             shader(PIXEL, &[step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(CONSTANT, 3, PLAIN)])]);
-        let even = look(&code, &[[0.5; 4]; 4], &[]).expect("a look");
+        let even = look(&code, &[[0.5; 4]; 4], &[], &Traits::default()).expect("a look");
         assert_eq!(
             (even.texture, even.glow, even.alpha),
             (None, plain([0.5; 3]), Alpha::Even(0.5))
@@ -1493,7 +1860,8 @@ mod tests {
                 step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 2, PLAIN)]),
             ],
         );
-        let coat = look(&code, &[[0.0; 4], [0.0, 0.25, 0.5, 1.0]], &[]).expect("a look");
+        let coat = look(&code, &[[0.0; 4], [0.0, 0.25, 0.5, 1.0]], &[], &Traits::default())
+            .expect("a look");
         assert_eq!(coat.tint, Share { plain: [1.0; 3], by_alpha: [-1.0, -0.75, -0.5] });
         assert_eq!(coat.glow, Share::default());
         assert_eq!(layer(&code, &[], &[], &coat), None);
@@ -1529,7 +1897,7 @@ mod tests {
                 step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 2, PLAIN)]),
             ],
         );
-        let white = look(&code, &[], &[]).expect("a look");
+        let white = look(&code, &[], &[], &Traits::default()).expect("a look");
         assert_eq!((white.texture, white.tint), (Some(0), plain([1.0; 3])));
         let iris = layer(&code, &[], &[], &white).expect("a layer");
         assert_eq!((iris.texture, iris.place), (Some(1), Some((TEXCOORD, 1))));
@@ -1673,7 +2041,7 @@ mod tests {
             ]);
             let code = shader(0xffff_0300, &steps);
             assert_eq!(code.mix(), Some(Mix { texture: 7, by: (COLOR, 1), part: 0 }));
-            let grass = look(&code, &numbers, &paints).expect("a look");
+            let grass = look(&code, &numbers, &paints, &Traits::default()).expect("a look");
             assert_eq!((grass.texture, grass.place), (Some(0), Some((TEXCOORD, 0))));
             assert_eq!((grass.tint, grass.paint), (plain([1.0; 3]), Some((COLOR, 0))));
             assert_eq!(layer(&code, &numbers, &paints, &grass), None);

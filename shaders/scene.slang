@@ -61,11 +61,21 @@ struct Material
     uint flags;
     float half; // how far into a medium half of the light gets
     float3 tintByAlpha; // how much more of both there is where the texture's alpha is full
-    uint gloss; // how it mirrors, a byte each: how rough, how much it reflects, how rough where polished, what says where
+    uint gloss; // how it mirrors, a byte each: how rough, how much it reflects, how much of it is bare metal
     float3 glowByAlpha;
-    int polish; // the texture that says where it is polished, or -1
+    uint maps; // two textures made of the first: which way it leans, and in the upper half what it is made of; or NO_MAP
     float bright; // how bright its own light is where that is white; 0: as bright as white is to the eye now
+    uint maps2; // and of the second
+    int mixed; // the texture that says where the second begins sooner or later, or -1
+    uint mapsBefore; // what was known of both until `since`, a time as `Frame.time` is
+    uint mapsBefore2;
+    float since;
 };
+
+// How long it takes until something that is now known of a surface is all that is seen, in seconds
+static const float COMES_IN = 0.6;
+
+static const uint NO_MAP = 0xffff;
 
 struct Eye
 {
@@ -314,7 +324,7 @@ struct Frame
     float exposure; // what light is multiplied by to be shown, where 1 is white
     float held;     // and what it is multiplied by in the traced picture
     uint glareCount; // how many triangles all glares have together
-    uint spare;
+    float time; // in seconds, since it all began
     uint* meter;    // how much of the picture is how bright
     Shiner* shiners;
     Ember* embers;
@@ -487,8 +497,9 @@ struct Veil
         if ((flags & MATERIAL_EVEN) != 0 || most <= 0)
             return most;
         float shape = m.base >= 0 ? texel(m.base, uv, footprint, flags).a : 1;
-        if (m.base2 >= 0 && second > 0)
-            shape = lerp(shape, texel(m.base2, uv, footprint, flags).a, second);
+        float by = secondAt(flags, m.base2, m.mixed, uv, second, footprint);
+        if (by > 0)
+            shape = lerp(shape, texel(m.base2, uv, footprint, flags).a, by);
         return most * shape;
     }
 };
@@ -569,6 +580,17 @@ float4 texel(int number, float2 uv, float footprint, uint flags)
     return t.SampleLevel(smooth, select(clamped, clamp(uv, edge, 1 - edge), uv), level);
 }
 
+// How much of its second texture shows.
+float secondAt(uint flags, int base2, int mixed, float2 uv, float second, float footprint)
+{
+    if (base2 < 0 || second <= 0)
+        return 0;
+    if (mixed < 0)
+        return second;
+    float2 says = texel(mixed, uv, footprint, flags).rg;
+    return smoothstep(saturate(says.g - says.r), max(saturate(says.g + says.r), saturate(says.g - says.r) + 1e-3), second);
+}
+
 bool drifts(uint flags, float3 flat)
 {
     return (flags & MATERIAL_DRIFTS) != 0 && abs(dot(flat, frame->eye.forward)) > 0.99995;
@@ -578,11 +600,11 @@ bool drifts(uint flags, float3 flat)
 Shown shownAt(Material m, Surface s, float footprint)
 {
     float2 uv = s.uv;
-    float second = s.second;
     float4 color = 1;
     if (m.base >= 0)
         color = texel(m.base, uv, footprint, m.flags);
-    if (m.base2 >= 0 && second > 0)
+    float second = secondAt(m.flags, m.base2, m.mixed, uv, s.second, footprint);
+    if (second > 0)
         color = lerp(color, texel(m.base2, uv, footprint, m.flags), second);
     if ((m.flags & MATERIAL_SHAPE) != 0)
         color.rgb = 1;
@@ -612,6 +634,8 @@ struct Gloss
 {
     float rough;    // from 0, as a mirror, to 1
     float reflects; // how much of the light that falls straight on it; 0: none from nowhere
+    float metal;    // how much of it is bare metal, of which that is not told yet (this is never packed)
+    float lifts;    // how much brighter its colour is than its texture, which had shadows painted into it (nor is this)
 
     uint pack()
     {
@@ -623,23 +647,95 @@ struct Gloss
         Gloss gloss;
         gloss.rough = float(packed & 0xffff) / 65535;
         gloss.reflects = float(packed >> 16) / 65535;
+        gloss.metal = 0;
+        gloss.lifts = 1;
         return gloss;
     }
 };
+
+// How much is seen yet of what came to be known of a surface last, from 0 to 1.
+float comesIn(Material m)
+{
+    return saturate((frame->time - m.since) / COMES_IN);
+}
+
+// What both maps of a material have at a place: metal, lift, nothing yet, roughness. `even`: what it is without one.
+float4 stuffAt(Material m, uint maps, uint maps2, Surface s, float footprint, float4 even)
+{
+    uint first = maps >> 16, other = maps2 >> 16;
+    float4 says = first == NO_MAP ? even : texel(int(first), s.uv, footprint, m.flags);
+    if ((first == NO_MAP && other == NO_MAP) || s.second <= 0)
+        return says;
+    float second = secondAt(m.flags, m.base2, m.mixed, s.uv, s.second, footprint);
+    if (second <= 0)
+        return says;
+    return lerp(says, other == NO_MAP ? even : texel(int(other), s.uv, footprint, m.flags), second);
+}
 
 Gloss glossAt(Material m, Surface s, float footprint)
 {
     Gloss gloss;
     gloss.rough = float(m.gloss & 0xff) / 255;
     gloss.reflects = float(m.gloss >> 8 & 0xff) / 255;
-    uint by = m.gloss >> 24;
-    if (by != 0 && m.polish >= 0)
-    {
-        float4 says = texel(m.polish, s.uv, footprint, m.flags);
-        float polished = by == 1 ? says.a : by == 2 ? 1 - says.a : dot(says.rgb, float3(0.2126, 0.7152, 0.0722));
-        gloss.rough = lerp(gloss.rough, float(m.gloss >> 16 & 0xff) / 255, saturate(polished));
-    }
+    gloss.metal = float(m.gloss >> 16 & 0xff) / 255;
+    gloss.lifts = 1;
+    if ((m.maps & m.maps2) == 0xffffffff)
+        return gloss;
+    float4 even = float4((gloss.metal + 0.125) / 1.25, 32.0 / 63, 0, gloss.rough);
+    float4 says = stuffAt(m, m.maps, m.maps2, s, footprint, even);
+    float share = comesIn(m);
+    if (share < 1)
+        says = lerp(stuffAt(m, m.mapsBefore, m.mapsBefore2, s, footprint, even), says, share);
+    gloss.rough = says.a;
+    gloss.metal = saturate(says.r * 1.25 - 0.125);
+    gloss.lifts = says.g * (63.0 / 32);
     return gloss;
+}
+
+// Which way both maps have it lean there.
+float2 leanAt(Material m, uint maps, uint maps2, Surface s, float footprint)
+{
+    uint first = maps & 0xffff, other = maps2 & 0xffff;
+    float2 lean = first == NO_MAP ? 0 : texel(int(first), s.uv, footprint, m.flags).xy;
+    if ((first == NO_MAP && other == NO_MAP) || s.second <= 0)
+        return lean;
+    float second = secondAt(m.flags, m.base2, m.mixed, s.uv, s.second, footprint);
+    if (second <= 0)
+        return lean;
+    return lerp(lean, other == NO_MAP ? 0 : texel(int(other), s.uv, footprint, m.flags).xy, second);
+}
+
+// Bends the normal of a place on a triangle as the material's pictures have it. It is looked at `along` this.
+void bend(Material m, uint instance, uint part, uint triangle, float3x4 toWorld, float3 along, float footprint,
+    inout Surface s)
+{
+    if ((m.maps & m.maps2 & 0xffff) == NO_MAP)
+        return;
+    float2 lean = leanAt(m, m.maps, m.maps2, s, footprint);
+    float share = comesIn(m);
+    if (share < 1)
+        lean = lerp(leanAt(m, m.mapsBefore, m.mapsBefore2, s, footprint), lean, share);
+    // Which ways the texture runs there
+    Instance* placed = frame->instances + instance;
+    uint* index = placed.indices + placed.parts[part].firstIndex + triangle * 3;
+    Vertex a = placed.vertices[index[0]], b = placed.vertices[index[1]], c = placed.vertices[index[2]];
+    float2 u = b.uv - a.uv, v = c.uv - a.uv;
+    float turns = u.x * v.y - u.y * v.x;
+    if (turns == 0)
+        return;
+    float3 ab = b.position - a.position, ac = c.position - a.position;
+    float3 right = mul((float3x3)toWorld, ab * v.y - ac * u.y) * sign(turns);
+    float3 down = mul((float3x3)toWorld, ac * u.x - ab * v.x) * sign(turns);
+    right -= dot(right, s.normal) * s.normal;
+    down -= dot(down, s.normal) * s.normal;
+    float3 bent = s.normal * sqrt(max(1 - dot(lean, lean), 0.01)) + right * (lean.x / max(length(right), 1e-20))
+        + down * (lean.y / max(length(down), 1e-20));
+    // (what leans away from the eye is not seen: something before it is)
+    bent = normalize(bent);
+    float seen = dot(bent, -along);
+    if (seen < 0.02)
+        bent = normalize(bent + (0.02 - seen) * -along);
+    s.normal = bent;
 }
 
 // The light from behind everything. The six pictures look along +x, +y, +z above and -x, -y, -z below; in each the next

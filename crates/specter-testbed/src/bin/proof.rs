@@ -4,6 +4,8 @@
 //! - A room whose white walls all shine a little: whatever they give back comes out as exactly 1 in the end.
 //! - A lamp over a grey floor: less by the square of the distance.
 //! - The same over a floor in a colour, by the eight wavelengths.
+//! - Metal floors in a white room, smooth and rough: what is measured of each metal.
+//! - Floors with bumps: nothing is lost on them, they lean the way their picture says, and nothing shines through.
 //! - A sealed room under the open sky at noon: nothing at all gets in.
 //! - Surfaces that lie in one plane: the smallest is seen over the rest, everywhere, and through it the next larger.
 //! - Sheets that only add light, two in one plane and one across: all of them are seen, and no ray goes round for ever.
@@ -11,6 +13,7 @@
 
 use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
+use specter_core::{gloss, metals, spectral};
 use specter_render::{Game, Gpu, Light, Options, Renderer, Shot, View};
 use std::sync::Arc;
 
@@ -69,6 +72,72 @@ fn room(color: [u8; 3], shines: u8, sides: usize) -> Scene {
         instances: vec![Instance { mesh: 0, transform: IN_PLACE, layer: Layer::World }],
         ..Scene::default()
     }
+}
+
+/// A room whose floor is made of something, and whose other sides only shine, each in its own light.
+fn hall(gloss: Gloss, color: [f32; 3], shine: [[f32; 3]; 5]) -> Scene {
+    let mut scene = room([255; 3], 0, 6);
+    for vertex in &mut scene.meshes[0].vertices[..4] {
+        vertex.uv = [vertex.position[0] / HALF, vertex.position[1] / HALF];
+    }
+    // (a tint is on the screen's curve)
+    let curve = |light: f32| match light <= 0.003_130_8 {
+        true => light * 12.92,
+        false => 1.055 * light.powf(1.0 / 2.4) - 0.055,
+    };
+    let plain = Material { base: None, ..scene.materials[0].clone() };
+    scene.materials = vec![Material { gloss, tint: color.map(curve), ..plain.clone() }];
+    scene.materials.extend(shine.map(|light| Material {
+        glow: Glow::Whole,
+        tint: light.map(curve),
+        ..plain.clone()
+    }));
+    scene.meshes[0].parts =
+        (0..6).map(|side| Part { material: side, first_index: side * 6, indices: 6 }).collect();
+    scene
+}
+
+/// Gives a floor a picture of which way it leans at each place, from 0 to 1 across and down.
+fn bumped(mut scene: Scene, lean: impl Fn(f32, f32) -> [f32; 2]) -> Scene {
+    const SIDE: usize = 64;
+    let texel = |at: usize| {
+        let [x, y] = [at % SIDE, at / SIDE].map(|part| (part as f32 + 0.5) / SIDE as f32);
+        let [right, down] = lean(x, y);
+        let out = (1.0 - right * right - down * down).max(0.0).sqrt();
+        let [r, g, b] = [right, down, out].map(|part| ((part * 0.5 + 0.5) * 255.0).round() as u8);
+        [r, g, b, 255]
+    };
+    let texture = scene.textures.len() as u32;
+    scene.textures.push(Texture {
+        name: "bumps".into(),
+        width: SIDE as u32,
+        height: SIDE as u32,
+        pixels: Pixels::Rgba8,
+        color: false,
+        mips: Arc::new(vec![(0..SIDE * SIDE).flat_map(texel).collect()]),
+    });
+    scene.materials[0].bumps[0] = Some(Bumps { texture, kind: Leans::Down });
+    scene
+}
+
+/// Hills and valleys, up to this steep.
+fn hills(steep: f32) -> impl Fn(f32, f32) -> [f32; 2] {
+    use std::f32::consts::TAU;
+    move |x, y| [(x * 4.0 * TAU).sin(), (y * 3.0 * TAU).sin()].map(|part| part * steep * 0.7)
+}
+
+/// How much of white surroundings a metal of this colour gives back to an eye straight over it.
+fn metal_of(color: [f32; 3], rough: f32) -> [f32; 3] {
+    let steps = gloss::STEPS;
+    let place = rough * (steps - 1) as f32;
+    let (row, part) = (place as usize, place.fract());
+    let at = |row: usize| gloss::table()[(row.min(steps - 1) + 1) * steps - 1];
+    let [by, plus]: [f32; 2] =
+        std::array::from_fn(|i| at(row)[i] * (1.0 - part) + at(row + 1)[i] * part);
+    spectral::color(
+        &metals::metal(color)
+            .map(|straight| (straight * by + plus) * (1.0 + straight * (1.0 / (by + plus) - 1.0))),
+    )
 }
 
 fn lamp(height: f32, strength: f32) -> Lamp {
@@ -336,7 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (0.95, 0.02, 0.01),
     ] {
         let mut white = room([255; 3], 128, 6);
-        white.materials[0].gloss = Gloss { reflects, rough, polish: None };
+        white.materials[0].gloss = Gloss { reflects, rough, ..Gloss::MATT };
         let mean = mean(light(&mut renderer, &white, ahead)?.iter().copied());
         say(&format!("the same, mirroring {reflects}, rough {rough}"), mean, [1.0; 3], within);
     }
@@ -359,6 +428,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         floor.lamps = vec![lamp(20.0, 14_400.0 * std::f32::consts::PI)];
         let found = middle(&light(&mut renderer, &floor, down)?);
         say(&format!("floor {color:?} under a lamp"), found, color.map(linear), 0.01);
+    }
+
+    // All around is white light, so what comes back is what the floor gives back of it
+    let names = ["iron", "copper", "gold", "aluminium", "brass", "chrome"];
+    for (name, color) in names.into_iter().zip(metals::MEASURED.each_ref().map(spectral::color)) {
+        for rough in [0.02, 0.5] {
+            let gloss = Gloss { reflects: 0.04, rough, metal: 1.0 };
+            let found = middle(&light(&mut renderer, &hall(gloss, color, [[1.0; 3]; 5]), down)?);
+            say(&format!("floor of {name}, rough {rough}"), found, metal_of(color, rough), 0.01);
+        }
+    }
+    for (reflects, rough, within) in [(0.0, 0.5, 0.01), (0.04, 0.85, 0.02), (0.04, 0.02, 0.02)] {
+        let gloss = Gloss { reflects, rough, ..Gloss::MATT };
+        let white = bumped(hall(gloss, [1.0; 3], [[1.0; 3]; 5]), hills(0.6));
+        let found = middle(&light(&mut renderer, &white, down)?);
+        say(&format!("white bumps, mirroring {reflects}, rough {rough}"), found, [1.0; 3], within);
+    }
+    // A smooth floor that leans shows the side it leans to: the ceiling shines in none, the others each in another light
+    let mirror = Gloss { reflects: 0.04, rough: 0.02, metal: 1.0 };
+    let shine = [[0.0; 3], [0.2, 0.0, 0.0], [0.4, 0.0, 0.0], [0.6, 0.0, 0.0], [0.8, 0.0, 0.0]];
+    for (number, lean) in
+        [[-0.34, 0.0], [0.34, 0.0], [0.0, -0.34], [0.0, 0.34]].into_iter().enumerate()
+    {
+        let leaning = bumped(hall(mirror, [0.9; 3], shine), |_, _| lean);
+        let found = middle(&light(&mut renderer, &leaning, down)?);
+        let right = shine[number + 1][0] * 0.9;
+        say(&format!("a mirror leaning {lean:?}"), [found[0]; 3], [right; 3], 0.04);
+    }
+    for (what, gloss) in [("matt", Gloss::MATT), ("metal", Gloss { rough: 0.4, ..mirror })] {
+        let mut floor = bumped(hall(gloss, [0.9; 3], [[0.0; 3]; 5]), hills(0.9));
+        floor.meshes[0].parts.truncate(1);
+        floor.materials[0].two_sided = true;
+        floor.lamps = vec![lamp(-120.0, 14_400.0)];
+        let seen = light(&mut renderer, &floor, down)?;
+        let lit = seen.iter().filter(|pixel| pixel.iter().any(|value| *value != 0.0)).count();
+        let found = [lit as f32; 3];
+        say(
+            &format!("steep {what} bumps with a lamp behind them, lit: {lit}"),
+            found,
+            [0.0; 3],
+            0.0,
+        );
     }
 
     // What lies on the floor darkens it once, and does not stand in its light as well
@@ -414,7 +525,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("room of mirrors", 0.9, 0.02, 0.02),
     ] {
         let mut scene = room([90, 140, 200], 0, 6);
-        scene.materials[0].gloss = Gloss { reflects, rough, polish: None };
+        scene.materials[0].gloss = Gloss { reflects, rough, ..Gloss::MATT };
         scene.lamps = vec![Lamp { radius: 4.0, ..lamp(40.0, 14_400.0) }];
         let found = light(&mut renderer, &scene, ahead)?;
         let right = light(&mut slow, &scene, ahead)?;

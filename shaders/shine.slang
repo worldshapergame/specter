@@ -55,18 +55,18 @@ void main(uint3 id : SV_DispatchThreadID)
     way.glows = true;
     way.follows = true;
     Lit there;
-    Bands color;
+    Bands even;
     Gloss gloss;
-    bool on = way.next(KnownGlints(), random, there, color, gloss);
+    bool on = way.next(KnownGlints(), random, there, even, clear, gloss);
     if (on)
     {
         Seen later;
         later.place = there.place;
         later.flat = packDirection(there.flat);
-        later.color = pack(way.carried * color * (1 / PI), random.next());
+        later.color = pack(even * (1 / PI), random.next());
         later.normal = packDirection(there.normal);
         later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | LATER_SHARP | number << 8;
-        later.clear = pack(way.carried, random.next());
+        later.clear = pack(clear, random.next());
         later.view = packDirection(-way.along);
         later.gloss = gloss.pack();
         if (any(later.color != 0) || gloss.reflects > 0)
