@@ -1,0 +1,235 @@
+//! Whether triangles close around something, so light that gets in must also get out, and how thick that is. Corners in
+//! one place are taken as one, as games draw a corner once for each texture seam or hard edge. Only the shape is asked;
+//! what a thing is called says nothing here.
+
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// Closed, its faces turned out: light that gets in goes through it.
+    Solid,
+    /// Closed, its faces turned in: inside out, as the hollow of a room is.
+    Hollow,
+    /// Two sheets in one place facing away: a pane with nothing between its faces.
+    Pane,
+    /// Open somewhere.
+    Sheet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    pub shape: Shape,
+    /// What it holds, by its faces' turn: below 0 inside out.
+    pub volume: f32,
+    pub area: f32,
+    /// How many edges have a face on one side only, once corners in one place are one.
+    pub open_edges: u32,
+}
+
+impl Found {
+    /// How far a straight line crossing it goes inside, on average over every line that does (Cauchy): for a pane,
+    /// twice its thickness; for a ball, two thirds of across.
+    pub fn chord(&self) -> f32 {
+        if self.area > 0.0 { 4.0 * self.volume.abs() / self.area } else { 0.0 }
+    }
+}
+
+/// What the triangles `indices` (three to each, counter-clockwise seen from outside) between `positions` are.
+pub fn of(positions: &[[f32; 3]], indices: &[u32]) -> Found {
+    let (low, high) = positions.iter().fold(([f64::MAX; 3], [f64::MIN; 3]), |(low, high), at| {
+        (
+            std::array::from_fn(|i| low[i].min(at[i] as f64)),
+            std::array::from_fn(|i| high[i].max(at[i] as f64)),
+        )
+    });
+    let across = (0..3).map(|i| (high[i] - low[i]).max(0.0).powi(2)).sum::<f64>().sqrt();
+    let middle: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
+    let near = (across * 1e-4).max(1e-9);
+    let one = weld(positions, near);
+    let at = |index: u32| -> [f64; 3] {
+        let p = positions[index as usize];
+        std::array::from_fn(|i| p[i] as f64 - middle[i])
+    };
+    let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
+    let (mut volume, mut area) = (0.0f64, 0.0f64);
+    for triangle in indices.chunks_exact(3) {
+        if triangle.iter().any(|&index| index as usize >= positions.len()) {
+            continue;
+        }
+        let corners =
+            [one[triangle[0] as usize], one[triangle[1] as usize], one[triangle[2] as usize]];
+        if corners[0] == corners[1] || corners[1] == corners[2] || corners[2] == corners[0] {
+            continue;
+        }
+        for (from, to) in [(0, 1), (1, 2), (2, 0)] {
+            let (a, b) = (corners[from], corners[to]);
+            *edges.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+        }
+        let [a, b, c] = [at(triangle[0]), at(triangle[1]), at(triangle[2])];
+        let side = cross(sub(b, a), sub(c, a));
+        area += 0.5 * dot(side, side).sqrt();
+        volume += dot(a, cross(b, c)) / 6.0;
+    }
+    let open_edges = edges.values().map(|&count| count.unsigned_abs()).sum::<u32>();
+    let shape = if open_edges > 0 || area == 0.0 {
+        Shape::Sheet
+    } else if volume.abs() <= 1e-5 * area * across {
+        Shape::Pane
+    } else if volume > 0.0 {
+        Shape::Solid
+    } else {
+        Shape::Hollow
+    };
+    Found { shape, volume: volume as f32, area: area as f32, open_edges }
+}
+
+/// For each corner, the first corner no further than `near` from it.
+fn weld(positions: &[[f32; 3]], near: f64) -> Vec<u32> {
+    let cell =
+        |p: [f32; 3]| -> [i64; 3] { std::array::from_fn(|i| (p[i] as f64 / near).floor() as i64) };
+    let mut cells: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let mut one = Vec::with_capacity(positions.len());
+    for (index, &p) in positions.iter().enumerate() {
+        let home = cell(p);
+        let mut found = None;
+        'look: for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    for &other in
+                        cells.get(&[home[0] + x, home[1] + y, home[2] + z]).into_iter().flatten()
+                    {
+                        let q = positions[other as usize];
+                        if (0..3).map(|i| (p[i] as f64 - q[i] as f64).powi(2)).sum::<f64>()
+                            <= near * near
+                        {
+                            found = Some(other);
+                            break 'look;
+                        }
+                    }
+                }
+            }
+        }
+        one.push(found.unwrap_or_else(|| {
+            cells.entry(home).or_default().push(index as u32);
+            index as u32
+        }));
+    }
+    one
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A box from `low` to `high`, its six sides counter-clockwise seen from outside; with `seams`, each side has corners of
+    /// its own, as where a texture's edges run.
+    fn cuboid(low: [f32; 3], high: [f32; 3], seams: bool) -> (Vec<[f32; 3]>, Vec<u32>) {
+        let corner = |i: u32| -> [f32; 3] {
+            std::array::from_fn(|axis| if i >> axis & 1 == 1 { high[axis] } else { low[axis] })
+        };
+        let sides =
+            [[0, 2, 6, 4], [1, 5, 7, 3], [0, 4, 5, 1], [2, 3, 7, 6], [0, 1, 3, 2], [4, 6, 7, 5]];
+        let (mut positions, mut indices) = (Vec::new(), Vec::new());
+        if !seams {
+            positions = (0..8).map(corner).collect();
+        }
+        for side in sides {
+            let at: [u32; 4] = if seams {
+                let first = positions.len() as u32;
+                positions.extend(side.map(corner));
+                [first, first + 1, first + 2, first + 3]
+            } else {
+                side
+            };
+            indices.extend([at[0], at[2], at[1], at[0], at[3], at[2]]);
+        }
+        (positions, indices)
+    }
+
+    fn flip(indices: &[u32]) -> Vec<u32> {
+        indices.chunks_exact(3).flat_map(|t| [t[0], t[2], t[1]]).collect()
+    }
+
+    #[test]
+    fn a_cube_is_solid() {
+        for seams in [false, true] {
+            let (positions, indices) = cuboid([0.0; 3], [1.0; 3], seams);
+            let found = of(&positions, &indices);
+            assert_eq!(found.shape, Shape::Solid, "seams {seams}");
+            assert!((found.volume - 1.0).abs() < 1e-5 && (found.area - 6.0).abs() < 1e-5);
+            assert!((found.chord() - 4.0 / 6.0).abs() < 1e-5);
+            assert_eq!(found.open_edges, 0);
+        }
+    }
+
+    #[test]
+    fn small_and_far_cubes_are_solid() {
+        for (low, size) in [([0.0; 3], 1e-3), ([5000.0, -3000.0, 200.0], 2.0)] {
+            let (positions, indices) = cuboid(low, low.map(|x| x + size), true);
+            let found = of(&positions, &indices);
+            assert_eq!(found.shape, Shape::Solid);
+            assert!((found.volume / size.powi(3) - 1.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn inside_out_is_hollow() {
+        let (positions, indices) = cuboid([0.0; 3], [1.0; 3], false);
+        let found = of(&positions, &flip(&indices));
+        assert_eq!(found.shape, Shape::Hollow);
+        assert!((found.volume + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_box_without_a_lid_is_open() {
+        let (positions, indices) = cuboid([0.0; 3], [1.0; 3], true);
+        let found = of(&positions, &indices[..indices.len() - 6]);
+        assert_eq!(found.shape, Shape::Sheet);
+        assert_eq!(found.open_edges, 4);
+    }
+
+    #[test]
+    fn sheets_and_panes() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let one = [0, 1, 2, 0, 2, 3];
+        assert_eq!(of(&positions, &one).shape, Shape::Sheet);
+        // the same sheet again, facing away, with corners of its own
+        let mut both = positions.to_vec();
+        both.extend(positions);
+        let mut indices = one.to_vec();
+        indices.extend(flip(&one).iter().map(|i| i + 4));
+        let found = of(&both, &indices);
+        assert_eq!(found.shape, Shape::Pane);
+        assert!((found.area - 2.0).abs() < 1e-5 && found.chord() < 1e-5);
+    }
+
+    #[test]
+    fn a_thin_window_is_solid_and_as_thick_as_it_is() {
+        let (positions, indices) = cuboid([0.0; 3], [1.0, 1.0, 0.004], false);
+        let found = of(&positions, &indices);
+        assert_eq!(found.shape, Shape::Solid);
+        let chord = 4.0 * 0.004 / (2.0 + 4.0 * 0.004);
+        assert!((found.chord() - chord).abs() < 1e-6, "{}", found.chord());
+    }
+
+    #[test]
+    fn broken_triangles_are_passed_over() {
+        let (mut positions, mut indices) = cuboid([0.0; 3], [1.0; 3], false);
+        positions.push([0.5, 0.5, 0.5]);
+        indices.extend([8, 8, 0, 0, 1, 99]);
+        assert_eq!(of(&positions, &indices).shape, Shape::Solid);
+        assert_eq!(of(&[], &[]).shape, Shape::Sheet);
+    }
+}

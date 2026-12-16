@@ -1,0 +1,441 @@
+//! How light goes through clear things and comes back from metals, by what was measured of real ones at the eight
+//! wavelengths: how much each slows light (its index), how much it takes on the way, and what a smooth face between two
+//! of them gives back (Fresnel). Nothing here is shaped to look nice; every number is a measurement, or follows from one.
+//! Air is taken to slow light not at all (it does by 3 parts in 10 000, which no eye sees).
+
+use crate::spectral::Bands;
+
+/// Something light goes through.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clear {
+    /// How many times slower than in empty space light goes in it.
+    pub n: Bands,
+    /// How much of the light it takes over a metre, as e to the power of minus this.
+    pub takes: Bands,
+}
+
+/// A metal: light gets into it hardly at all, and how much comes back follows from these two.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metal {
+    pub n: Bands,
+    /// How quickly light dies in it.
+    pub k: Bands,
+}
+
+// From tools/spectral/optics.py: what was measured, at the eight wavelengths. Where each comes from is written there.
+pub const WATER: Clear = Clear {
+    n: [1.34201, 1.34050, 1.33876, 1.33677, 1.33497, 1.33344, 1.33245, 1.33142],
+    takes: [0.0390, 0.0281, 0.0204, 0.0236, 0.0509, 0.1191, 0.2849, 0.3657],
+};
+pub const ICE: Clear = Clear {
+    n: [1.31790, 1.31651, 1.31489, 1.31298, 1.31130, 1.30981, 1.30880, 1.30780],
+    takes: [9.0640e-04, 0.0016, 0.0041, 0.0150, 0.0445, 0.0995, 0.1739, 0.3161],
+};
+pub const WINDOW: Clear = Clear {
+    n: [1.53518, 1.53314, 1.53076, 1.52802, 1.52553, 1.52343, 1.52209, 1.52072],
+    takes: [6.7854, 6.7817, 4.5542, 3.7469, 4.7231, 8.2343, 12.1043, 17.3416],
+};
+pub const CROWN: Clear = Clear {
+    n: [1.52867, 1.52657, 1.52414, 1.52138, 1.51891, 1.51684, 1.51554, 1.51421],
+    takes: [0.2810, 0.3195, 0.2771, 0.2397, 0.1653, 0.2065, 0.2407, 0.2407],
+};
+pub const SILICA: Clear = Clear {
+    n: [1.46833, 1.46660, 1.46459, 1.46230, 1.46023, 1.45850, 1.45740, 1.45627],
+    takes: [0.0; 8],
+};
+pub const ACRYLIC: Clear = Clear {
+    n: [1.50464, 1.50211, 1.49920, 1.49593, 1.49303, 1.49067, 1.48921, 1.48775],
+    takes: [0.0; 8],
+};
+pub const POLYCARBONATE: Clear = Clear {
+    n: [1.61730, 1.61130, 1.60447, 1.59688, 1.59024, 1.58488, 1.58158, 1.57833],
+    takes: [0.0; 8],
+};
+pub const QUARTZ: Clear = Clear {
+    n: [1.55567, 1.55367, 1.55135, 1.54871, 1.54632, 1.54432, 1.54305, 1.54174],
+    takes: [0.0; 8],
+};
+pub const SAPPHIRE: Clear = Clear {
+    n: [1.78371, 1.78097, 1.77781, 1.77420, 1.77095, 1.76823, 1.76650, 1.76473],
+    takes: [0.0; 8],
+};
+pub const DIAMOND: Clear = Clear {
+    n: [2.45671, 2.44957, 2.44140, 2.43225, 2.42419, 2.41763, 2.41358, 2.40956],
+    takes: [0.0; 8],
+};
+pub const SILVER: Metal = Metal {
+    n: [0.0476, 0.0400, 0.0461, 0.0500, 0.0578, 0.0513, 0.0593, 0.0499],
+    k: [2.3193, 2.5225, 2.7854, 3.1343, 3.5266, 3.8941, 4.1759, 4.4868],
+};
+pub const GOLD: Metal = Metal {
+    n: [1.4576, 1.4277, 1.3370, 0.9627, 0.4718, 0.2799, 0.2048, 0.1399],
+    k: [1.9556, 1.9371, 1.8738, 1.8763, 2.3673, 2.9119, 3.3021, 3.7013],
+};
+pub const COPPER: Metal = Metal {
+    n: [1.2727, 1.2468, 1.2461, 1.2126, 1.0552, 0.6493, 0.2940, 0.2199],
+    k: [2.2305, 2.3339, 2.4495, 2.5720, 2.5838, 2.7629, 3.2427, 3.7518],
+};
+pub const ALUMINIUM: Metal = Metal {
+    n: [0.5337, 0.5909, 0.6807, 0.8144, 0.9834, 1.1921, 1.3664, 1.6270],
+    k: [5.0517, 5.2935, 5.6134, 6.0496, 6.5351, 7.0301, 7.4059, 7.8031],
+};
+pub const IRON: Metal = Metal {
+    n: [2.3825, 2.5130, 2.6400, 2.7616, 2.9291, 2.9323, 2.8829, 2.9187],
+    k: [2.6649, 2.7279, 2.8011, 2.8854, 2.9253, 2.9976, 3.0535, 3.1020],
+};
+pub const CHROME: Metal = Metal {
+    n: [2.1075, 2.2320, 2.4425, 2.7842, 3.1243, 3.2136, 3.1643, 3.0891],
+    k: [2.9571, 3.0697, 3.2021, 3.3054, 3.3300, 3.3000, 3.3028, 3.3411],
+};
+pub const TITANIUM: Metal = Metal {
+    n: [2.1575, 2.2280, 2.3013, 2.3744, 2.5168, 2.6090, 2.6764, 2.7622],
+    k: [2.9875, 3.0190, 3.0774, 3.2095, 3.3994, 3.5977, 3.7284, 3.8426],
+};
+pub const BRASS: Metal = Metal {
+    n: [1.3638, 1.2171, 0.9611, 0.6837, 0.5435, 0.4628, 0.4490, 0.4450],
+    k: [1.7880, 1.7931, 1.9086, 2.2553, 2.6919, 3.1236, 3.4340, 3.7780],
+};
+
+/// What a smooth face between two clear things gives back of light that comes to it at `upright`, the cosine of its angle
+/// to the face's normal; `eta` is how many times slower light is on the far side than on its own. Light swinging along
+/// the face and across it come back differently: both are given, then the cosine of the way on beyond the face. Light
+/// that cannot get out comes back whole, and the way on is 0 (total reflection).
+pub fn faces(upright: f32, eta: f32) -> ([f32; 2], f32) {
+    let c = upright.clamp(0.0, 1.0);
+    let sideways = (1.0 - c * c) / (eta * eta);
+    if sideways >= 1.0 {
+        return ([1.0; 2], 0.0);
+    }
+    let on = (1.0 - sideways).sqrt();
+    let along = (c - eta * on) / (c + eta * on);
+    let across = (eta * c - on) / (eta * c + on);
+    ([along * along, across * across], on)
+}
+
+/// What a smooth face between two clear things gives back of light that swings every way, as sunlight and lamplight do.
+pub fn dielectric(upright: f32, eta: f32) -> f32 {
+    let ([along, across], _) = faces(upright, eta);
+    0.5 * (along + across)
+}
+
+/// What a smooth metal gives back of light that swings every way, coming from air at `upright` (the cosine of its angle
+/// to the normal), with that wavelength's n and k. With k 0 it is the same as `dielectric`.
+pub fn conductor(upright: f32, n: f32, k: f32) -> f32 {
+    let c = upright.clamp(0.0, 1.0);
+    let (c2, s2) = (c * c, 1.0 - c * c);
+    let first = n * n - k * k - s2;
+    let both = (first * first + 4.0 * n * n * k * k).sqrt();
+    let a = (0.5 * (both + first)).max(0.0).sqrt();
+    let (top, side) = (both + c2, 2.0 * a * c);
+    let along = (top - side) / (top + side);
+    let (top, side) = (c2 * both + s2 * s2, side * s2);
+    let across = along * (top - side) / (top + side);
+    0.5 * (along + across)
+}
+
+/// The way light goes on beyond a face: `way` comes in towards it, `normal` faces where it comes from, and `eta` is as for
+/// `faces`. None when it cannot get out and all of it comes back.
+pub fn bend(way: [f32; 3], normal: [f32; 3], eta: f32) -> Option<[f32; 3]> {
+    let upright = -(way[0] * normal[0] + way[1] * normal[1] + way[2] * normal[2]);
+    let sideways = (1.0 - upright * upright) / (eta * eta);
+    if sideways >= 1.0 {
+        return None;
+    }
+    let toward = upright / eta - (1.0 - sideways).sqrt();
+    Some(std::array::from_fn(|i| way[i] / eta + toward * normal[i]))
+}
+
+/// From how steep inside something light must leave it for none to be held back (as the angle from its face's normal):
+/// beyond, all of it comes back in.
+pub fn critical(n: f32) -> f32 {
+    (1.0 / n).asin()
+}
+
+impl Clear {
+    /// What gets through `metres` of it.
+    pub fn through(&self, metres: f32) -> Bands {
+        self.takes.map(|takes| (-takes * metres).exp())
+    }
+
+    /// What a pane of it `metres` thick, with air on both sides and faces that are flat and smooth and parallel, gives
+    /// back and lets through of light falling at `upright`. Light goes back and forth between the faces any number of times;
+    /// each swing of light is followed on its own, as their parts at the faces differ.
+    pub fn pane(&self, upright: f32, metres: f32) -> (Bands, Bands) {
+        let mut back = [0.0; 8];
+        let mut through = [0.0; 8];
+        for band in 0..8 {
+            let (parts, on) = faces(upright, self.n[band]);
+            let kept = (-self.takes[band] * metres / on.max(1e-6)).exp();
+            for part in parts {
+                // (grazing, the first face gives all back)
+                let between = (1.0 - part * part * kept * kept).max(1e-12);
+                back[band] += 0.5 * (part + (1.0 - part).powi(2) * part * kept * kept / between);
+                through[band] += 0.5 * (1.0 - part).powi(2) * kept / between;
+            }
+        }
+        (back, through)
+    }
+}
+
+impl Metal {
+    /// What it gives back of light coming at `upright`.
+    pub fn back(&self, upright: f32) -> Bands {
+        std::array::from_fn(|band| conductor(upright, self.n[band], self.k[band]))
+    }
+
+    /// The metal that gives back `straight` of light falling straight on it, with the tint of its edges `edge`, each of each
+    /// band between 0 and 1: n is between the least and the most it can be for that (Gulbrandsen, "Artist friendly metallic
+    /// Fresnel", 2014). For metals no one measured.
+    pub fn looking(straight: Bands, edge: Bands) -> Metal {
+        let mut metal = Metal { n: [0.0; 8], k: [0.0; 8] };
+        for band in 0..8 {
+            let r = straight[band].clamp(0.0, 0.9999);
+            let g = edge[band].clamp(0.0, 1.0);
+            let root = r.sqrt();
+            let n = g * (1.0 - r) / (1.0 + r) + (1.0 - g) * (1.0 + root) / (1.0 - root);
+            let k2 = (r * (n + 1.0).powi(2) - (n - 1.0).powi(2)) / (1.0 - r);
+            metal.n[band] = n;
+            metal.k[band] = k2.max(0.0).sqrt();
+        }
+        metal
+    }
+
+    /// The other way: what it gives back of light falling straight on it, and the tint of its edges.
+    pub fn look(&self) -> (Bands, Bands) {
+        let straight = self.back(1.0);
+        let edge = std::array::from_fn(|band| {
+            let (r, n) = (straight[band], self.n[band]);
+            let root = r.sqrt();
+            let (least, most) = ((1.0 - r) / (1.0 + r), (1.0 + root) / (1.0 - root));
+            (most - n) / (most - least)
+        });
+        (straight, edge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spectral::WAVELENGTHS;
+
+    const CLEAR: [(&str, Clear); 10] = [
+        ("water", WATER),
+        ("ice", ICE),
+        ("window", WINDOW),
+        ("crown", CROWN),
+        ("silica", SILICA),
+        ("acrylic", ACRYLIC),
+        ("polycarbonate", POLYCARBONATE),
+        ("quartz", QUARTZ),
+        ("sapphire", SAPPHIRE),
+        ("diamond", DIAMOND),
+    ];
+
+    /// n = a + b / l^2 + c / l^4 through the eight bands, least squares (Cauchy, 1836): to tell n between them.
+    fn cauchy(clear: &Clear) -> impl Fn(f64) -> f64 {
+        let mut sums = [[0.0f64; 4]; 3];
+        for (n, nm) in clear.n.iter().zip(WAVELENGTHS) {
+            let x = 1.0 / (nm as f64 / 1000.0).powi(2);
+            let row = [1.0, x, x * x];
+            for i in 0..3 {
+                for j in 0..3 {
+                    sums[i][j] += row[i] * row[j];
+                }
+                sums[i][3] += row[i] * *n as f64;
+            }
+        }
+        for i in 0..3 {
+            for j in 0..3 {
+                if i != j {
+                    let (pivot, times) = (sums[i], sums[j][i] / sums[i][i]);
+                    for (cell, by) in sums[j].iter_mut().zip(pivot) {
+                        *cell -= times * by;
+                    }
+                }
+            }
+        }
+        let [a, b, c] = std::array::from_fn(|i| sums[i][3] / sums[i][i]);
+        move |nm| {
+            let x = 1.0 / (nm / 1000.0).powi(2);
+            a + b * x + c * x * x
+        }
+    }
+
+    #[test]
+    fn bands_lie_on_a_smooth_curve() {
+        // (a wrong digit in a table would stand out)
+        for (name, clear) in CLEAR {
+            let n = cauchy(&clear);
+            for (band, nm) in clear.n.iter().zip(WAVELENGTHS) {
+                let off = (n(nm as f64) - *band as f64).abs();
+                assert!(off < 2e-4, "{name} at {nm} nm is {off} off its curve");
+            }
+        }
+    }
+
+    #[test]
+    fn indices_are_those_measured() {
+        // Each against its own source, worked out at the sodium and helium lines by tools/spectral/optics.py's formula,
+        // then against figures in handbooks. Daimon's water is 3.5 parts in 10 000 above IAPWS's 1.33299 at 20 C, Peter's
+        // diamond 2.5 below the usual 2.4175: as measured, and no eye can tell.
+        for (name, clear, nm, source, handbook) in [
+            ("water", WATER, 589.3, 1.333349, 1.33299),
+            ("crown", CROWN, 587.6, 1.516798, 1.5168),
+            ("diamond", DIAMOND, 589.3, 2.417259, 2.4175),
+        ] {
+            let n = cauchy(&clear)(nm);
+            assert!((n - source).abs() < 5e-5, "{name}: {n} against its source's {source}");
+            assert!((n - handbook).abs() < 5e-4, "{name}: {n} against the handbook's {handbook}");
+        }
+    }
+
+    #[test]
+    fn colours_part_as_measured() {
+        // Abbe numbers: (n at 587.6 nm - 1) / (n at 486.1 - n at 656.3). N-BK7 from SCHOTT's sheet, fused silica from
+        // Malitson, water at 20 C from IAPWS, sapphire's ordinary ray from Malitson.
+        for (name, clear, published) in [
+            ("crown", CROWN, 64.17),
+            ("silica", SILICA, 67.82),
+            ("water", WATER, 55.7),
+            ("sapphire", SAPPHIRE, 72.2),
+        ] {
+            let n = cauchy(&clear);
+            let abbe = (n(587.6) - 1.0) / (n(486.1) - n(656.3));
+            assert!(
+                (abbe / published - 1.0).abs() < 0.01,
+                "{name}: Abbe number {abbe}, published {published}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_things_give_back_what_fresnel_says() {
+        let straight = |n: f32| dielectric(1.0, n);
+        assert!((straight(WATER.n[5]) - 0.0204).abs() < 1e-4);
+        assert!((straight(WINDOW.n[5]) - 0.0430).abs() < 1e-4);
+        for clear in CLEAR.map(|(_, clear)| clear) {
+            for n in clear.n {
+                assert!((straight(n) - ((n - 1.0) / (n + 1.0)).powi(2)).abs() < 1e-6);
+                // At Brewster's angle light swinging across the face does not come back at all
+                let brewster = n.atan().cos();
+                let ([along, across], _) = faces(brewster, n);
+                assert!(across < 1e-6 && along > 0.0);
+                // Grazing, all comes back; and the same comes back from the far side
+                assert!(dielectric(0.0, n) > 0.999);
+                for step in 1..=10 {
+                    let upright = step as f32 / 10.0;
+                    let (_, on) = faces(upright, n);
+                    assert!((dielectric(upright, n) - dielectric(on, 1.0 / n)).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn light_inside_water_is_held_beyond_48_6_degrees() {
+        let degrees = critical(WATER.n[5]).to_degrees();
+        assert!((degrees - 48.6).abs() < 0.05, "{degrees}");
+        let just = |more: f32| (critical(WATER.n[5]) + more).cos();
+        assert!(dielectric(just(1e-3), 1.0 / WATER.n[5]) == 1.0);
+        assert!(dielectric(just(-1e-3), 1.0 / WATER.n[5]) < 1.0);
+        // Red and blue part there by a few tenths of a degree
+        let apart = (critical(WATER.n[7]) - critical(WATER.n[0])).to_degrees();
+        assert!(apart > 0.2 && apart < 0.6, "{apart}");
+    }
+
+    #[test]
+    fn light_bends_as_snell_says() {
+        let normal = [0.0, 0.0, 1.0];
+        for degrees in [0.0f32, 10.0, 30.0, 45.0, 60.0, 80.0, 89.0] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let way = [sin, 0.0, -cos];
+            let on = bend(way, normal, WATER.n[5]).unwrap();
+            let length = on.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((length - 1.0).abs() < 1e-5);
+            assert!((on[0] * WATER.n[5] - sin).abs() < 1e-5 && on[2] < 0.0);
+            // and back out the same way
+            let back = bend(on, normal, 1.0 / WATER.n[5]).unwrap();
+            assert!((back[0] - way[0]).abs() < 1e-4 && (back[2] - way[2]).abs() < 1e-4);
+        }
+        let held = (critical(WATER.n[5]) + 0.01).sin_cos();
+        assert!(bend([held.0, 0.0, -held.1], normal, 1.0 / WATER.n[5]).is_none());
+    }
+
+    #[test]
+    fn metals_give_back_what_was_measured() {
+        // tools/spectral/metals.py worked out crate::metals::MEASURED from the same measurements. It goes between them by
+        // what comes back, optics.py by n and k: those part by up to 0.006 where gold turns, measured 20 nm apart.
+        use crate::metals::MEASURED;
+        for (metal, measured) in [IRON, COPPER, GOLD, ALUMINIUM, BRASS, CHROME].iter().zip(MEASURED)
+        {
+            for (back, measured) in metal.back(1.0).iter().zip(measured) {
+                assert!((back - measured).abs() < 0.01, "{back} against {measured}");
+            }
+        }
+        for metal in [SILVER, GOLD, COPPER, ALUMINIUM, IRON, CHROME, TITANIUM, BRASS] {
+            for band in 0..8 {
+                let (n, k) = (metal.n[band], metal.k[band]);
+                let straight = ((n - 1.0).powi(2) + k * k) / ((n + 1.0).powi(2) + k * k);
+                assert!((conductor(1.0, n, k) - straight).abs() < 1e-5);
+                assert!(conductor(0.0, n, k) > 0.999);
+            }
+        }
+        // Gold whitens towards grazing
+        let gold = |upright| {
+            let back = GOLD.back(upright);
+            back[0] / back[7]
+        };
+        assert!(gold(1.0) < 0.5 && gold(0.1) > 0.7, "{} {}", gold(1.0), gold(0.1));
+    }
+
+    #[test]
+    fn a_metal_without_k_is_a_clear_thing() {
+        for n in [1.33f32, 1.5, 2.4, 0.75] {
+            for step in 0..=20 {
+                let upright = step as f32 / 20.0;
+                assert!(
+                    (conductor(upright, n, 0.0) - dielectric(upright, n)).abs() < 1e-5,
+                    "{n} at {upright}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_metal_looked_for_is_found_again() {
+        for metal in [SILVER, GOLD, COPPER, ALUMINIUM, IRON, CHROME, TITANIUM, BRASS] {
+            let (straight, edge) = metal.look();
+            let again = Metal::looking(straight, edge);
+            for band in 0..8 {
+                assert!((again.n[band] - metal.n[band]).abs() < 2e-3 * metal.n[band].max(1.0));
+                assert!((again.k[band] - metal.k[band]).abs() < 2e-3 * metal.k[band].max(1.0));
+            }
+        }
+        for r in [0.05f32, 0.3, 0.6, 0.9] {
+            for g in [0.0f32, 0.5, 1.0] {
+                let found = Metal::looking([r; 8], [g; 8]);
+                assert!((found.back(1.0)[0] - r).abs() < 1e-4, "{r} {g}");
+            }
+        }
+    }
+
+    #[test]
+    fn panes_lose_nothing_but_what_they_take() {
+        for clear in CLEAR.map(|(_, clear)| clear) {
+            let still = Clear { takes: [0.0; 8], ..clear };
+            for step in 0..=10 {
+                let (back, through) = still.pane(step as f32 / 10.0, 0.004);
+                for band in 0..8 {
+                    assert!((back[band] + through[band] - 1.0).abs() < 1e-5);
+                }
+            }
+        }
+        // A 4 mm window lets through about nine tenths at 0, less towards grazing
+        let (back, through) = WINDOW.pane(1.0, 0.004);
+        assert!(
+            (through[4] - 0.900).abs() < 0.005 && (back[4] - 0.083).abs() < 0.005,
+            "{through:?} {back:?}"
+        );
+        assert!(WINDOW.pane(0.3, 0.004).1[4] < through[4]);
+    }
+}

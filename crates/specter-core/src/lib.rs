@@ -11,7 +11,9 @@ pub mod known;
 pub mod levels;
 pub mod log;
 pub mod metals;
+pub mod optics;
 pub mod scene;
+pub mod solid;
 pub mod spectral;
 pub mod view;
 #[cfg(windows)]
