@@ -6,6 +6,7 @@ use crate::vmt::{self, Mirrored, Vmt};
 use crate::vtf::{self, Format};
 use crate::{Result, mdl};
 use specter_core::clues::{Clue, Clues, Shine};
+use specter_core::glass;
 use specter_core::levels::Usual;
 use specter_core::say;
 use specter_core::scene::*;
@@ -177,11 +178,27 @@ impl Builder<'_> {
             (Some(_), _) => Gloss::WATER,
             _ if vmt.unlit => Gloss::default(),
             (_, vmt::Blend::Add) => Gloss::default(),
-            (_, vmt::Blend::Alpha) if shown == 0.0 => Gloss::default(),
-            (_, vmt::Blend::Alpha) => Gloss::GLASS,
+            (_, vmt::Blend::Alpha) => return self.clear(vmt, shown),
             _ => return self.solid(vmt, shown),
         };
         (gloss, [None; 2])
+    }
+
+    /// The same of something that can be seen through. It is glass if it looks like it, whether or not the game shows
+    /// surroundings in it.
+    fn clear(&mut self, vmt: &Vmt, shown: f32) -> (Gloss, [Option<Polish>; 2]) {
+        let base = vmt.base.as_deref().and_then(|name| self.texture(name, true));
+        let texture = base.map(|at| &self.scene.textures[at as usize]);
+        if shown == 0.0 && (vmt.lies_on || !glass::is(texture, vmt.alpha)) {
+            return (Gloss::default(), [None; 2]);
+        }
+        // (what holds the glass is not clear)
+        let dull = base.filter(|_| vmt.alpha >= 0.9).map(|base| Polish {
+            mask: Some((base, Says::Through)),
+            rough: Gloss::solid(0.0).rough,
+            powers: None,
+        });
+        (Gloss::GLASS, [dull, None])
     }
 
     /// The same of something solid. What shows surroundings and what shows lamps are one thing here: the smoother counts.

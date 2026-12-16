@@ -68,6 +68,7 @@ static const uint LEANS_SIDES = 2;
 
 static const uint SAYS_ALPHA = 0;
 static const uint SAYS_ALPHA_LESS = 1;
+static const uint SAYS_THROUGH = 3;
 
 [[vk::push_constant]] ConstantBuffer<Job> job;
 [[vk::binding(0, 0)]] Texture2D<float4> textures[];
@@ -236,17 +237,23 @@ Place look(uint2 at)
     }
     place.spread = dot(place.lean, place.lean);
     float polish = 1;
+    float2 gaps = 0;
     if (job.mask >= 0)
     {
         float4 says = read(job.mask, at);
-        polish = saturate(job.says == SAYS_ALPHA ? says.a : job.says == SAYS_ALPHA_LESS ? 1 - says.a
+        if (job.says == SAYS_THROUGH)
+        {
+            // (nothing at all is there, or nothing shows through: as in specter-core's glass.rs)
+            gaps.x = 1 - smoothstep(0, 0.06, says.a);
+            says.a = smoothstep(0.84, 0.96, says.a);
+        }
+        polish = saturate(job.says == SAYS_ALPHA || job.says == SAYS_THROUGH ? says.a : job.says == SAYS_ALPHA_LESS ? 1 - says.a
             : dot(says.rgb, float3(0.2126, 0.7152, 0.0722)));
     }
     float polished = job.polished;
     if (job.powers >= 0)
         polished = min(pow(2 / (lerp(job.least, job.most, read(job.powers, at).r) + 2), 0.25), job.rough);
     float rough = lerp(job.rough, polished, polish), metal = job.metal, lift = 1;
-    float2 gaps = 0;
     if (job.learned_ != 0)
     {
         float4 first, second;

@@ -98,6 +98,9 @@ pub enum Says {
     /// What its alpha lacks to 1.
     AlphaLess,
     Color,
+    /// Its alpha, of something that can be seen through: nothing is there where that is nothing, and where it is full
+    /// nothing shows through, so it is as dull as most things are. All between is glass.
+    Through,
 }
 
 impl Gloss {

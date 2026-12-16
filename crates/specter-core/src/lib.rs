@@ -4,6 +4,7 @@ pub mod carried;
 pub mod clues;
 pub mod eye;
 pub mod game;
+pub mod glass;
 pub mod gloss;
 pub mod home;
 pub mod known;

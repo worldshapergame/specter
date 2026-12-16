@@ -1268,7 +1268,7 @@ fn mirrored(code: &Code, constants: &[[f32; 4]], by: Option<(usize, Says)>) -> f
     };
     let known = by.map(|(at, says)| match says {
         Says::AlphaLess => (at, [1.0, 1.0, 1.0, 0.0]),
-        Says::Alpha | Says::Color => (at, [1.0; 4]),
+        Says::Alpha | Says::Color | Says::Through => (at, [1.0; 4]),
     });
     let given = Given { known, ..Given::new(code, constants, &[]) };
     let looks = code.around.iter().filter_map(|at| shown(code, given, Some(*at)));
