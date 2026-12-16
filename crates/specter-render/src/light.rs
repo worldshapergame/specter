@@ -207,20 +207,22 @@ pub fn gloss(gpu: &Gpu) -> Result<Image> {
     let steps = gloss::STEPS as u32;
     let extent = vk::Extent2D { width: steps, height: steps };
     let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-    let image = gpu.image("gloss", extent, vk::Format::R16G16_UNORM, 1, usage)?;
+    let image = gpu.image("gloss", extent, vk::Format::R16G16B16A16_UNORM, 1, usage)?;
     let number = |part: f32| (part.clamp(0.0, 1.0) * 65535.0).round() as u16;
     let numbers: Vec<_> = gloss::table().iter().map(|both| both.map(number)).collect();
     fill(gpu, image, extent.into(), bytemuck::cast_slice(&numbers))
 }
 
-/// The two halves of [`metals::table`] on the card: red across, blue down.
+/// The two halves of [`metals::table`] on the card: red across, blue down; and under each, the tables of
+/// [`metals::drops`].
 pub fn metals(gpu: &Gpu) -> Result<[Image; 2]> {
     let steps = metals::STEPS as u32;
-    let extent = vk::Extent2D { width: steps, height: steps };
+    let extent = vk::Extent2D { width: steps, height: (1 + metals::BRIGHTS.len() as u32) * steps };
     let make = |half: usize| {
         let number = |band: f32| ((band / metals::MOST).clamp(0.0, 1.0) * 65535.0).round() as u16;
         let numbers: Vec<[u16; 4]> = metals::table()
             .iter()
+            .chain(metals::drops())
             .map(|bands| std::array::from_fn(|i| number(bands[half * 4 + i])))
             .collect();
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;

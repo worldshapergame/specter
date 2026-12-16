@@ -12,10 +12,11 @@
 //! - What has depth only as a picture of heights: as the same built of triangles (`proof depth` for that alone;
 //!   `SPECTER_PICTURES=folder` keeps the pictures).
 //! - Rooms that shine, mirror and have panes in them: as the slow way shows them.
+//! - A clear pane in the white room: all comes back or through but what window glass takes on the way.
 
 use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
-use specter_core::{gloss, metals, spectral};
+use specter_core::{gloss, metals, optics, spectral};
 use specter_render::{Game, Gpu, Light, Options, Renderer, Shot, View};
 use std::sync::Arc;
 
@@ -134,12 +135,13 @@ fn metal_of(color: [f32; 3], rough: f32) -> [f32; 3] {
     let place = rough * (steps - 1) as f32;
     let (row, part) = (place as usize, place.fract());
     let at = |row: usize| gloss::table()[(row.min(steps - 1) + 1) * steps - 1];
-    let [by, plus]: [f32; 2] =
+    let [by, plus, less]: [f32; 3] =
         std::array::from_fn(|i| at(row)[i] * (1.0 - part) + at(row + 1)[i] * part);
-    spectral::color(
-        &metals::metal(color)
-            .map(|straight| (straight * by + plus) * (1.0 + straight * (1.0 / (by + plus) - 1.0))),
-    )
+    let (straight, drop) = (metals::metal(color), metals::drop(color));
+    spectral::color(&std::array::from_fn(|band| {
+        let once = straight[band] * (by - drop[band] * less) + plus;
+        once * (1.0 + straight[band] * (1.0 / (by + plus) - 1.0))
+    }))
 }
 
 fn lamp(height: f32, strength: f32) -> Lamp {
@@ -737,6 +739,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         white.materials[0].gloss = Gloss { reflects, rough, ..Gloss::MATT };
         let mean = mean(light(&mut renderer, &white, ahead)?.iter().copied());
         say(&format!("the same, mirroring {reflects}, rough {rough}"), mean, [1.0; 3], within);
+    }
+    // A clear pane in it, leaning so that it is looked at by `upright`, gives back and lets through all but what the glass
+    // takes on the way: as measured of window glass 4 mm thick, which is what a pane is taken to be when nothing says more
+    for (upright, within) in [(1.0f32, 0.005), (0.5, 0.01)] {
+        let mut white = room([255; 3], 128, 6);
+        let aside = (1.0 - upright * upright).sqrt();
+        let lean = [[aside, 0.0, upright], [0.0, 1.0, 0.0], [-upright, 0.0, aside]];
+        square(&mut white, 12.0, [255; 3], 0.0, (lean, [-20.0, 10.0, 0.0]));
+        let pane = &mut white.materials[1];
+        (pane.blend, pane.alpha, pane.gloss) = (Blend::Alpha, 0.0, Gloss::GLASS);
+        let seen = light(&mut renderer, &white, ahead)?;
+        let spots = (0..16).flat_map(|y| (0..16).map(move |x| (x, y)));
+        let found = mean(
+            spots.map(|(x, y)| seen[((HEIGHT / 2 - 8 + y) * WIDTH + WIDTH / 2 - 8 + x) as usize]),
+        );
+        let (back, through) = optics::WINDOW.pane(upright, 0.004);
+        let right = spectral::color(&std::array::from_fn(|band| back[band] + through[band]));
+        say(&format!("a clear pane in it, looked at by {upright}"), found, right, within);
     }
 
     // Looking down from beside the lamp at the spot below it, which is 120 away

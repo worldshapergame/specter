@@ -558,7 +558,7 @@ float lets(Surface s, Material m, float3 along)
     {
         Gloss gloss = glossAt(m, s, 0.05 * s.texelSpread);
         float upright = abs(dot(s.normal, along));
-        by = 1 - ((m.flags & MATERIAL_MEDIUM) != 0 ? givenBack(gloss, upright) : givenBackByPane(gloss, upright));
+        by = (m.flags & MATERIAL_MEDIUM) != 0 ? 1 - givenBack(gloss, upright) : throughPane(gloss, upright);
     }
     if ((m.flags & MATERIAL_MEDIUM) != 0)
         return by;
@@ -831,7 +831,6 @@ Bands lampsOn(Lit lit, Skin skin, bool glows, inout Random random, out float mir
             picked = a;
             picks = much;
             which = i;
-            mirrored = skin.mirrors(way / max(away, 1e-3), wide);
         }
     }
     uint glowing = NONE;
@@ -850,6 +849,9 @@ Bands lampsOn(Lit lit, Skin skin, bool glows, inout Random random, out float mir
     if (picks <= 0)
         return Bands(0);
     Lamp lamp = frame->lamps[which];
+    float3 way = lamp.place - lit.place;
+    float away = length(way);
+    mirrored = skin.mirrors(way / max(away, 1e-3), lamp.radius / max(away, lamp.radius));
     float through = lit.dent.lets(picked.along, lit.flat);
     if (through > 0)
         through *= passage(lit.start(), picked.along, max(picked.distance - lamp.holder, 0), lit.layers());
@@ -952,13 +954,15 @@ struct Way
         if (gloss.reflects <= 0 || gloss.rough >= POLISHED)
             return false;
         Skin skin = Skin.of(here.normal, -along, gloss, 0, carried.brightness());
-        found = found + carried * sheen * glints.shown(here, skin, random);
-        float part = pane ? givenBackByPane(gloss, skin.upright) : givenBack(gloss, skin.upright);
+        // (a pane's far face gives back the same way as the near one)
+        float once = givenBack(gloss, skin.upright);
+        float part = pane ? givenBackByPane(gloss, skin.upright) : once;
+        found = found + carried * sheen * glints.shown(here, skin, random) * (part / max(once, 1e-6));
         if (!metal && random.next() >= part)
             return false;
         float share;
         along = glanced(skin, here.flat, random.both(), share);
-        carried = carried * sheen * (metal ? share : share / givenBack(gloss, skin.upright));
+        carried = carried * sheen * (metal ? share : share / max(once, 1e-6));
         glows = true;
         from = here.start();
         spread = max(spread, skin.lean);
@@ -1161,7 +1165,16 @@ struct Way
                 continue;
             // (some it would not have met if it did not stop there)
             if (alpha < 1 && !StopsByChance.only(frame->materials + s.material, s.flat) && random.next() >= alpha)
+            {
+                // (through a pane, but for what its glass takes)
+                if ((m.flags & MATERIAL_ALPHA) != 0 && polish.reflects > 0)
+                {
+                    Bands kept;
+                    givenBackByPane(polish, upright, kept);
+                    carried = carried * kept;
+                }
                 continue;
+            }
             meet(hit);
             lit = here;
             if (polish.rough >= POLISHED)

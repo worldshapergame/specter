@@ -119,9 +119,10 @@ struct Sight
         }
     }
 
-    // A surface that mirrors by itself, so much of evenly bright surroundings
+    // A surface that mirrors by itself, so much of evenly bright surroundings; `once`: so much of it one face gives back,
+    // which is all the shining pass knows of (a pane's far face gives back the same way)
     [mutating]
-    void mirror(Seen here, Dent dent, float mirrors, Bands sheen, float rough)
+    void mirror(Seen here, Dent dent, float mirrors, float once, Bands sheen, float rough)
     {
         float weight = clear.brightness() * mirrors;
         shineWeights += weight;
@@ -130,7 +131,7 @@ struct Sight
             shine = here;
             if (dent.any())
                 frame->dents[frame->size.x * frame->size.y + number] = dent.pack();
-            shineClear = clear * sheen * (1 / weight);
+            shineClear = clear * sheen * (mirrors / max(once, 1e-6) / weight);
         }
         if (weight > luminance(shineMost))
         {
@@ -203,7 +204,7 @@ struct Sight
                     here.gloss = gloss.pack();
                     float mirrors = givenBack(gloss, upright);
                     see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors);
-                    mirror(here, Dent.none(), mirrors, Bands(1), gloss.rough);
+                    mirror(here, Dent.none(), mirrors, mirrors, Bands(1), gloss.rough);
                     here.gloss = 0;
                 }
                 water = here;
@@ -314,14 +315,17 @@ struct Sight
                     shown.color *= 1 - bare;
                 }
             }
-            float mirrors = pane ? givenBackByPane(gloss, upright) : givenBack(gloss, upright);
+            // (what a pane does not give back gets through it, but for what its glass takes)
+            Bands kept = Bands(1);
+            float once = givenBack(gloss, upright);
+            float mirrors = pane ? givenBackByPane(gloss, upright, kept) : once;
             here.gloss = gloss.pack();
             bool add = (m.flags & MATERIAL_ADD) != 0;
             if (!add)
                 see(hit, shown.color, mirrors, sheen, gloss.rough, mirrors + (1 - mirrors) * a);
             if (mirrors > 0 && gloss.rough < POLISHED && frame->view == VIEW_COLOR)
             {
-                mirror(here, dent, mirrors, sheen, gloss.rough);
+                mirror(here, dent, mirrors, once, sheen, gloss.rough);
                 here.gloss = 0;
                 mirrors = 0;
             }
@@ -331,7 +335,7 @@ struct Sight
                 continue;
             if (a >= 1)
                 return false;
-            clear = clear * (1 - a);
+            clear = clear * kept * (1 - a);
             if (hidden())
                 return false;
         }

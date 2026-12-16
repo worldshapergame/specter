@@ -23,6 +23,8 @@ pub struct Metal {
 }
 
 // From tools/spectral/optics.py: what was measured, at the eight wavelengths. Where each comes from is written there.
+// As measured, not as in handbooks: Daimon's water is 3.5 parts in 10 000 above IAPWS's 1.33299 at 589.3 nm, Peter's
+// diamond 2.4 below the usual 2.4175 (tests::indices_are_those_measured).
 pub const WATER: Clear = Clear {
     n: [1.34201, 1.34050, 1.33876, 1.33677, 1.33497, 1.33344, 1.33245, 1.33142],
     takes: [0.0390, 0.0281, 0.0204, 0.0236, 0.0509, 0.1191, 0.2849, 0.3657],
@@ -151,6 +153,75 @@ pub fn critical(n: f32) -> f32 {
     (1.0 / n).asin()
 }
 
+/// How many times slower light is in a clear thing that gives back `straight` of light falling straight on it from air.
+pub fn index_of(straight: f32) -> f32 {
+    let root = straight.clamp(0.0, 1.0).sqrt().min(0.9999);
+    (1.0 + root) / (1.0 - root)
+}
+
+/// What gives back `straight` of light falling straight on it gives back at `upright`, by Schlick's curve (1994).
+pub fn schlick(upright: f32, straight: f32) -> f32 {
+    straight + (1.0 - straight) * (1.0 - upright.clamp(0.0, 1.0)).powi(5)
+}
+
+/// The cosine at which Hoffman's term is most: about 82 degrees from straight.
+pub const BENT: f32 = 1.0 / 7.0;
+
+/// Hoffman's term ("Generalization of Adobe's Fresnel model", 2023) at `upright`: 1 where it is most, at [`BENT`].
+pub fn hoffman_term(upright: f32) -> f32 {
+    let c = upright.clamp(0.0, 1.0);
+    c * (1.0 - c).powi(6) / (BENT * (1.0 - BENT).powi(6))
+}
+
+/// Schlick's curve less Hoffman's term, where it gives back `drop` times `straight` less than Schlick's curve at
+/// [`BENT`]. Close to what metals do: within 3 parts in 100 for those measured.
+pub fn hoffman(upright: f32, straight: f32, drop: f32) -> f32 {
+    let c = upright.clamp(0.0, 1.0);
+    (schlick(c, straight) - drop * straight * hoffman_term(c)).clamp(0.0, 1.0)
+}
+
+/// The other curve that [`fitted`] adds to Schlick's, at `upright`.
+pub fn besides(upright: f32) -> f32 {
+    let c = upright.clamp(0.0, 1.0);
+    c * (1.0 - c).powi(3)
+}
+
+/// For [`fitted`], made by tools/spectral/fresnel.py: how much of Hoffman's term and of [`besides`] a clear thing adds
+/// to Schlick's curve, each as a cubic of the square root of what it gives back straight (highest power first), fitted
+/// between these two roots.
+pub const FIT_HOFFMAN: [f32; 4] = [1.2604402, -2.4040767, 0.90295152, -0.16723004];
+pub const FIT_BESIDES: [f32; 4] = [13.162666, -18.852907, 7.9199964, -0.45414694];
+pub const FIT_FROM: f32 = 0.132_287_57;
+pub const FIT_TO: f32 = 0.5;
+
+/// What the clear thing gives back of light falling straight on it that gives back least of all solids and fluids: ice.
+/// What is said to give back less is taken for many small things with gaps in between, as grass, which hide the
+/// flattest light among them.
+pub const LEAST: f32 = 0.0175;
+
+/// How much of Hoffman's term and of [`besides`] [`fitted`] adds for a clear thing that gives back `straight` of light
+/// falling straight on it. Beyond what was fitted, as at its ends; and from there less and less towards a perfect
+/// mirror, which gives back all at every angle.
+pub fn fitted_parts(straight: f32) -> [f32; 2] {
+    let root = straight.clamp(0.0, 1.0).sqrt();
+    let at = root.clamp(FIT_FROM, FIT_TO);
+    let fade = ((1.0 - root) / (1.0 - FIT_TO)).min(1.0);
+    [FIT_HOFFMAN, FIT_BESIDES].map(|k| fade * (((k[0] * at + k[1]) * at + k[2]) * at + k[3]))
+}
+
+/// What a clear thing that gives back `straight` of light falling straight on it gives back at `upright`, as the card
+/// has it: Schlick's curve, Hoffman's term and [`besides`], each so much, which the card can sum over the tiny mirrors
+/// of a rough surface once for all clear things. Exact straight on and grazing; at any angle within 2 parts in 100 of
+/// [`dielectric`] for water, glasses, acrylic, sapphire and diamond, and 2.1 for ice. What gives back less than any
+/// solid or fluid (ice, 1.75%) gives back less of the flattest light too, as the card has it.
+pub fn fitted(upright: f32, straight: f32) -> f32 {
+    let c = upright.clamp(0.0, 1.0);
+    let [h, o] = fitted_parts(straight);
+    let more = (1.0 - c).powi(5);
+    let flattest = (straight / LEAST).min(1.0);
+    straight * (1.0 - more) + flattest * (more + h * hoffman_term(c) + o * besides(c))
+}
+
 impl Clear {
     /// What gets through `metres` of it.
     pub fn through(&self, metres: f32) -> Bands {
@@ -181,6 +252,13 @@ impl Metal {
     /// What it gives back of light coming at `upright`.
     pub fn back(&self, upright: f32) -> Bands {
         std::array::from_fn(|band| conductor(upright, self.n[band], self.k[band]))
+    }
+
+    /// For [`hoffman`]: how much less than Schlick's curve it gives back at [`BENT`], for each part it gives back
+    /// straight.
+    pub fn drop(&self) -> Bands {
+        let (straight, bent) = (self.back(1.0), self.back(BENT));
+        std::array::from_fn(|band| (schlick(BENT, straight[band]) - bent[band]) / straight[band])
     }
 
     /// The metal that gives back `straight` of light falling straight on it, with the tint of its edges `edge`, each of each
@@ -312,6 +390,7 @@ mod tests {
     fn clear_things_give_back_what_fresnel_says() {
         let straight = |n: f32| dielectric(1.0, n);
         assert!((straight(WATER.n[5]) - 0.0204).abs() < 1e-4);
+        // (Rubin's soda-lime glass is 1.5234 at 586.5 nm, so 0.0430; the 0.0426 often quoted is for 1.52)
         assert!((straight(WINDOW.n[5]) - 0.0430).abs() < 1e-4);
         for clear in CLEAR.map(|(_, clear)| clear) {
             for n in clear.n {
@@ -389,6 +468,30 @@ mod tests {
     }
 
     #[test]
+    fn hoffman_follows_metals() {
+        for metal in [SILVER, GOLD, COPPER, ALUMINIUM, IRON, CHROME, TITANIUM, BRASS] {
+            let (straight, drop) = (metal.back(1.0), metal.drop());
+            for step in 0..=100 {
+                let upright = step as f32 / 100.0;
+                let exact = metal.back(upright);
+                for band in 0..8 {
+                    let near = hoffman(upright, straight[band], drop[band]);
+                    assert!(
+                        (near - exact[band]).abs() < 0.025,
+                        "{metal:?} {band} at {upright}: {near}, {}",
+                        exact[band]
+                    );
+                }
+            }
+        }
+        for clear in CLEAR.map(|(_, clear)| clear) {
+            for n in clear.n {
+                assert!((index_of(dielectric(1.0, n)) - n).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
     fn a_metal_without_k_is_a_clear_thing() {
         for n in [1.33f32, 1.5, 2.4, 0.75] {
             for step in 0..=20 {
@@ -437,5 +540,61 @@ mod tests {
             "{through:?} {back:?}"
         );
         assert!(WINDOW.pane(0.3, 0.004).1[4] < through[4]);
+    }
+
+    /// shaders/optics.slang keeps some of these numbers for the card: they must be the same.
+    #[test]
+    fn the_cards_numbers_are_these() {
+        let file = include_str!("../../../shaders/optics.slang");
+        let four = |name: &str| -> [f32; 4] {
+            let at = file.find(&format!("{name} = float4(")).unwrap_or_else(|| panic!("{name}"));
+            let rest = &file[at + name.len() + 10..];
+            let numbers = &rest[..rest.find(')').unwrap()];
+            let numbers: Vec<f32> =
+                numbers.split(',').map(|one| one.trim().parse().unwrap()).collect();
+            numbers.try_into().unwrap()
+        };
+        let eight = |name: &str| -> [f32; 8] {
+            let [a, b, c, d] = four(&format!("{name}_LOW"));
+            let [e, f, g, h] = four(&format!("{name}_HIGH"));
+            [a, b, c, d, e, f, g, h]
+        };
+        assert_eq!(eight("WINDOW_TAKES"), WINDOW.takes);
+        assert_eq!(four("FIT_HOFFMAN"), FIT_HOFFMAN);
+        assert_eq!(four("FIT_BESIDES"), FIT_BESIDES);
+    }
+
+    #[test]
+    fn clear_things_as_the_card_has_them() {
+        // Within 2 parts in 100 of Fresnel at every angle, for those measured (ice, which gives back least, 2.1)
+        for clear in
+            [WATER, ICE, WINDOW, CROWN, SILICA, ACRYLIC, POLYCARBONATE, QUARTZ, SAPPHIRE, DIAMOND]
+        {
+            let n = clear.n[4];
+            let straight = ((n - 1.0) / (n + 1.0)).powi(2);
+            for at in 0..=1000 {
+                let upright = (at as f32 / 1000.0).max(1e-4);
+                let (fit, exact) = (fitted(upright, straight), dielectric(upright, n));
+                assert!((fit / exact - 1.0).abs() < 0.021, "{n} {upright}: {fit} {exact}");
+            }
+        }
+        // Exact straight on and grazing; and never less than nothing or more than all, nor less of evenly bright
+        // surroundings for more straight on
+        let mut was = 0.0;
+        for at in 0..=1000 {
+            let straight = at as f32 / 1000.0;
+            assert!((fitted(1.0, straight) - straight).abs() < 1e-6);
+            assert!((fitted(0.0, straight) - (straight / LEAST).min(1.0)).abs() < 1e-6);
+            let all: f32 = (0..200)
+                .map(|i| {
+                    let c = (i as f32 + 0.5) / 200.0;
+                    let one = fitted(c, straight);
+                    assert!((0.0..=1.0).contains(&one), "{straight} {c}: {one}");
+                    2.0 * one * c / 200.0
+                })
+                .sum();
+            assert!(all >= was - 1e-6, "{straight}: {all} after {was}");
+            was = all;
+        }
     }
 }

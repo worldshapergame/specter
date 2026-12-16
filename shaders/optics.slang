@@ -1,0 +1,107 @@
+// How light goes through clear things and comes back from them, by what was measured of real ones: the same as
+// specter-core's optics.rs, where it is tested against measurements.
+import spectral;
+
+// How many times slower light is in a clear thing that gives back `straight` of light falling straight on it from air.
+float indexOf(float straight)
+{
+    float root = min(sqrt(saturate(straight)), 0.9999);
+    return (1 + root) / (1 - root);
+}
+
+// What a smooth face between two clear things gives back of light that swings every way, coming at `upright` (the cosine
+// of its angle to the face's normal); `eta`: how many times slower light is beyond the face than before it. `on`: the
+// cosine of the way on beyond it, 0 when none gets out and all of it comes back.
+float dielectric(float upright, float eta, out float on)
+{
+    float c = saturate(upright);
+    float sideways = (1 - c * c) / (eta * eta);
+    on = 0;
+    if (sideways >= 1)
+        return 1;
+    on = sqrt(1 - sideways);
+    float along = (c - eta * on) / (c + eta * on);
+    float across = (eta * c - on) / (eta * c + on);
+    return 0.5 * (along * along + across * across);
+}
+
+// Hoffman's term ("Generalization of Adobe's Fresnel model", 2023) at `upright`, 1 where it is most, at about 82 degrees
+// from straight: metals give back so much less than Schlick's curve says there, for what specter-core's metals.rs calls
+// their drop.
+float hoffmanTerm(float upright)
+{
+    float c = saturate(upright);
+    float less = 1 - c;
+    float cube = less * less * less;
+    return c * cube * cube / 0.05665273;
+}
+
+// The other curve that `fitted` adds to Schlick's.
+float besides(float upright)
+{
+    float c = saturate(upright);
+    float less = 1 - c;
+    return c * less * less * less;
+}
+
+// Made by tools/spectral/fresnel.py, as in optics.rs: how much of Hoffman's term and of `besides` a clear thing adds to
+// Schlick's curve, each as a cubic of the square root of what it gives back straight, fitted between these two roots.
+static const float4 FIT_HOFFMAN = float4(1.2604402, -2.4040767, 0.90295152, -0.16723004);
+static const float4 FIT_BESIDES = float4(13.162666, -18.852907, 7.9199964, -0.45414694);
+static const float FIT_FROM = 0.13228757;
+static const float FIT_TO = 0.5;
+
+// How much of the two `fitted` adds for a clear thing that gives back `straight` of light falling straight on it.
+float2 fittedParts(float straight)
+{
+    float root = sqrt(saturate(straight));
+    float at = clamp(root, FIT_FROM, FIT_TO);
+    float fade = min((1 - root) / (1 - FIT_TO), 1);
+    float2 by = float2(FIT_HOFFMAN.x, FIT_BESIDES.x);
+    by = by * at + float2(FIT_HOFFMAN.y, FIT_BESIDES.y);
+    by = by * at + float2(FIT_HOFFMAN.z, FIT_BESIDES.z);
+    by = by * at + float2(FIT_HOFFMAN.w, FIT_BESIDES.w);
+    return by * fade;
+}
+
+// What a clear thing that gives back `straight` of light falling straight on it gives back at `upright`, as the card
+// has it (optics.rs's `fitted`): Schlick's curve, Hoffman's term and `besides`, each so much, which the card sums over
+// the tiny mirrors of rough surfaces once for all clear things. Within 2 parts in 100 of `dielectric` for those measured
+// (2.1 for ice).
+// `flattest`: how much it gives back of the flattest light (surface.slang).
+float fitted(float upright, float straight, float flattest)
+{
+    float c = saturate(upright);
+    float2 parts = fittedParts(straight);
+    float less = 1 - c;
+    float square = less * less;
+    float more = square * square * less;
+    float cube = square * less;
+    float bent = c * cube * cube / 0.05665273;
+    return straight * (1 - more) + flattest * (more + parts.x * bent + parts.y * c * cube);
+}
+
+// Window glass, which is what a pane is taken to be when nothing says more: what it takes over a metre at each
+// wavelength (soda-lime glass, Rubin 1985: optics.rs's WINDOW), and how thick it is.
+static const float4 WINDOW_TAKES_LOW = float4(6.7854, 6.7817, 4.5542, 3.7469);
+static const float4 WINDOW_TAKES_HIGH = float4(4.7231, 8.2343, 12.1043, 17.3416);
+static const float WINDOW_THICK = 0.004;
+
+// Of light that has got into such a pane at `upright`, what reaches its other face: the more aslant it goes through, the
+// more the glass takes. `eta`: how many times slower light is in the glass.
+Bands windowKept(float upright, float eta)
+{
+    float c = saturate(upright);
+    float on = sqrt(saturate(1 - (1 - c * c) / (eta * eta)));
+    float way = WINDOW_THICK / max(on, 0.05);
+    return Bands(exp(-WINDOW_TAKES_LOW * way), exp(-WINDOW_TAKES_HIGH * way));
+}
+
+// The same for all wavelengths at once, about: by what the glass takes of them on the whole. (It takes so little of
+// any that this is off by under 2 parts in 10000)
+float windowKeptAbout(float upright, float eta)
+{
+    float c = saturate(upright);
+    float on = sqrt(saturate(1 - (1 - c * c) / (eta * eta)));
+    return exp(-Bands(WINDOW_TAKES_LOW, WINDOW_TAKES_HIGH).brightness() * WINDOW_THICK / max(on, 0.05));
+}
