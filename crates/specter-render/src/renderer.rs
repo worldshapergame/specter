@@ -124,6 +124,10 @@ struct Frame {
     deeps: u64,
     dents: u64,
     grains: u64,
+    /// As bright a share of white as what is of the usual brightness is shown, and the power to which light is taken
+    /// around that.
+    grey: f32,
+    contrast: f32,
 }
 
 /// Where in `State` the number of things that glow is.
@@ -940,6 +944,8 @@ impl Renderer {
                 deeps: store.deeps.address,
                 dents: images.dents.address,
                 grains: store.grains.as_ref().map_or(0, |grains| grains.address()),
+                grey: eye::grey(exposure),
+                contrast: self.options.contrast,
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);

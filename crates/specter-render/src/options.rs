@@ -23,7 +23,13 @@ pub struct Options {
     pub jitter: bool,
     /// What light is multiplied by to be shown, 1 being white; `None`: as the eye gets used to it.
     pub exposure: Option<f32>,
+    /// How much more contrast there is on the screen than in the light itself: the power to which it is taken.
+    pub contrast: f32,
 }
+
+/// On a screen in a room, far darker than what it shows, a picture with the contrast of the light itself looks dull
+/// (Bartleson and Breneman, 1967). Television is made with a power of 1.2, for a room with little light.
+const CONTRAST: f32 = 1.15;
 
 impl Default for Options {
     fn default() -> Self {
@@ -34,14 +40,15 @@ impl Default for Options {
             levels: Levels::Real,
             jitter: false,
             exposure: None,
+            contrast: CONTRAST,
         }
     }
 }
 
 impl Options {
     /// From `SPECTER_LEVELS` (game: lights as bright as the game has them), and for trying things out, `SPECTER_MODEL`
-    /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth), `SPECTER_JITTER` (1) and
-    /// `SPECTER_EXPOSURE` (what light is multiplied by).
+    /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth), `SPECTER_JITTER` (1),
+    /// `SPECTER_EXPOSURE` (what light is multiplied by) and `SPECTER_CONTRAST` (1: that of the light itself).
     pub fn from_env() -> Self {
         Self::read(|name| std::env::var(name).ok())
     }
@@ -69,7 +76,9 @@ impl Options {
         let model = model.filter(|_| light == Light::Live);
         let jitter = find("SPECTER_JITTER").is_some_and(|jitter| jitter == "1");
         let exposure = find("SPECTER_EXPOSURE").and_then(|exposure| exposure.parse::<f32>().ok());
+        let contrast = find("SPECTER_CONTRAST").and_then(|contrast| contrast.parse::<f32>().ok());
         Options {
+            contrast: contrast.filter(|it| (0.5..=2.0).contains(it)).unwrap_or(usual.contrast),
             exposure: exposure.filter(|exposure| exposure.is_normal() && *exposure > 0.0),
             model,
             scale: scale.map_or(usual.scale, |scale| scale.clamp(0.33, 1.0)),

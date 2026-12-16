@@ -59,6 +59,14 @@ fn wanted(counts: &[u32]) -> [f32; 2] {
     [key - level - pupil(level.exp2()), pupil(mean.max(FAINTEST))]
 }
 
+/// As bright a share of white as what is of the usual brightness is shown, to an eye that multiplies light by this.
+pub fn grey(exposure: f32) -> f32 {
+    // (`wanted`, the other way round)
+    let day = KEY.log2() - DIMMER * DAY.log2();
+    let level = (day - exposure.log2()) / (1.0 - DIMMER);
+    (day + DIMMER * level).exp2()
+}
+
 /// Something that goes where it has to be: slowly at first, then fast, then slowly again.
 #[derive(Debug, Clone, Copy, Default)]
 struct Slow {
@@ -182,6 +190,14 @@ mod tests {
         // Where there is nothing at all, the eye opens as far as it can, and no further
         let blind = opened(&[(0.0, 100)]);
         assert!(blind.is_finite() && (blind / opened(&[(1e-5, 100)]) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_usual_brightness_is_known_by_what_light_is_multiplied_by() {
+        for level in [0.01_f32, 1.0, 100.0, 5000.0] {
+            let exposure = opened(&[(level, 100)]);
+            assert!((grey(exposure) / (level * exposure) - 1.0).abs() < 0.2, "{level}");
+        }
     }
 
     #[test]

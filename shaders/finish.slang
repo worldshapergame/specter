@@ -50,6 +50,14 @@ float3 shoulder(float3 c)
     return lerp(lerp(c * (now / most), each, APART), now, pale);
 }
 
+// A screen in a room is far darker than what it shows, and an eye sees less contrast in what is darker: so it gets more,
+// around what is neither bright nor dark there. A colour stays the same but for how bright it is.
+float contrasted(float3 c)
+{
+    float bright = dot(c, float3(0.2126, 0.7152, 0.0722));
+    return bright > 0 ? pow(bright / frame->grey, frame->contrast - 1) : 1;
+}
+
 float3 screenCurve(float3 c)
 {
     c = saturate(c);
@@ -68,6 +76,7 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         c *= frame->exposure / frame->held;
         c *= adapted((float2(pixel) + 0.5) / float2(frame->shown), dot(c, float3(0.2126, 0.7152, 0.0722)));
+        c *= contrasted(c);
         c = screenCurve(shoulder(shown(c)));
     }
     else if (frame->view == VIEW_PLAIN)

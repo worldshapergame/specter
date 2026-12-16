@@ -382,6 +382,8 @@ struct Frame
     // each pixel, and only if it says that it is SEEN_DENTED
     Dented* dents;
     Grain* grains; // one for each kind of material; or nothing
+    float grey;     // as bright a share of white as what is of the usual brightness is shown,
+    float contrast; // and the power to which light is taken around that
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
