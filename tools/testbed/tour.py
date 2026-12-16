@@ -64,6 +64,10 @@ def parts(out, frames):
 
 
 def main():
+    # (what a menu kept beside the DLL would change what is measured without saying so)
+    kept = PLACE / "specter_settings.txt"
+    if kept.exists():
+        sys.exit(f"{kept} is there: move it away, or every picture shows what it sets")
     ap = argparse.ArgumentParser()
     ap.add_argument("name")
     ap.add_argument("--stock", action="store_true")
