@@ -895,7 +895,7 @@ impl Renderer {
                 shown,
                 jitter,
                 units_per_meter,
-                spread: 2.0 * camera.tangent[1] / shown[1] as f32,
+                spread: self.options.sharp * 2.0 * camera.tangent[1] / shown[1] as f32,
                 instances,
                 materials: store.materials_address,
                 sky: sky.map_or(-1, |number| number as i32),

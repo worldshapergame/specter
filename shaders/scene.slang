@@ -731,6 +731,23 @@ float3 detailed<P : Print>(Material m, float3 color, float2 uv, P footprint)
     return min(color * max(by, 0), max(color, 1));
 }
 
+// Nothing real gives back less light than this: coal and black paint do about as much. Games have textures of dark wood and
+// cloth that are far below, for lamps that shine as much brighter as it takes.
+static const float BLACKEST = 0.015;
+
+// A colour as something real can have it: of what is too dark more, and its hue stays. But where a game has nothing at all,
+// it means that.
+float3 likeReal(float3 color)
+{
+    static const float NOTHING = 0.0015;
+    static const float HUELESS = 0.002; // (what is nearly black has no hue but that of how it was packed)
+    float bright = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float least = BLACKEST * BLACKEST * saturate(bright / NOTHING);
+    float now = sqrt(bright * bright + least);
+    float less = HUELESS * BLACKEST * BLACKEST / (BLACKEST * BLACKEST + bright * bright);
+    return (color + less) * (now / (bright + less));
+}
+
 // What a material's texture says where a ray that sees this much of it meets it.
 Shown shownAt<P : Print>(Material m, Surface s, P footprint)
 {
@@ -750,6 +767,8 @@ Shown shownAt<P : Print>(Material m, Surface s, P footprint)
     shown.color = color.rgb * max(m.tint + byAlpha * m.tintByAlpha, 0);
     shown.glow = color.rgb * max(m.glow + byAlpha * m.glowByAlpha, 0) * (m.bright > 0 ? m.bright : 1 / frame->exposure);
     shown.alpha = m.alpha * ((m.flags & MATERIAL_EVEN) != 0 ? s.paint.a : byAlpha);
+    if ((m.flags & (MATERIAL_ALPHA | MATERIAL_ADD | MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_MIRROR)) == 0)
+        shown.color = likeReal(shown.color);
     // Screens and signs stand somewhere in the world. Smoke is drawn on cards, each as flat as the picture itself
     if (drifts(m.flags, s.flat))
     {

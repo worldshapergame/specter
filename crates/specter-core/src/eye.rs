@@ -12,6 +12,8 @@ pub const BRIGHTEST: f32 = 20.0;
 const KEY: f32 = 0.36;
 const DAY: f32 = 5000.0;
 const DIMMER: f32 = 0.11;
+/// It is never more than this: sunlit stone is to have room above it for what is brighter, and its own grain.
+const BRIGHT: f32 = 0.27;
 /// Darker than this, an eye gets no more used to it.
 const FAINTEST: f32 = 1e-4;
 
@@ -52,7 +54,7 @@ fn wanted(counts: &[u32]) -> [f32; 2] {
         if weight > 0.0 { sum / weight } else { darkest }
     };
     let level = between(0.4, 0.8);
-    let key = KEY.log2() + DIMMER * (level - DAY.log2());
+    let key = (KEY.log2() + DIMMER * (level - DAY.log2())).min(BRIGHT.log2());
     let light = counts.iter().enumerate().skip(1);
     let mean =
         light.map(|(step, count)| *count as f32 * middle(step).exp2()).sum::<f32>() / all.max(1.0);
@@ -64,7 +66,7 @@ pub fn grey(exposure: f32) -> f32 {
     // (`wanted`, the other way round)
     let day = KEY.log2() - DIMMER * DAY.log2();
     let level = (day - exposure.log2()) / (1.0 - DIMMER);
-    (day + DIMMER * level).exp2()
+    (day + DIMMER * level).exp2().min(BRIGHT)
 }
 
 /// Something that goes where it has to be: slowly at first, then fast, then slowly again.
@@ -99,7 +101,7 @@ const LEAST: f32 = 1.0 / 128.0;
 const MOST: f32 = 256.0;
 
 /// What light is multiplied by in the traced picture: from midday sun down to a dim room.
-pub const EVERYDAY: f32 = 1.0 / 128.0;
+pub const EVERYDAY: f32 = 1.0 / 192.0;
 
 /// The same in the next picture, for light an eye used to it would multiply by `light`. The cleaning has to start anew
 /// where this changes, which shows, so it goes far enough to stay there.
@@ -128,7 +130,7 @@ pub struct Eye {
 impl Default for Eye {
     fn default() -> Self {
         let pupil = Slow { at: pupil(DAY), ..Slow::default() };
-        let nerves = Slow { at: (KEY / DAY).log2() - pupil.at, ..Slow::default() };
+        let nerves = Slow { at: (BRIGHT / DAY).log2() - pupil.at, ..Slow::default() };
         Eye { nerves, pupil, wants: nerves.at + pupil.at, opens: true }
     }
 }
@@ -186,7 +188,7 @@ mod tests {
     #[test]
     fn night_stays_darker_than_day() {
         let shown = [0.001, 1.0, 100.0, 5000.0].map(|level| level * opened(&[(level, 100)]));
-        assert!(shown.is_sorted() && shown[0] > 0.02 && (0.3..0.4).contains(&shown[3]));
+        assert!(shown.is_sorted() && shown[0] > 0.02 && (0.2..0.3).contains(&shown[3]));
         // Where there is nothing at all, the eye opens as far as it can, and no further
         let blind = opened(&[(0.0, 100)]);
         assert!(blind.is_finite() && (blind / opened(&[(1e-5, 100)]) - 1.0).abs() < 0.01);

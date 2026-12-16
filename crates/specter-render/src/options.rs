@@ -25,11 +25,17 @@ pub struct Options {
     pub exposure: Option<f32>,
     /// How much more contrast there is on the screen than in the light itself: the power to which it is taken.
     pub contrast: f32,
+    /// How much of a texture counts as seen at once, as a share of a pixel that is shown: the less, the sharper it is.
+    pub sharp: f32,
 }
 
 /// On a screen in a room, far darker than what it shows, a picture with the contrast of the light itself looks dull
 /// (Bartleson and Breneman, 1967). Television is made with a power of 1.2, for a room with little light.
 const CONTRAST: f32 = 1.15;
+
+/// The cleaning puts many pictures together, each moved by a part of a pixel, and finds more in them than one shows. So
+/// textures can be twice as sharp as for a picture that is shown as it is, and shimmer no more than they did.
+const SHARP: f32 = 0.5;
 
 impl Default for Options {
     fn default() -> Self {
@@ -41,6 +47,7 @@ impl Default for Options {
             jitter: false,
             exposure: None,
             contrast: CONTRAST,
+            sharp: SHARP,
         }
     }
 }
@@ -48,7 +55,8 @@ impl Default for Options {
 impl Options {
     /// From `SPECTER_LEVELS` (game: lights as bright as the game has them), and for trying things out, `SPECTER_MODEL`
     /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth), `SPECTER_JITTER` (1),
-    /// `SPECTER_EXPOSURE` (what light is multiplied by) and `SPECTER_CONTRAST` (1: that of the light itself).
+    /// `SPECTER_EXPOSURE` (what light is multiplied by), `SPECTER_CONTRAST` (1: that of the light itself) and
+    /// `SPECTER_SHARP` (so much of a pixel sees a texture at once).
     pub fn from_env() -> Self {
         Self::read(|name| std::env::var(name).ok())
     }
@@ -77,7 +85,9 @@ impl Options {
         let jitter = find("SPECTER_JITTER").is_some_and(|jitter| jitter == "1");
         let exposure = find("SPECTER_EXPOSURE").and_then(|exposure| exposure.parse::<f32>().ok());
         let contrast = find("SPECTER_CONTRAST").and_then(|contrast| contrast.parse::<f32>().ok());
+        let sharp = find("SPECTER_SHARP").and_then(|sharp| sharp.parse::<f32>().ok());
         Options {
+            sharp: sharp.filter(|it| (0.25..=2.0).contains(it)).unwrap_or(usual.sharp),
             contrast: contrast.filter(|it| (0.5..=2.0).contains(it)).unwrap_or(usual.contrast),
             exposure: exposure.filter(|exposure| exposure.is_normal() && *exposure > 0.0),
             model,
