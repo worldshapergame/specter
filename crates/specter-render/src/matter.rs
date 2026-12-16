@@ -609,7 +609,8 @@ impl Wish {
         let solid = matches!(draw.blend, Blend::None | Blend::Cutout(_));
         let looked_at = told.lasts && solid && finish.lit() && !finish.shape && fine(0);
         let from = match there(0).filter(|_| looked_at) {
-            Some(color) => from.colored(color, size(0), false, told.clues),
+            // (its first two textures are read as light: what catches them asks for that)
+            Some(color) => from.colored(color, size(0), true, told.clues),
             None => from,
         };
         let at = |at: usize| (captured.textures[at], captured.layouts[at]);
