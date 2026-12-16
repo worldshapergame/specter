@@ -166,7 +166,7 @@ pub struct To {
     /// Its own.
     pub indices: u64,
     pub first_vertex: u32,
-    /// It is moved this far out of what it lies on.
+    /// It is moved out of what it lies on by this share of how far it is from the eye.
     pub nearer: f32,
     /// Where how large it is gets added up.
     pub size: u64,
@@ -417,6 +417,13 @@ pub struct Around {
     pub far_scale: f32,
 }
 
+/// How far the `number`th draw that lies on something else is moved out of it, as a share of how far it is from the eye,
+/// as a depth bias does: alike in a world of inches and one of metres. Each a little more than the one before, so that
+/// none hides another by chance. (Two hundred units away, as far as they were in Garry's Mod's inches before.)
+fn lift(number: usize) -> f32 {
+    1e-4 + 5e-7 * number as f32
+}
+
 fn add(a: [f32; 3], b: [f32; 3], by: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + b[i] * by)
 }
@@ -532,8 +539,7 @@ impl Moving {
                     vertices: self.vertices.address,
                     indices: self.indices.address + u64::from(first_triangle) * 12,
                     first_vertex,
-                    // Each a little nearer than the one before, so that none hides another by chance
-                    nearer: if draw.on_top { 0.02 + 1e-4 * number as f32 } else { 0.0 },
+                    nearer: if draw.on_top { lift(number) } else { 0.0 },
                     size: self.sizes.address + number as u64 * 4,
                 },
             ));
@@ -698,5 +704,18 @@ mod tests {
         };
         assert!(!left_handed(&camera));
         assert!(left_handed(&Camera { right: [0.0, 1.0, 0.0], ..camera }));
+    }
+
+    #[test]
+    fn what_lies_on_something_is_lifted_alike_in_inches_and_metres() {
+        // Two hundred inches away, as far as before: two hundredths of an inch, and a ten-thousandth more for each draw
+        for number in [0, 10, 1000] {
+            let before = 0.02 + 1e-4 * number as f32;
+            assert!((lift(number) * 200.0 - before).abs() < 1e-5, "{number}");
+        }
+        // Three metres away in a game of metres: less than a millimetre, and not two centimetres and more
+        assert!(lift(0) * 3.0 < 1e-3);
+        assert!(lift(4000) * 3.0 < 1e-2);
+        assert!(lift(1) > lift(0));
     }
 }

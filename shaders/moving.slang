@@ -47,7 +47,7 @@ struct Moved
     Vertex* to;      // of all draws
     uint* toIndices; // of this draw
     uint firstVertex;
-    float nearer; // moved this far out of what it lies on
+    float nearer; // moved out of what it lies on by this share of how far it is from the eye
     uint flags;
     uint spare;
     uint* size; // how large it is: as in Instance

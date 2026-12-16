@@ -9,6 +9,7 @@ mod com;
 mod device;
 mod dxvk;
 mod live;
+mod mean;
 mod rest;
 mod scene;
 mod shader;

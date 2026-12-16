@@ -2,6 +2,7 @@
 
 use crate::camera::Cameras;
 use crate::com::{ADD_REF, Com, Unary};
+use crate::mean::Means;
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
     Alpha, Code, Look, Made, Matrices, Meaning, Paint, Share, Traits, alike, layer, look, scales,
@@ -407,6 +408,8 @@ pub struct Catcher {
     looks: HashMap<(usize, usize, u64), Looks>,
     /// What a pixel shader does with textures that are not seen, for constants that are alike.
     traits: HashMap<(usize, u64), Traits>,
+    /// What the textures bound have on the whole.
+    means: Means,
     levels: Levels,
     /// Whether a shader's colours are made of those of the texture at a stage.
     shown: HashMap<(usize, usize), bool>,
@@ -605,6 +608,7 @@ impl Catcher {
             },
             shown: HashMap::new(),
             traits: HashMap::new(),
+            means: Means::default(),
             picture_at: game.map_or(0, |game| game.picture),
             model_at: game.map(|game| game.model),
             combined: None,
@@ -893,15 +897,26 @@ impl Catcher {
     }
 
     /// What the bound shaders make of a surface, if that can be told.
-    fn look(&mut self) -> Looks {
+    fn look(&mut self, textures: &Textures) -> Looks {
         let Some(pixel) = self.shaders.get(&self.pixel_shader) else {
             return Looks::default();
         };
+        let mut means = [None; 16];
+        for at in pixel.code.textures().iter().copied() {
+            if let (Some(mean), Some(texture)) = (means.get_mut(at), textures.bound.get(at)) {
+                // SAFETY: what the game has bound is live while it is bound.
+                *mean = unsafe { self.means.of(*texture) };
+            }
+        }
         let numbers = || {
             let rows = pixel.code.reads().iter().map(|at| self.pixel_constants.get(*at));
             rows.flat_map(|row| row.copied().unwrap_or_default())
         };
-        let key = hash(numbers().map(|number| number.to_bits().into()));
+        let mean = |at: &usize| means.get(*at).copied().flatten();
+        let known = pixel.code.textures().iter().map(mean);
+        let known =
+            known.flat_map(|mean| mean.map_or([u32::MAX; 4], |mean| mean.map(f32::to_bits)));
+        let key = hash(numbers().map(|number| number.to_bits()).chain(known).map(u64::from));
         let key = (self.vertex_shader, self.pixel_shader, key);
         if let Some(look) = self.looks.get(&key) {
             return look.clone();
@@ -913,7 +928,8 @@ impl Catcher {
         let paints = self.shaders.get(&self.vertex_shader).map_or(&[][..], |it| &it.paints);
         let constants = &self.pixel_constants[..];
         if self.game.is_none() && !self.levels.asked.contains(&pixel.number) {
-            let found = self.levels.ask(pixel.number, scales(&pixel.code, constants, paints));
+            let found =
+                self.levels.ask(pixel.number, scales(&pixel.code, constants, paints, &means));
             if !found.is_empty() {
                 for (number, part) in found {
                     say!(
@@ -922,7 +938,7 @@ impl Catcher {
                     self.pixel_constants[number][part] = 1.0;
                 }
                 self.looks.clear();
-                return self.look();
+                return self.look(textures);
             }
         }
         if self.traits.len() >= MOST {
@@ -931,8 +947,9 @@ impl Catcher {
         let traits = (self.pixel_shader, hash(numbers().map(alike)));
         let traits =
             self.traits.entry(traits).or_insert_with(|| Traits::of(&pixel.code, constants));
-        let found = look(&pixel.code, constants, paints, traits);
-        let over = found.as_ref().and_then(|under| layer(&pixel.code, constants, paints, under));
+        let found = look(&pixel.code, constants, paints, &means, traits);
+        let over =
+            found.as_ref().and_then(|under| layer(&pixel.code, constants, paints, &means, under));
         let found = (found, over, traits.clone());
         self.looks.insert(key, found.clone());
         found
@@ -1002,6 +1019,7 @@ impl Catcher {
     /// A frame is over.
     pub fn next(&mut self) {
         self.forget();
+        self.means.next();
         self.cameras.next();
         self.suns.next();
         self.to_read = 1 << 16;
@@ -1104,7 +1122,7 @@ impl Catcher {
             indices = named.number;
             named_all = true;
         }
-        let (look, over, traits) = self.look();
+        let (look, over, traits) = self.look(textures);
         let stage = look.as_ref().map_or(Some(0), |look| look.texture);
         let bound = |stage: Option<usize>| {
             stage.and_then(|at| textures.bound.get(at)).copied().unwrap_or(0)

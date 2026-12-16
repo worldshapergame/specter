@@ -54,7 +54,10 @@ void settle(uint vertex, float3 normal, bool outwards)
     uint at = moved->firstVertex + vertex;
     moved->to[at].normal = packDirection(normal);
     if (outwards)
-        moved->to[at].position = placeOf(vertex) + normal * moved->nearer;
+    {
+        float3 place = placeOf(vertex);
+        moved->to[at].position = place + normal * (moved->nearer * length(place - moved->eye));
+    }
 }
 
 [shader("compute")]

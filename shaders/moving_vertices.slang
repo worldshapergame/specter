@@ -12,7 +12,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 out = placeOf(id.x) - moved->eye;
     // What has no outside goes towards the eye; the rest is moved with its triangles
     if (moved->nearer > 0 && (moved->flags & MOVED_TWO_SIDED) != 0)
-        out *= max(1 - moved->nearer / max(length(out), 1e-3), 0.5);
+        out *= max(1 - moved->nearer, 0.5);
     Vertex to;
     to.position = moved->eye + out;
     to.normal = 0;
