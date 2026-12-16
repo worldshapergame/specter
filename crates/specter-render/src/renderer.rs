@@ -123,6 +123,7 @@ struct Frame {
     jitter_before: [f32; 2],
     deeps: u64,
     dents: u64,
+    grains: u64,
 }
 
 /// Where in `State` the number of things that glow is.
@@ -938,6 +939,7 @@ impl Renderer {
                 jitter_before: self.before.as_ref().map_or([0.0; 2], |last| last.jitter),
                 deeps: store.deeps.address,
                 dents: images.dents.address,
+                grains: store.grains.as_ref().map_or(0, |grains| grains.address()),
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);

@@ -105,11 +105,11 @@ struct Hit
         surface = surfaceAt(instance, part, triangle, corner, toWorld);
     }
 
-    // As the material's pictures of its bumps have it.
+    // As the material's pictures of its bumps have it, and `more`.
     [mutating]
-    void bend(Material m, float3 along, float footprint)
+    void bend(Material m, float3 along, float footprint, float2 more = 0)
     {
-        ::bend(m, instance, part, triangle, toWorld, along, footprint, surface);
+        ::bend(m, instance, part, triangle, toWorld, along, footprint, more, surface);
     }
 
     // Goes on into what depth the surface has, to where the ray meets it there. False: before that it has left again, past

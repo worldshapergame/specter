@@ -3,6 +3,7 @@
 
 use crate::geometry::{self, Geometry, PartMaterial, Placed};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
+use crate::grain::Grains;
 use crate::learned::{self, Net, Thought};
 use crate::light::{self, Lights};
 use crate::matter::{self, Kept, Matter, Named, Sources, Want, Worn};
@@ -65,16 +66,17 @@ pub struct Maps {
 impl Maps {
     /// The last number in the list is never one of a map.
     const NO_MAP: u32 = 0xffff;
-    pub const NONE: Maps = Maps { both: u32::MAX, heights: Self::NO_MAP };
+    pub const NONE: Maps = Maps { both: u32::MAX, heights: u32::MAX };
 
-    fn new(bumps: Option<u32>, stuff: Option<u32>, heights: Option<u32>) -> Self {
+    fn new([bumps, stuff, heights, grain]: [Option<u32>; 4]) -> Self {
         let number = |one: Option<u32>| one.unwrap_or(Self::NO_MAP) & 0xffff;
-        Maps { both: number(bumps) | number(stuff) << 16, heights: number(heights) }
+        let two = |low, high| number(low) | number(high) << 16;
+        Maps { both: two(bumps, stuff), heights: two(heights, grain) }
     }
 
     fn has(self, number: u32) -> bool {
-        let all = [self.both & 0xffff, self.both >> 16, self.heights];
-        number != Self::NO_MAP && all.contains(&number)
+        let all = [self.both, self.heights].map(|both| [both & 0xffff, both >> 16]);
+        number != Self::NO_MAP && all.as_flattened().contains(&number)
     }
 }
 
@@ -353,6 +355,8 @@ pub struct Store {
     pub(crate) matter: Matter,
     /// What tells from its colours what a surface is made of; none: only what a game says of it counts.
     pub(crate) net: Option<Net>,
+    /// What each kind of material is like from very near.
+    pub(crate) grains: Option<Grains>,
     /// What it made earlier; none: nothing is kept.
     pub(crate) shelf: Option<Shelf>,
     pub(crate) texture_layout: vk::DescriptorSetLayout,
@@ -483,7 +487,7 @@ impl Store {
                 materials: Numbers::new(STILL_MATERIALS),
                 material_buffer,
             });
-            Ok(Store {
+            let mut store = Store {
                 gpu,
                 levels,
                 sampler,
@@ -493,6 +497,7 @@ impl Store {
                 metals,
                 matter,
                 net,
+                grains: None,
                 shelf,
                 texture_layout,
                 texture_set,
@@ -501,7 +506,14 @@ impl Store {
                 pool,
                 lists,
                 pictures: Mutex::default(),
-            })
+            };
+            // (nothing but the recogniser says where they belong)
+            if store.net.is_some() {
+                let grains = Grains::new(&store);
+                let none = |error: Error| say!("no surface has a grain: {error}");
+                store.grains = grains.map_err(none).ok().flatten();
+            }
+            Ok(store)
         }
     }
 
@@ -626,6 +638,14 @@ impl Store {
         let bumps = made.bumps.and_then(&mut name);
         let stuff = name(made.stuff);
         let heights = made.heights.and_then(|(image, deep)| Some((name(image)?, deep)));
+        // (without the pieces it is of no use)
+        let grain = match &self.grains {
+            Some(_) => made.grain.and_then(&mut name),
+            None => {
+                work.held.images.extend(made.grain);
+                None
+            }
+        };
         if let Some((number, (from, at))) = heights {
             let copy = vk::BufferCopy::default()
                 .src_offset(at)
@@ -637,7 +657,8 @@ impl Store {
             };
             gpu::full_barrier(&work.gpu.device, work.commands);
         }
-        Ok((Maps::new(bumps, stuff, heights.map(|(number, _)| number)), images))
+        let heights = heights.map(|(number, _)| number);
+        Ok((Maps::new([bumps, stuff, heights, grain]), images))
     }
 
     /// The number in the list of textures of one in a frame's own part.
@@ -1219,5 +1240,6 @@ impl Drop for Store {
             self.gpu.free(std::mem::take(&mut lists.material_buffer));
         }
         self.gpu.free(std::mem::take(&mut self.deeps));
+        self.grains.take().into_iter().for_each(|grains| grains.free(&self.gpu));
     }
 }

@@ -54,7 +54,9 @@ static const uint MATERIAL_DRIFTS = 32768;      // where it is turned straight t
 struct Maps
 {
     uint both;    // which way it leans, and in the upper half what it is made of
-    uint heights; // how high it is, from the deepest to where its triangles are; see shaders/relief.slang
+    // How high it is, from the deepest to where its triangles are (shaders/relief.slang); and in the upper half what each
+    // part of it is like closer up than that (shaders/grain.slang)
+    uint heights;
 };
 
 struct Material
@@ -294,6 +296,25 @@ struct Dented
     float16_t4 steps;
 };
 
+static const uint GRAIN_LEVELS = 10;
+
+// A small piece of what a kind of material is like from very near, for shaders/grain.slang; as in specter-render's grain.rs.
+struct Grain
+{
+    uint leans;   // the number of the texture that says which way it leans
+    uint besides; // and of the one with how much brighter it is than around there, and how much rougher
+    float turns;  // TURNS_
+    float wide;   // so many meters
+    float spread[GRAIN_LEVELS]; // the mean square of how it leans, in each level
+
+    float spreadAt(float level)
+    {
+        float at = clamp(level, 0, GRAIN_LEVELS - 1);
+        uint first = uint(at);
+        return lerp(spread[first], spread[min(first + 1, GRAIN_LEVELS - 1)], at - first);
+    }
+};
+
 // What the card keeps from frame to frame, for itself.
 struct State
 {
@@ -360,6 +381,7 @@ struct Frame
     // Where in the depth of a surface light falls that `seen` has, then `shines`, then what `later` has for the latter: for
     // each pixel, and only if it says that it is SEEN_DENTED
     Dented* dents;
+    Grain* grains; // one for each kind of material; or nothing
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
@@ -726,9 +748,10 @@ float2 leanAt(Material m, uint maps, uint maps2, Surface s, float footprint)
     return lerp(lean, other == NO_MAP ? 0 : texel(int(other), s.uv, footprint, m.flags).xy, second);
 }
 
-// Bends the normal of a place on a triangle as the material's pictures have it. It is looked at `along` this.
+// Bends the normal of a place on a triangle as the material's pictures have it, and `more` than that. It is looked at
+// `along` this.
 void bend(Material m, uint instance, uint part, uint triangle, float3x4 toWorld, float3 along, float footprint,
-    inout Surface s)
+    float2 more, inout Surface s)
 {
     if ((m.maps.both & m.maps2.both & 0xffff) == NO_MAP)
         return;
@@ -736,6 +759,8 @@ void bend(Material m, uint instance, uint part, uint triangle, float3x4 toWorld,
     float share = comesIn(m);
     if (share < 1)
         lean = lerp(leanAt(m, m.mapsBefore.both, m.mapsBefore2.both, s, footprint), lean, share);
+    lean += more;
+    lean *= min(0.95 / max(length(lean), 1e-3), 1);
     // Which ways the texture runs there
     Instance* placed = frame->instances + instance;
     uint* index = placed.indices + placed.parts[part].firstIndex + triangle * 3;

@@ -129,8 +129,8 @@ struct Depth
         const uint BESIDES = MATERIAL_CUTOUT | MATERIAL_ALPHA | MATERIAL_ADD | MATERIAL_MULTIPLY | MATERIAL_MEDIUM
             | MATERIAL_MIRROR | MATERIAL_OPENING;
         Depth depth = {};
-        depth.first = m.maps.heights;
-        depth.other = m.maps2.heights;
+        depth.first = m.maps.heights & 0xffff;
+        depth.other = m.maps2.heights & 0xffff;
         if ((depth.first & depth.other) == NO_MAP || (m.flags & BESIDES) != 0)
             return depth;
         float a = depth.first == NO_MAP ? 0 : frame->deeps[depth.first];

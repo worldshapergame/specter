@@ -5,6 +5,7 @@ import random;
 import surface;
 import rays;
 import relief;
+import grain;
 
 // What a pixel shows most of. What is seen in a mirror is where it seems to be, behind the mirror.
 struct Guide
@@ -236,7 +237,11 @@ struct Sight
                 here.layer |= SEEN_DENTED;
             }
             Shown shown = shownAt(m, s, wide);
-            hit.bend(m, along, wide);
+            Gloss gloss = glossAt(m, s, wide);
+            Finer finer = finerAt(m, s, wide, gloss.rough);
+            shown.color *= exp(finer.bright);
+            gloss.rough = roughWith(finer, gloss.rough);
+            hit.bend(m, along, wide, finer.lean);
             s.normal = hit.surface.normal;
             here.normal = packDirection(s.normal);
             upright = max(dot(s.normal, -along), 0.002);
@@ -276,7 +281,6 @@ struct Sight
             }
             float a = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
             float amount = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : a;
-            Gloss gloss = glossAt(m, s, wide);
             bool pane = (m.flags & MATERIAL_ALPHA) != 0;
             if (any(shown.glow > 0))
             {

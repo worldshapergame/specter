@@ -7,9 +7,8 @@ leans, how much brighter its colour is than around there, and how much rougher i
 the large shapes are those of the texture that gets the grain. It goes on for ever without a seam. Where a kind has no
 piece, what is made of it is smooth.
 
-The file: `HEAD`; how many kinds, how many places wide, how many levels, and how many millimeters one piece is wide, as
-32-bit numbers; then for each kind, as 32-bit floats, how it turns (`TURNS`) and for each level the mean square of how it
-leans; then for each kind its levels from the largest on: blocks of leaning (BC5, signed), and behind all of those the
+The file: `HEAD`; how many kinds, how many places wide and how many levels, as 32-bit numbers; then for each kind, as
+32-bit floats, how it turns (`TURNS`), how many meters it is wide and for each level the mean square of how it leans; then for each kind its levels from the largest on: blocks of leaning (BC5, signed), and behind all of those the
 same of colour and roughness (BC5)."""
 
 import io
@@ -24,11 +23,12 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
 FOLDER = pathlib.Path("datasets/grain")
 OUT = pathlib.Path("data/matter/grain.bin")
-HEAD = b"grain001"
+HEAD = b"grain002"
 KINDS = "mpwsbclgfrevkaui"
 SIZE = 512
-# So wide is one piece, in millimeters
-WIDE = 128.0
+# So wide is one piece, in millimeters; threads are small
+WIDE = {"f": 32.0}
+MOSTLY = 128.0
 # What is larger than such a part of a piece is not in it; sand lies in ripples, which are no grain
 LARGEST = {"e": 1 / 20, "v": 1 / 10}
 
@@ -45,7 +45,7 @@ SCANS = {
     "b": ("Bricks072", 1500, "any"),
     "c": ("Porcelain001", 600, "any"),
     "l": ("Plaster001", 1500, "any"),
-    "f": ("Fabric061", 400, "straight"),
+    "f": ("Fabric061", 90, "straight"),
     "r": ("Rubber004", 750, "any"),
     "e": ("Ground055S", 1500, "any"),
     "v": ("Leaf001", 200, "any"),
@@ -55,6 +55,8 @@ SCANS = {
 }
 # What is cut out of several places of a scan has its name here, and how wide one such place is at most
 PIECES = {"b": 52.0, "v": 24.0}
+# Threads of two colours take turns there, so many pixels apart: it is to be of one
+TWO_COLORS = {"Fabric061": 64}
 # A skin's pores are like a leather's, but smaller and not as deep
 LIKE = {"k": (0.5, 0.6)}
 
@@ -68,6 +70,9 @@ def pictures(name):
             return Image.open(io.BytesIO(file.read(found[0]))).convert(mode) if found else None
 
         color, normal, rough, solid = read("_Color", "RGB"), read("_NormalGL", "RGB"), read("_Roughness", "L"), read("_Opacity", "L")
+    if name in TWO_COLORS:
+        bright = np.asarray(color, np.float32) + 1
+        color = Image.fromarray(np.clip(np.sqrt(bright * np.roll(bright, TWO_COLORS[name], 1)) - 1, 0, 255).astype(np.uint8))
     return color, normal, rough, solid
 
 
@@ -163,11 +168,11 @@ def made(kind, random):
     name, wide, lies = SCANS[kind]
     larger, stronger = LIKE.get(kind, (1, 1))
     scan, largest = pictures(name), LARGEST.get(kind, 1 / 5) * SIZE
-    across = scan[0].width
+    across, mine = scan[0].width, WIDE.get(kind, MOSTLY)
     # How many pixels of the scan one place takes
-    each = WIDE / SIZE / larger * across / wide
+    each = mine / SIZE / larger * across / wide
     if kind in PIECES:
-        small = int(PIECES[kind] / WIDE * SIZE)
+        small = int(PIECES[kind] / mine * SIZE)
         tried = pieces(scan, small, each, random, 160)
         return quilted([fine(one[..., :4], largest) for one in tried[:12]], random) * [stronger, stronger, stronger, 1]
     over = SIZE // 4
@@ -253,12 +258,12 @@ def main():
             spread.append(float((level[..., 1:3] ** 2).sum(-1).mean()))
             leans.append(packed(level[..., 1:3], True))
             others.append(packed(level[..., [0, 3]] / [2 * BRIGHT, 2 * ROUGH] + 0.5, False))
-        table += [float(TURNS[SCANS[kind][2]] if kind in SCANS else -1), *spread]
+        table += [float(TURNS[SCANS[kind][2]] if kind in SCANS else -1), WIDE.get(kind, MOSTLY) / 1000, *spread]
         print(kind, SCANS.get(kind, ("smooth",))[0], "leans", " ".join(f"{one**0.5:.3f}" for one in spread[:7]),
               f"bright {piece[..., 0].std():.3f} rough {piece[..., 3].std():.3f}", flush=True)  # fmt: skip
         show.append(np.concatenate([np.clip(0.5 + piece[..., 0] / 2, 0, 1), np.clip(0.5 + 0.7 * (piece[..., 1] + piece[..., 2]) * 1.5, 0, 1),
                                     np.clip(0.5 + piece[..., 3], 0, 1)], 0))  # fmt: skip
-    head = HEAD + struct.pack("<3If", len(KINDS), SIZE, count, WIDE)
+    head = HEAD + struct.pack("<3I", len(KINDS), SIZE, count)
     # (each kind's leaning, all of its levels, lies behind that of the one before; then the same of the rest)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_bytes(head + np.array(table, "<f4").tobytes() + b"".join(leans) + b"".join(others))

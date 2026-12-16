@@ -6,6 +6,7 @@ mod clock;
 mod geometry;
 mod glow;
 mod gpu;
+mod grain;
 mod kept;
 mod kernel;
 mod learned;

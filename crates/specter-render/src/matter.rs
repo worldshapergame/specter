@@ -3,7 +3,7 @@
 
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work, full_barrier};
 use crate::kernel::Kernel;
-use crate::learned::{Look, Net, Thought};
+use crate::learned::{Look, MARGIN, Net, Thought};
 use crate::moving::{BASES, Drawn};
 use crate::renderer::SLOTS;
 use crate::shelf::{Coming, Name, Shelf};
@@ -114,26 +114,29 @@ pub struct Made {
     pub stuff: Image,
     /// How high it is in each place, and where the buffer is and the number in it that says how deep that is.
     pub heights: Option<(Image, (vk::Buffer, u64))>,
+    /// What each part of it is made of, and which way what is drawn there runs; where that is known.
+    pub grain: Option<Image>,
     /// All of it for `restore`, once the commands have run, if that was wished.
     pub kept: Option<Kept>,
 }
 
 /// What was made, where the CPU can read it.
 pub struct Kept {
-    size: [u32; 2],
+    /// How large the pictures are, and how large that of the grain is.
+    sizes: [[u32; 2]; 2],
     blocks: Buffer,
 }
 
 /// What a file begins with that has such pictures: this, then how large they are.
-const HEAD: &[u8; 8] = b"specter1";
-const HEADED: usize = HEAD.len() + 8;
+const HEAD: &[u8; 8] = b"specter2";
+const HEADED: usize = HEAD.len() + 16;
 
 impl Kept {
     /// As `restore` takes it.
     pub fn bytes(&mut self) -> Option<Vec<u8>> {
-        let size = self.size.map(u32::to_le_bytes);
+        let sizes = self.sizes.map(|size| size.map(u32::to_le_bytes));
         let blocks = self.blocks.bytes()?;
-        Some([HEAD, size.as_flattened(), blocks].concat())
+        Some([HEAD, sizes.as_flattened().as_flattened(), blocks].concat())
     }
 
     pub fn buffer(self) -> Buffer {
@@ -144,10 +147,14 @@ impl Kept {
 /// `Place` in shaders/matter.slang.
 const PLACE: u64 = 32;
 /// A block of 4 by 4 places, and one that has only heights.
-const BLOCK: u64 = 16;
+pub const BLOCK: u64 = 16;
 const HIGH_BLOCK: u64 = 8;
 /// The largest picture of heights is this wide and high.
 const HIGH_MOST: u32 = 1024;
+
+/// Of so many places across and down there is one in the picture of the grain, with so many bytes.
+const CELL: u32 = 4;
+const CELL_BYTES: u64 = 4;
 
 /// Those of a picture's levels that its heights have too.
 fn high_levels(levels: &[Level]) -> &[Level] {
@@ -214,7 +221,12 @@ struct Deepening {
     given: f32,
 }
 
-/// What it does.
+/// What the two kernels do besides: `Job::step`, then that of `Deepening`.
+mod made {
+    pub const HALVE: u32 = 1;
+    pub const PACK: u32 = 2;
+    pub const GRAIN: u32 = 3;
+}
 mod step {
     pub const MATCH: u32 = 0;
     pub const START: u32 = 1;
@@ -226,7 +238,7 @@ mod step {
 }
 
 /// One level of what is made: how large it is, and where its places and its blocks begin.
-struct Level {
+pub struct Level {
     size: [u32; 2],
     places: u64,
     blocks: u64,
@@ -331,7 +343,7 @@ impl Matter {
                     to: room + level.places * PLACE,
                     before: before.map_or([0; 2], |before| before.size),
                     size: level.size,
-                    step: u32::from(before.is_some()),
+                    step: if before.is_some() { made::HALVE } else { 0 },
                     ..all
                 },
                 level.size,
@@ -345,11 +357,25 @@ impl Matter {
                 before: level.size,
                 bumps: out + level.blocks * BLOCK,
                 stuff: out + (blocks + level.blocks) * BLOCK,
-                step: 2,
+                step: made::PACK,
                 ..all
             };
             run(job, level.size.map(|side| side.div_ceil(4)));
         }
+        let grain = match (learned, from.color) {
+            (Some(thought), Some((color, _))) => {
+                let size = thought.size.map(|side| side - 2 * MARGIN);
+                let cells = size.map(|side| side / CELL);
+                let bytes = u64::from(cells[0]) * u64::from(cells[1]) * CELL_BYTES;
+                let to = gpu.buffer("grain cells", bytes, usage, MemoryLocation::GpuOnly)?;
+                let (bumps, stuff, raw) = (to.address, thought.kinds, to.raw);
+                work.held.buffers.push(to);
+                let job = Job { bumps, stuff, size, mask: color as i32, step: made::GRAIN, ..all };
+                run(job, cells);
+                Some((raw, cells, bytes))
+            }
+            _ => None,
+        };
         full_barrier(device, commands);
         let leans = from.leans.is_some() || from.heights.is_some() || learned.is_some();
         let heights = (last && leans)
@@ -362,38 +388,43 @@ impl Matter {
             leans.then(|| image(work, "bumps", vk::Format::BC5_SNORM_BLOCK, 0)).transpose()?;
         let stuff = image(work, "stuff", vk::Format::BC3_UNORM_BLOCK, blocks)?;
         // (what has none of the two is made faster than it is read)
-        let kept = match &heights {
-            Some((_, (high, _))) if keep && bumps.is_some() => {
+        let kept = match (&heights, grain) {
+            (Some((_, (high, _))), Some((cells, small, last))) if keep && bumps.is_some() => {
                 let (first, rest) = (2 * blocks * BLOCK, self::whole(high_levels(&levels)) + WHOLE);
                 let told = vk::BufferUsageFlags::TRANSFER_DST;
-                let to = gpu.buffer("kept", first + rest, told, MemoryLocation::GpuToCpu)?;
+                let to = gpu.buffer("kept", first + rest + last, told, MemoryLocation::GpuToCpu)?;
                 let part =
                     |to: u64, size: u64| [vk::BufferCopy::default().dst_offset(to).size(size)];
-                // SAFETY: all three are as large as that, and held until the commands have run.
+                // SAFETY: all of them are as large as that, and held until the commands have run.
                 unsafe {
                     device.cmd_copy_buffer(commands, raw, to.raw, &part(0, first));
                     device.cmd_copy_buffer(commands, *high, to.raw, &part(first, rest));
+                    device.cmd_copy_buffer(commands, cells, to.raw, &part(first + rest, last));
                 }
-                Some(Kept { size: from.size, blocks: to })
+                Some(Kept { sizes: [from.size, small], blocks: to })
             }
             _ => None,
         };
-        Ok(Made { bumps, stuff, heights, kept })
+        let grain = grain.map(|(raw, cells, _)| marks(work, raw, cells, 0)).transpose()?;
+        Ok(Made { bumps, stuff, heights, grain, kept })
     }
 
     /// Records the making of the same pictures out of what was kept of them.
     pub fn restore(&self, work: &mut Work, kept: &[u8]) -> Result<Made> {
         let bad = || Error("what was kept is broken".into());
         let (head, data) = kept.split_at_checked(HEADED).ok_or_else(bad)?;
-        let (name, size) = head.split_at(HEAD.len());
-        let size = [0, 4].map(|at| u32::from_le_bytes(std::array::from_fn(|i| size[at + i])));
-        if name != HEAD || size.into_iter().any(|side| side == 0 || side > MOST) {
+        let (name, sizes) = head.split_at(HEAD.len());
+        let side = |at: usize| u32::from_le_bytes(std::array::from_fn(|i| sizes[at * 4 + i]));
+        let (size, cells) = ([side(0), side(1)], [side(2), side(3)]);
+        if name != HEAD || size.into_iter().chain(cells).any(|side| side == 0 || side > MOST) {
             return Err(bad());
         }
         let (levels, _, blocks) = levels(size);
         let (high, first) = (high_levels(&levels), 2 * blocks * BLOCK);
         let whole = whole(high);
-        if high.len() < 2 || data.len() as u64 != first + whole + WHOLE {
+        let last = first + whole + WHOLE;
+        let small = u64::from(cells[0]) * u64::from(cells[1]) * CELL_BYTES;
+        if high.len() < 2 || data.len() as u64 != last + small {
             return Err(bad());
         }
         let from = work.gpu.staging("kept", data)?;
@@ -415,8 +446,11 @@ impl Matter {
                 return Err(error);
             }
         };
-        let heights = Some((heights, (raw, first + whole + WHOLE - 4)));
-        Ok(Made { bumps: Some(bumps), stuff, heights, kept: None })
+        let heights = Some((heights, (raw, last - 4)));
+        // (the rest does without)
+        let grain = marks(work, raw, cells, last);
+        let grain = grain.map_err(|error| say!("a surface has no grain: {error}")).ok();
+        Ok(Made { bumps: Some(bumps), stuff, heights, grain, kept: None })
     }
 
     /// Records the making of the picture of heights from what `make` found out about each place, which begins at `room`.
@@ -1058,8 +1092,15 @@ pub fn tells_apart(rough: f32, polished: f32) -> bool {
     (rough - polished).abs() > 0.01
 }
 
+/// Makes the picture of the grain out of its cells, which begin at `first` in the buffer.
+fn marks(work: &Work, from: vk::Buffer, size: [u32; 2], first: u64) -> Result<Image> {
+    let level = [Level { size, places: 0, blocks: 0 }];
+    let what = ("grain", vk::Format::R8G8B8A8_UNORM);
+    image(work, what, from, &level, (first / CELL_BYTES, CELL_BYTES))
+}
+
 /// All levels of a picture down to a single place, and how many places and blocks there are in them.
-fn levels(size: [u32; 2]) -> (Vec<Level>, u64, u64) {
+pub fn levels(size: [u32; 2]) -> (Vec<Level>, u64, u64) {
     let (mut places, mut blocks) = (0, 0);
     let count = size[0].max(size[1]).max(1).ilog2() + 1;
     let levels = (0..count).map(|level| {
@@ -1074,7 +1115,7 @@ fn levels(size: [u32; 2]) -> (Vec<Level>, u64, u64) {
 }
 
 /// Makes an image of `blocks`: the number of the first in the buffer, and how large each is.
-fn image(
+pub fn image(
     work: &Work,
     (name, format): (&str, vk::Format),
     from: vk::Buffer,

@@ -61,6 +61,7 @@ static const float DULL = 0.85;
 
 static const uint STEP_READ = 0;
 static const uint STEP_HALVE = 1;
+static const uint STEP_GRAIN = 3;
 
 static const uint LEANS_UP = 1;
 static const uint LEANS_SIDES = 2;
@@ -300,6 +301,78 @@ uint2 colors(float2 values[16])
     return all;
 }
 
+// So many kinds of material there are, and for every 4 by 4 places the network says how likely each is.
+static const uint KINDS = 16;
+static const uint CELL = 4;
+// Its brightness, as a logarithm, hardly ever changes by more from one place to the next; see shaders/grain.slang
+static const float MOST_CHANGE = 0.5;
+
+float brightAt(int2 at)
+{
+    int2 size = int2(job.size);
+    return log(dot(read(job.mask, uint2((at + 2 * size) % size)).rgb, float3(0.2126, 0.7152, 0.0722)) + 0.05);
+}
+
+// Which way its brightness changes there, with twice the angle, so that up and down are the same; and how much it does,
+// squared and not.
+float4 changes(int2 at)
+{
+    float2 by = float2(brightAt(at + int2(1, 0)), brightAt(at + int2(0, 1))) - brightAt(at);
+    float all = dot(by, by);
+    return float4(by.x * by.x - by.y * by.y, 2 * by.x * by.y, all, sqrt(all));
+}
+
+// What each part of a texture is made of, which way what is drawn there runs, and how much its brightness changes: for
+// shaders/grain.slang, which adds what is too small for the texture. Here `bumps` is where that goes, `stuff` is where the
+// network's kinds are, and `mask` the texture's colours.
+void grain(uint2 at)
+{
+    uint2 cells = job.size / CELL;
+    if (any(at >= cells))
+        return;
+    Four* kinds = (Four*)job.stuff;
+    Verdict* verdict = (Verdict*)job.learned_;
+    uint across = job.wide.x / CELL;
+    float4 likely[KINDS / 4];
+    for (uint k = 0; k < KINDS / 4; k++)
+        likely[k] = float4(verdict->likely[k]);
+    // (what those around it are counts too: a surface is hardly ever another one for so few places)
+    for (uint i = 0; i < 9; i++)
+    {
+        uint2 from = at + MARGIN / CELL + uint2(i % 3, i / 3) - 1;
+        uint first = (from.y * across + from.x) * (KINDS / 4);
+        float4 says[KINDS / 4];
+        float all = 0;
+        for (uint k = 0; k < KINDS / 4; k++)
+        {
+            says[k] = float4(kinds[first + k]);
+            all += dot(exp(min(says[k], 60)), 1);
+        }
+        for (uint k = 0; k < KINDS / 4; k++)
+            likely[k] += max(says[k] - log(all), -7) / 9;
+    }
+    uint kind = 0;
+    float most = -1e9;
+    for (uint k = 0; k < KINDS; k++)
+    {
+        if (likely[k / 4][k % 4] > most)
+        {
+            most = likely[k / 4][k % 4];
+            kind = k;
+        }
+    }
+    // Where nothing much is drawn, what there is all over the texture counts
+    float4 runs = 0, over = 0;
+    for (int i = 0; i < 100; i++)
+        runs += changes(int2(at * CELL) + int2(i % 10, i / 10) * 2 - 8) / 100;
+    for (uint i = 0; i < 64; i++)
+        over += changes(int2((float2(i % 8, i / 8) + 0.5) / 8 * job.size)) / 64;
+    over = runs + 0.25 * over;
+    // (what is drawn runs across the way it changes)
+    float2 twice = -over.xy / max(over.z, 1e-7);
+    ((uint*)job.bumps)[at.y * cells.x + at.x] = bytes(float4(kind / 15.0, twice * 0.5 + 0.5, runs.w / MOST_CHANGE));
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -309,6 +382,11 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         if (all(at < job.size))
             job.to[at.y * job.size.x + at.x] = job.step == STEP_READ ? look(at) : halve(at);
+        return;
+    }
+    if (job.step == STEP_GRAIN)
+    {
+        grain(at);
         return;
     }
     uint2 across = (job.before + 3) / 4;
