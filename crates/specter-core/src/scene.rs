@@ -164,6 +164,18 @@ pub struct Heights {
     pub deep: f32,
 }
 
+/// A picture that lies over a surface's textures, so that they look less blurred from near or less alike from afar: where
+/// it is half as bright as white it changes nothing, where it is white they are twice as bright.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Detail {
+    /// The place in [`Scene::textures`]. Its values are numbers, and on no curve.
+    pub texture: u32,
+    /// It lies there so often in each direction for each time that the surface's own texture does.
+    pub often: f32,
+    /// So much of what it changes counts.
+    pub share: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Material {
     /// For logs only; nothing is decided by it.
@@ -179,6 +191,7 @@ pub struct Material {
     /// Says where the second begins sooner or later than that: as much later as its green is, over a range as wide as
     /// twice its red.
     pub mixed: Option<u32>,
+    pub detail: Option<Detail>,
     /// Where each of the two is smoother than `gloss` has it.
     pub polish: [Option<Polish>; 2],
     pub blend: Blend,

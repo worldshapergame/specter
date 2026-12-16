@@ -82,6 +82,8 @@ struct Builder<'a> {
     /// Those that say how much light comes from each of three sides.
     sided: HashSet<u32>,
     materials: HashMap<String, u32>,
+    /// Where on its textures a place is, for those that do not have it where their vertices say.
+    placed: HashMap<u32, [[f32; 3]; 2]>,
     /// Those the game has nothing to show for either.
     missing: Vec<String>,
 }
@@ -142,8 +144,13 @@ impl Builder<'_> {
         clues.is(Clue::Glows, vmt.self_lit);
         clues.is(Clue::BothSides, vmt.two_sided);
         clues.is(Clue::LiesOn, vmt.lies_on);
+        let detail = vmt.detail.as_ref().filter(|_| solid).and_then(|(name, often, share)| {
+            let texture = self.texture(name, false)?;
+            Some(Detail { texture, often: *often, share: *share })
+        });
         let material = Material {
             name: name.to_owned(),
+            detail,
             base,
             base2: vmt.base2.as_deref().and_then(|name| self.texture(name, true)),
             bumps,
@@ -167,6 +174,9 @@ impl Builder<'_> {
         self.scene.materials.push(material);
         let place = self.scene.materials.len() as u32 - 1;
         self.materials.insert(name.to_owned(), place);
+        if let Some(placed) = vmt.placed {
+            self.placed.insert(place, placed);
+        }
         place
     }
 
@@ -241,10 +251,15 @@ impl Builder<'_> {
                 first_index: mesh.indices.len() as u32,
                 indices: indices.len() as u32,
             });
+            let placed = self.placed.get(&material);
+            let on = |[u, v]: [f32; 2]| match placed {
+                Some(rows) => rows.map(|[a, b, c]| a * u + b * v + c),
+                None => [u, v],
+            };
             mesh.vertices.extend(vertices.iter().map(|v| Vertex {
                 position: v.position,
                 normal: v.normal,
-                uv: v.uv,
+                uv: on(v.uv),
                 second: v.second,
             }));
             mesh.indices.extend(indices.iter().map(|index| index + base));
@@ -356,6 +371,7 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         textures: HashMap::new(),
         sided: HashSet::new(),
         materials: HashMap::new(),
+        placed: HashMap::new(),
         missing: Vec::new(),
     };
 

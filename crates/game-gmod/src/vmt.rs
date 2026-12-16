@@ -29,6 +29,10 @@ pub struct Vmt {
     pub sides: bool,
     /// Says where the second texture begins sooner or later.
     pub mixed: Option<String>,
+    /// Lies over the textures, so often for each time that they do, and so much of it counts.
+    pub detail: Option<(String, f32, f32)>,
+    /// Where on its textures a place is, by where its vertices say it is: two rows, and then how far it is moved.
+    pub placed: Option<[[f32; 3]; 2]>,
     pub blend: Blend,
     pub two_sided: bool,
     /// It is made to lie on something else.
@@ -120,6 +124,35 @@ fn numbers(text: &str) -> Vec<f32> {
         .collect()
 }
 
+/// A change of texture coordinates, written as `center .5 .5 scale 2 2 rotate 90 translate 0 0`; none if it changes
+/// nothing.
+fn placed(text: &str) -> Option<[[f32; 3]; 2]> {
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || "[]\"".contains(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let after = |name: &str, other: [f32; 2]| -> [f32; 2] {
+        let Some(at) = words.iter().position(|word| word.eq_ignore_ascii_case(name)) else {
+            return other;
+        };
+        let mut values = words[at + 1..].iter().map_while(|word| word.parse::<f32>().ok());
+        match (values.next(), values.next()) {
+            (Some(a), b) if a.is_finite() => [a, b.filter(|b| b.is_finite()).unwrap_or(a)],
+            _ => other,
+        }
+    };
+    let (center, scale) = (after("center", [0.5; 2]), after("scale", [1.0; 2]));
+    let (moved, angle) = (after("translate", [0.0; 2]), after("rotate", [0.0; 2])[0]);
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let turned = [[cos * scale[0], -sin * scale[1]], [sin * scale[0], cos * scale[1]]];
+    // It is scaled and turned around its center. (To move it by whole textures changes nothing)
+    let rows = std::array::from_fn(|i| {
+        let [u, v] = turned[i];
+        [u, v, (center[i] + moved[i] - u * center[0] - v * center[1]).rem_euclid(1.0)]
+    });
+    (rows != [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).then_some(rows)
+}
+
 fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
     let text = |key: &str| {
         pairs.iter().rev().find_map(|(name, value)| match value {
@@ -185,6 +218,14 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         normal2: texture("$bumpmap2"),
         sides: on("$ssbump"),
         mixed: texture("$blendmodulatetexture"),
+        // (there are other ways to lay it over, which hardly anyone uses)
+        detail: texture("$detail")
+            .filter(|_| number("$detailblendmode").unwrap_or(0.0) == 0.0)
+            .map(|name| {
+                let often = number("$detailscale").filter(|often| *often != 0.0).unwrap_or(4.0);
+                (name, often, number("$detailblendfactor").unwrap_or(1.0))
+            }),
+        placed: text("$basetexturetransform").and_then(placed),
         highlight,
         blend,
         two_sided: on("$nocull"),
@@ -202,6 +243,33 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_textures_lie() {
+        assert_eq!(placed("center .5 .5 scale 1 1 rotate 0 translate 3 -6"), None);
+        assert_eq!(placed("nothing that is known"), None);
+        let twice = placed("center 0 0 scale 2 2 rotate 0 translate 0 .25").expect("a change");
+        assert_eq!(twice, [[2.0, 0.0, 0.0], [0.0, 2.0, 0.25]]);
+        let around = placed("center .5 .5 scale 1.5 rotate 90 translate 0 0").expect("a change");
+        let at = |[u, v]: [f32; 2]| around.map(|[a, b, c]| (a * u + b * v + c).rem_euclid(1.0));
+        // The middle stays where it is
+        assert!(at([0.5; 2]).iter().all(|place| (place - 0.5).abs() < 1e-5));
+        assert!((at([0.7, 0.5])[0] - 0.5).abs() < 1e-5 && (at([0.7, 0.5])[1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn more_laid_over_a_texture() {
+        let read = |pairs: &[(&str, &str)]| {
+            let pairs = pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), Value::Text((*value).to_owned())));
+            understand("lightmappedgeneric".into(), &pairs.collect::<Vec<_>>()).detail
+        };
+        assert_eq!(read(&[("$detail", "Detail\\Noise")]), Some(("detail/noise".into(), 4.0, 1.0)));
+        let all = [("$detail", "a"), ("$detailscale", ".12"), ("$detailblendfactor", "0.5")];
+        assert_eq!(read(&all), Some(("a".into(), 0.12, 0.5)));
+        assert_eq!(read(&[("$detail", "a"), ("$detailblendmode", "7")]), None);
+    }
 
     #[test]
     fn blend_and_color() {

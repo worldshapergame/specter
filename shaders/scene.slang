@@ -79,6 +79,9 @@ struct Material
     Maps mapsBefore; // what was known of both until `since`, a time as `Frame.time` is
     Maps mapsBefore2;
     float since;
+    int detail;     // the texture that lies over the others, or -1
+    float often;    // how often it does for each time that they do,
+    float detailed; // and how much of it counts
 };
 
 // How long it takes until something that is now known of a surface is all that is seen, in seconds
@@ -618,6 +621,9 @@ interface Print
     // As wide and high as it is, with as much of the texture in it
     float even();
     float4 read(Texture2D t, float2 size, float2 uv, uint flags);
+
+    // The same on something that lies there so many times for each time that this texture does
+    This times(float often);
 };
 
 float2 kept(float2 uv, float2 size, float level, uint flags)
@@ -633,6 +639,8 @@ extension float : Print
 {
     float even() { return this; }
 
+    This times(float often) { return this * abs(often); }
+
     float4 read(Texture2D t, float2 size, float2 uv, uint flags)
     {
         float level = log2(max(this * sqrt(size.x * size.y), 1e-6));
@@ -647,6 +655,12 @@ struct Slant : Print
     float2 wide;
 
     float even() { return sqrt(abs(narrow.x * wide.y - narrow.y * wide.x)); }
+
+    This times(float often)
+    {
+        Slant other = { narrow * often, wide * often };
+        return other;
+    }
 
     float4 read(Texture2D t, float2 size, float2 uv, uint flags)
     {
@@ -680,6 +694,17 @@ bool drifts(uint flags, float3 flat)
     return (flags & MATERIAL_DRIFTS) != 0 && abs(dot(flat, frame->eye.forward)) > 0.99995;
 }
 
+// A game may lay one more texture over the others, so that they look less blurred from near or less alike from afar. Where
+// that is half as bright as white, which is so on the whole, it changes nothing.
+float3 detailed<P : Print>(Material m, float3 color, float2 uv, P footprint)
+{
+    if (m.detail < 0)
+        return color;
+    float3 by = lerp(1, 2 * texel(m.detail, uv * m.often, footprint.times(m.often), 0).rgb, m.detailed);
+    // (no surface gives back more light than there is)
+    return min(color * max(by, 0), max(color, 1));
+}
+
 // What a material's texture says where a ray that sees this much of it meets it.
 Shown shownAt<P : Print>(Material m, Surface s, P footprint)
 {
@@ -690,6 +715,7 @@ Shown shownAt<P : Print>(Material m, Surface s, P footprint)
     float second = secondAt(m.flags, m.base2, m.mixed, uv, s.second, footprint);
     if (second > 0)
         color = lerp(color, texel(m.base2, uv, footprint, m.flags), second);
+    color.rgb = detailed(m, color.rgb, uv, footprint);
     if ((m.flags & MATERIAL_SHAPE) != 0)
         color.rgb = 1;
     float byAlpha = color.a * s.paint.a;

@@ -52,6 +52,10 @@ pub struct GpuMaterial {
     maps_before: Maps,
     maps2_before: Maps,
     since: f32,
+    /// What lies over its textures, or -1; how often for each time that they do, and how much of it counts.
+    detail: i32,
+    often: f32,
+    detailed: f32,
 }
 
 /// The numbers of the pictures of a surface in the list of textures: which way it leans and what it is like, in one, and
@@ -277,6 +281,9 @@ impl GpuMaterial {
             maps2_before: Maps::NONE,
             since: worn.since,
             half: 0.0,
+            detail: -1,
+            often: 0.0,
+            detailed: 0.0,
         }
     }
 }
@@ -808,6 +815,9 @@ impl Store {
                 maps_before: Maps::NONE,
                 maps2_before: Maps::NONE,
                 since: -1.0,
+                detail: place(material.detail.map(|detail| detail.texture)),
+                often: material.detail.map_or(0.0, |detail| detail.often),
+                detailed: material.detail.map_or(0.0, |detail| detail.share),
             })?);
             still.maps.push([maps, maps2]);
         }
