@@ -88,6 +88,11 @@ impl Files {
         }
         self.archives.iter().find_map(|archive| archive.read(&name))
     }
+
+    /// Every file in the archives (loose files and a map's own are not among them).
+    pub fn archived(&self) -> impl Iterator<Item = &str> {
+        self.archives.iter().flat_map(Vpk::names)
+    }
 }
 
 /// Lower case, forward slashes, no doubled ones; `None` for a name that would leave the game's folders.

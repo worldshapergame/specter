@@ -53,11 +53,16 @@ pub enum Mirrored {
 
 /// Reads `materials/<name>.vmt` and what it patches.
 pub fn read(files: &Files, name: &str) -> Option<Vmt> {
+    let (shader, pairs) = written(files, name)?;
+    Some(understand(shader, &pairs))
+}
+
+/// The same file as it is written: the engine's shader and all the values it gets.
+pub fn written(files: &Files, name: &str) -> Option<(String, Vec<(String, Value)>)> {
     let name = name.to_ascii_lowercase().replace('\\', "/");
     let name = name.strip_suffix(".vmt").unwrap_or(&name);
     let name = name.strip_prefix("materials/").unwrap_or(name);
-    let (shader, pairs) = merged(files, &format!("materials/{name}.vmt"), 0)?;
-    Some(understand(shader, &pairs))
+    merged(files, &format!("materials/{name}.vmt"), 0)
 }
 
 fn merged(files: &Files, path: &str, depth: usize) -> Option<(String, Vec<(String, Value)>)> {
