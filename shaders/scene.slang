@@ -50,6 +50,13 @@ static const uint MATERIAL_FOUND = 16384;       // where its own light falls is 
 static const uint MATERIAL_SHAPE = 65536;       // the texture's colours say nothing
 static const uint MATERIAL_DRIFTS = 32768;      // where it is turned straight to the eye, it is no light but takes it
 
+// Pictures of what a surface is like in each place, made by shaders/matter.slang: numbers of textures, or NO_MAP.
+struct Maps
+{
+    uint both;    // which way it leans, and in the upper half what it is made of
+    uint heights; // how high it is, from the deepest to where its triangles are; see shaders/relief.slang
+};
+
 struct Material
 {
     float3 tint; // how much of the light that falls on it comes back, over the texture's colour
@@ -63,12 +70,12 @@ struct Material
     float3 tintByAlpha; // how much more of both there is where the texture's alpha is full
     uint gloss; // how it mirrors, a byte each: how rough, how much it reflects, how much of it is bare metal
     float3 glowByAlpha;
-    uint maps; // two textures made of the first: which way it leans, and in the upper half what it is made of; or NO_MAP
+    Maps maps;
     float bright; // how bright its own light is where that is white; 0: as bright as white is to the eye now
-    uint maps2; // and of the second
+    Maps maps2; // and of the second texture
     int mixed; // the texture that says where the second begins sooner or later, or -1
-    uint mapsBefore; // what was known of both until `since`, a time as `Frame.time` is
-    uint mapsBefore2;
+    Maps mapsBefore; // what was known of both until `since`, a time as `Frame.time` is
+    Maps mapsBefore2;
     float since;
 };
 
@@ -268,14 +275,24 @@ struct Seen
     uint gloss;  // how it mirrors: as a Gloss is packed
 };
 
-// For Seen, where it is for later: it is seen as sharply as in a mirror, and what a whole patch remembers will not do.
-static const uint LATER_SHARP = 4;
-// And: what its patch remembers is counted already, and what moving lamps bring is not, nor what it mirrors of others.
+// For Seen, where it is for later: what its patch remembers is counted already, and what moving lamps bring is not, nor
+// what it mirrors of others.
 static const uint LATER_MOVING = 8;
 // Then, from this bit on, in how many of 15 cases to look for what it mirrors.
 static const uint LATER_GLANCES = 4;
 // For Seen, in what mirrors: it is seen in a mirror itself
 static const uint SEEN_TURNED = 128;
+
+// And: it lies in the depth of a surface, and `dents` says where.
+static const uint SEEN_DENTED = 64;
+
+// A Dent of shaders/relief.slang, packed.
+struct Dented
+{
+    uint which; // the texture of heights, and over that how high it is there, in 12 bits, and the level to read
+    uint at;    // where in the texture
+    float16_t4 steps;
+};
 
 // What the card keeps from frame to frame, for itself.
 struct State
@@ -317,7 +334,7 @@ struct Frame
     Bands skyPlain; // the sky's light, where there is no picture of it
     Cells cells;
     Count* counts;  // of the patches to look at, the places light is still to be found for, and what mirrors
-    Seen* later;   // those places
+    Seen* later;    // those places, and behind one for each pixel, those seen in mirrors
     Seen* shines;   // what mirrors: with the pixel each is for over its layer
     uint lampsFixed; // the lamps from there on come, go and move
     float sunFading; // by how much of itself the sun was another a few frames ago
@@ -339,6 +356,10 @@ struct Frame
     // was a frame ago
     float* depths;
     float2 jitterBefore; // as `jitter` was then
+    float* deeps;   // for each texture of heights how deep it is, as a share of how wide it lies on a surface
+    // Where in the depth of a surface light falls that `seen` has, then `shines`, then what `later` has for the latter: for
+    // each pixel, and only if it says that it is SEEN_DENTED
+    Dented* dents;
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
@@ -679,13 +700,13 @@ Gloss glossAt(Material m, Surface s, float footprint)
     gloss.reflects = float(m.gloss >> 8 & 0xff) / 255;
     gloss.metal = float(m.gloss >> 16 & 0xff) / 255;
     gloss.lifts = 1;
-    if ((m.maps & m.maps2) == 0xffffffff)
+    if ((m.maps.both & m.maps2.both) == 0xffffffff)
         return gloss;
     float4 even = float4((gloss.metal + 0.125) / 1.25, 32.0 / 63, 0, gloss.rough);
-    float4 says = stuffAt(m, m.maps, m.maps2, s, footprint, even);
+    float4 says = stuffAt(m, m.maps.both, m.maps2.both, s, footprint, even);
     float share = comesIn(m);
     if (share < 1)
-        says = lerp(stuffAt(m, m.mapsBefore, m.mapsBefore2, s, footprint, even), says, share);
+        says = lerp(stuffAt(m, m.mapsBefore.both, m.mapsBefore2.both, s, footprint, even), says, share);
     gloss.rough = says.a;
     gloss.metal = saturate(says.r * 1.25 - 0.125);
     gloss.lifts = says.g * (63.0 / 32);
@@ -709,12 +730,12 @@ float2 leanAt(Material m, uint maps, uint maps2, Surface s, float footprint)
 void bend(Material m, uint instance, uint part, uint triangle, float3x4 toWorld, float3 along, float footprint,
     inout Surface s)
 {
-    if ((m.maps & m.maps2 & 0xffff) == NO_MAP)
+    if ((m.maps.both & m.maps2.both & 0xffff) == NO_MAP)
         return;
-    float2 lean = leanAt(m, m.maps, m.maps2, s, footprint);
+    float2 lean = leanAt(m, m.maps.both, m.maps2.both, s, footprint);
     float share = comesIn(m);
     if (share < 1)
-        lean = lerp(leanAt(m, m.mapsBefore, m.mapsBefore2, s, footprint), lean, share);
+        lean = lerp(leanAt(m, m.mapsBefore.both, m.mapsBefore2.both, s, footprint), lean, share);
     // Which ways the texture runs there
     Instance* placed = frame->instances + instance;
     uint* index = placed.indices + placed.parts[part].firstIndex + triangle * 3;

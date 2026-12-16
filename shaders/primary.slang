@@ -4,6 +4,7 @@ import spectral;
 import random;
 import surface;
 import rays;
+import relief;
 
 // What a pixel shows most of. What is seen in a mirror is where it seems to be, behind the mirror.
 struct Guide
@@ -43,6 +44,7 @@ struct Turn
 // registers on the way, and the fewer it needs the more rays go at once: so what can be packed or found again is.
 struct Sight
 {
+    uint number; // of the pixel
     float3 from;
     float3 along;
     float spread;
@@ -96,7 +98,7 @@ struct Sight
     // A surface that gives back this much of the light that falls on it evenly, and `mirrors` as from many tiny mirrors,
     // of which metal makes as much of each wavelength as `sheen` says
     [mutating]
-    void offer(Seen here, float3 color, float mirrors, Bands sheen, float share)
+    void offer(Seen here, Dent dent, float3 color, float mirrors, Bands sheen, float share)
     {
         if (frame->view != VIEW_COLOR)
         {
@@ -109,6 +111,8 @@ struct Sight
         if (weight > 0 && random.next() * weights < weight)
         {
             lit = here;
+            if (dent.any())
+                frame->dents[number] = dent.pack();
             this.share = part * (1 / weight);
             shareClear = mirrors > 0 ? clear * sheen * (share / weight) : Bands(0);
         }
@@ -116,13 +120,15 @@ struct Sight
 
     // A surface that mirrors by itself, so much of evenly bright surroundings
     [mutating]
-    void mirror(Seen here, float mirrors, Bands sheen, float rough)
+    void mirror(Seen here, Dent dent, float mirrors, Bands sheen, float rough)
     {
         float weight = clear.brightness() * mirrors;
         shineWeights += weight;
         if (weight > 0 && random.next() * shineWeights < weight)
         {
             shine = here;
+            if (dent.any())
+                frame->dents[frame->size.x * frame->size.y + number] = dent.pack();
             shineClear = clear * sheen * (1 / weight);
         }
         if (weight > luminance(shineMost))
@@ -138,7 +144,7 @@ struct Sight
     void fade(float length)
     {
         float gone = 1 - exp2(-length / half);
-        offer(water, within, 0, Bands(1), gone);
+        offer(water, Dent.none(), within, 0, Bands(1), gone);
         clear = clear * (1 - gone);
     }
 
@@ -196,7 +202,7 @@ struct Sight
                     here.gloss = gloss.pack();
                     float mirrors = givenBack(gloss, upright);
                     see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors);
-                    mirror(here, mirrors, Bands(1), gloss.rough);
+                    mirror(here, Dent.none(), mirrors, Bands(1), gloss.rough);
                     here.gloss = 0;
                 }
                 water = here;
@@ -216,6 +222,19 @@ struct Sight
                 fade(hit.distance - since);
             since = hit.distance;
             float wide = footprint(s, along, hit.distance, spread);
+            Dent dent;
+            if (!hit.sink(m, from, along, spread, wide, layer | own, 32, dent))
+            {
+                nearest = hit.distance * 1.000001 + 1e-4;
+                plane = {};
+                continue;
+            }
+            if (dent.any())
+            {
+                s = hit.surface;
+                here.place = reached(from, along, hit.distance) + s.flat * dent.under;
+                here.layer |= SEEN_DENTED;
+            }
             Shown shown = shownAt(m, s, wide);
             hit.bend(m, along, wide);
             s.normal = hit.surface.normal;
@@ -289,12 +308,12 @@ struct Sight
                 see(hit, shown.color, mirrors, sheen, gloss.rough, mirrors + (1 - mirrors) * a);
             if (mirrors > 0 && gloss.rough < POLISHED && frame->view == VIEW_COLOR)
             {
-                mirror(here, mirrors, sheen, gloss.rough);
+                mirror(here, dent, mirrors, sheen, gloss.rough);
                 here.gloss = 0;
                 mirrors = 0;
             }
             if (any(shown.color > 0) || mirrors > 0)
-                offer(here, shown.color, mirrors, sheen, amount);
+                offer(here, dent, shown.color, mirrors, sheen, amount);
             if (add)
                 continue;
             if (a >= 1)
@@ -335,6 +354,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 along = normalize(eye.forward + at.x * eye.right - at.y * eye.up);
 
     Sight sight = {};
+    sight.number = pixel.y * frame->size.x + pixel.x;
     sight.from = eye.position;
     sight.along = along;
     sight.spread = frame->spread;
@@ -351,7 +371,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (sight.onScreen > 0)
         sight.found = sight.found + sight.flamed * frame->flaming(sight.onScreen);
     light[pixel] = float4(exposed(sight.found), 1);
-    uint number = pixel.y * frame->size.x + pixel.x;
+    uint number = sight.number;
     sight.lit.color = pack(sight.share * sight.weights, sight.random.next());
     sight.lit.clear = pack(sight.shareClear * sight.weights, sight.random.next());
     frame->seen[number] = sight.lit;

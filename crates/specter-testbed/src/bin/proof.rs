@@ -9,6 +9,8 @@
 //! - A sealed room under the open sky at noon: nothing at all gets in.
 //! - Surfaces that lie in one plane: the smallest is seen over the rest, everywhere, and through it the next larger.
 //! - Sheets that only add light, two in one plane and one across: all of them are seen, and no ray goes round for ever.
+//! - What has depth only as a picture of heights: as the same built of triangles (`proof depth` for that alone;
+//!   `SPECTER_PICTURES=folder` keeps the pictures).
 //! - Rooms that shine, mirror and have panes in them: as the slow way shows them.
 
 use specter_core::levels::{GAME_WHITE, Levels};
@@ -367,11 +369,328 @@ fn mean(pixels: impl Iterator<Item = [f32; 3]>) -> [f32; 3] {
     sum.map(|sum| (sum / count) as f32)
 }
 
+/// How many places the heights of [`slab`] have along each side of what repeats, and how many times it does.
+const PLACES: usize = 128;
+const TIMES: usize = 2;
+/// How long a side of what repeats is, how deep it goes, and how high its top is.
+const REPEATS: f32 = 50.0;
+const DEEP: f32 = 1.6;
+/// How many triangles stand for a place.
+const FINE: usize = 3;
+const TOP: f32 = -90.0;
+
+/// Bricks with sunken mortar, and soft hills: from 0 at the deepest to 1, by the place among all that repeats.
+fn bricks(x: usize, y: usize) -> f32 {
+    let row = y / 32;
+    let (x, y) = ((x + row % 2 * 32) % 64, y % 32);
+    let edge = [x, 63 - x, y, 31 - y].into_iter().min().unwrap_or(0) as f32;
+    ((edge - 1.0) / 3.0).clamp(0.0, 1.0)
+}
+fn mounds(x: usize, y: usize) -> f32 {
+    let turn = |at: usize, times: f32| (at as f32 * times / 128.0 * std::f32::consts::TAU).cos();
+    0.5 + 0.2 * turn(x, 3.0) + 0.2 * turn(y, 2.0) + 0.1 * turn(x + 2 * y, 4.0)
+}
+
+/// A slab on the floor of a room that shines. Its top has depth: as a picture of heights, or `built` of triangles.
+fn slab(high: fn(usize, usize) -> f32, gloss: Gloss, built: bool) -> Scene {
+    let mut scene = hall(Gloss::MATT, [0.5; 3], [0.35, 0.1, 0.5, 0.2, 0.3].map(|light| [light; 3]));
+    let all = || (0..PLACES * PLACES).map(|at| high(at % PLACES, at / PLACES));
+    let picture = |name: &str, color, value: &dyn Fn(f32) -> [u8; 4]| Texture {
+        name: name.into(),
+        width: PLACES as u32,
+        height: PLACES as u32,
+        pixels: Pixels::Rgba8,
+        color,
+        mips: Arc::new(vec![all().flat_map(value).collect()]),
+    };
+    let byte = |part: f32| (part * 255.0).round() as u8;
+    let base = scene.textures.len() as u32;
+    scene.textures.push(picture("colors", true, &|high| {
+        [byte(0.4 + 0.4 * high), byte(0.4 + 0.2 * high), byte(0.4 + 0.1 * high), 255]
+    }));
+    scene.textures.push(picture("heights", false, &|high| [byte(high); 4]));
+    let heights = Heights { texture: base + 1, deep: DEEP / REPEATS };
+    let side = Material { tint: [1.0; 3], gloss, ..scene.materials[0].clone() };
+    let top = Material { base: Some(base), heights: [Some(heights), None], ..side.clone() };
+    let plain = Material { heights: [None; 2], ..top.clone() };
+
+    let long = TIMES * PLACES;
+    let half = REPEATS * TIMES as f32 / 2.0;
+    // (each from the middle of one place to that of the next)
+    let steps = || {
+        let last = long * FINE + FINE;
+        (0..=last)
+            .filter(move |at| *at > FINE / 2 && *at < last - FINE / 2)
+            .map(move |at| (at as f32 / FINE as f32 - 0.5).clamp(0.0, long as f32) / PLACES as f32)
+    };
+    // (as it is read between the middles of four)
+    let height = |u: f32, v: f32| {
+        let part = |at: f32| {
+            let at = at * PLACES as f32 - 0.5;
+            (at.floor() as i32, at - at.floor())
+        };
+        let ((x, a), (y, b)) = (part(u), part(v));
+        let one = |x: i32, y: i32| {
+            let [x, y] = [x, y].map(|at| at.rem_euclid(PLACES as i32) as usize);
+            high(x, y)
+        };
+        (one(x, y) * (1.0 - a) + one(x + 1, y) * a) * (1.0 - b)
+            + (one(x, y + 1) * (1.0 - a) + one(x + 1, y + 1) * a) * b
+    };
+    let mut mesh = Mesh { name: "slab".into(), ..Mesh::default() };
+    let vertex = |u: f32, v: f32, high: f32, normal: [f32; 3]| Vertex {
+        position: [u * REPEATS - half, v * REPEATS - half, TOP - (1.0 - high) * DEEP],
+        normal,
+        uv: [u, v],
+        second: 0.0,
+    };
+    let grid = |mesh: &mut Mesh, wide: u32, high: u32, turned: bool| {
+        let base = mesh.vertices.len() as u32 - wide * high;
+        for (y, x) in (0..high - 1).flat_map(|y| (0..wide - 1).map(move |x| (y, x))) {
+            let at = base + y * wide + x;
+            let [a, b, c, d] = [at, at + 1, at + wide + 1, at + wide];
+            mesh.indices.extend(if turned { [a, c, b, a, d, c] } else { [a, b, c, a, c, d] });
+        }
+    };
+    let times = TIMES as f32;
+    if built {
+        let one = 1.0 / PLACES as f32;
+        for (v, u) in steps().flat_map(|v| steps().map(move |u| (v, u))) {
+            let lean = |a: f32, b: f32| (a - b) * DEEP / (2.0 * one * REPEATS);
+            let x = lean(height(u - one, v), height(u + one, v));
+            let y = lean(height(u, v - one), height(u, v + one));
+            let size = (x * x + y * y + 1.0).sqrt();
+            mesh.vertices.push(vertex(u, v, height(u, v), [x / size, y / size, 1.0 / size]));
+        }
+        let wide = steps().count() as u32;
+        grid(&mut mesh, wide, wide, false);
+    } else {
+        for (v, u) in [(0.0, 0.0), (0.0, times), (times, 0.0), (times, times)] {
+            mesh.vertices.push(vertex(u, v, 1.0, [0.0, 0.0, 1.0]));
+        }
+        grid(&mut mesh, 2, 2, false);
+    }
+    let tops = mesh.indices.len() as u32;
+    for (side, normal) in [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]
+        .into_iter()
+        .enumerate()
+    {
+        let place = |along: f32| match side {
+            0 => (along, 0.0),
+            1 => (times, along),
+            2 => (times - along, times),
+            _ => (0.0, times - along),
+        };
+        let profile: Vec<f32> = if built { steps().collect() } else { vec![0.0, times] };
+        for low in [true, false] {
+            for &along in &profile {
+                let (u, v) = place(along);
+                let high = match low {
+                    true => 1.0 - (TOP + HALF) / DEEP,
+                    false if built => height(u, v),
+                    false => 1.0,
+                };
+                mesh.vertices.push(vertex(u, v, high, normal));
+            }
+        }
+        grid(&mut mesh, profile.len() as u32, 2, false);
+    }
+    let first = scene.materials.len() as u32;
+    let all = mesh.indices.len() as u32;
+    mesh.parts = vec![
+        Part { material: first + u32::from(built), first_index: 0, indices: tops },
+        Part { material: first + 2, first_index: tops, indices: all - tops },
+    ];
+    scene.materials.extend([top, plain, side]);
+    scene.meshes.push(mesh);
+    scene.instances.push(Instance { mesh: 1, transform: IN_PLACE, layer: Layer::World });
+    scene.lamps =
+        vec![Lamp { position: [35.0, -30.0, TOP + 25.0], radius: 1.0, ..lamp(0.0, 1500.0) }];
+    scene
+}
+
+/// Where to look at [`slab`] from: at its middle from above, at a slant, nearly along it, and over its far edge.
+const LOOKS: [(&str, [f32; 3], [f32; 3], f32); 4] = [
+    ("from above", [3.0, 2.0, TOP + 40.0], [4.0, 3.0, TOP], 0.25),
+    ("at a slant", [-30.0, -20.0, TOP + 30.0], [4.0, 3.0, TOP], 0.2),
+    ("nearly along it", [-45.0, -20.0, TOP + 9.0], [0.0, 3.0, TOP], 0.12),
+    ("over its edge", [-10.0, 5.0, TOP + 5.0], [50.0, 0.0, TOP], 0.1),
+];
+
+fn look([from, to]: [[f32; 3]; 2], tangent: f32) -> Camera {
+    let unit = |way: [f32; 3]| {
+        let size = way.iter().map(|part| part * part).sum::<f32>().sqrt();
+        way.map(|part| part / size)
+    };
+    let forward = unit(std::array::from_fn(|i| to[i] - from[i]));
+    let right = unit([forward[1], -forward[0], 0.0]);
+    let up = [
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+    ];
+    Camera { position: from, forward, right, up, tangent: [tangent * 16.0 / 9.0, tangent] }
+}
+
+/// How far off a picture is from the right one: as a whole, and for each part of 8 by 8 pixels, if it may lie anywhere
+/// within a pixel of where it should, the mean and what 1 in 100 of them are over.
+fn apart(found: &[[f32; 3]], right: &[[f32; 3]]) -> [f32; 3] {
+    let (wide, high) = (WIDTH as i32, HEIGHT as i32);
+    let part =
+        |pixels: &[[f32; 3]], x: i32, y: i32| {
+            let spots = (0..8).flat_map(|b| (0..8).map(move |a| (x + a, y + b)));
+            mean(spots.map(|(x, y)| {
+                pixels[(y.clamp(0, high - 1) * wide + x.clamp(0, wide - 1)) as usize]
+            }))[1]
+        };
+    let mut off: Vec<f32> = (0..high / 8)
+        .flat_map(|y| (0..wide / 8).map(move |x| (x * 8, y * 8)))
+        .map(|(x, y)| {
+            let it = part(found, x, y);
+            let near = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (a, b)));
+            let near: Vec<f32> = near.map(|(a, b)| part(right, x + a, y + b)).collect();
+            let (least, most) =
+                near.iter().fold((f32::MAX, 0.0f32), |(a, b), &one| (a.min(one), b.max(one)));
+            (least - it).max(it - most).max(0.0) / least.max(0.01)
+        })
+        .collect();
+    off.sort_by(f32::total_cmp);
+    let [found, right] = [found, right].map(|all| mean(all.iter().copied())[1]);
+    [found / right, mean(off.iter().map(|&off| [off; 3]))[0], off[off.len() * 99 / 100]]
+}
+
+/// A black ball of many small triangles, with depth, in a white room.
+fn ball() -> Scene {
+    const ROUND: u32 = 48;
+    const RISES: u32 = 24;
+    let mut scene = hall(Gloss::MATT, [1.0; 3], [[1.0; 3]; 5]);
+    let heights = Texture {
+        name: "heights".into(),
+        width: PLACES as u32,
+        height: PLACES as u32,
+        pixels: Pixels::Rgba8,
+        color: false,
+        mips: Arc::new(vec![
+            (0..PLACES * PLACES)
+                .flat_map(|at| [(bricks(at % PLACES, at / PLACES) * 255.0).round() as u8; 4])
+                .collect(),
+        ]),
+    };
+    let heights_of = Heights { texture: scene.textures.len() as u32, deep: 0.1 };
+    scene.textures.push(heights);
+    let black = Material {
+        tint: [0.0; 3],
+        heights: [Some(heights_of), None],
+        ..scene.materials[0].clone()
+    };
+    let mut mesh = Mesh { name: "ball".into(), ..Mesh::default() };
+    for (rise, round) in (0..=RISES).flat_map(|rise| (0..=ROUND).map(move |round| (rise, round))) {
+        let [round, rise] = [round as f32 / ROUND as f32, rise as f32 / RISES as f32];
+        let (up, out) = (rise * std::f32::consts::PI).sin_cos();
+        let (y, x) = (round * std::f32::consts::TAU).sin_cos();
+        let normal = [x * up, y * up, -out];
+        let position = normal.map(|part| part * BALL);
+        let uv = [round * 4.0, rise * 2.0];
+        mesh.vertices.push(Vertex { position, normal, uv, second: 0.0 });
+    }
+    for (rise, round) in (0..RISES).flat_map(|rise| (0..ROUND).map(move |round| (rise, round))) {
+        let at = rise * (ROUND + 1) + round;
+        let [a, b, c, d] = [at, at + 1, at + ROUND + 2, at + ROUND + 1];
+        mesh.indices.extend([a, b, c, a, c, d]);
+    }
+    let indices = mesh.indices.len() as u32;
+    let material = scene.materials.len() as u32;
+    mesh.parts = vec![Part { material, first_index: 0, indices }];
+    scene.materials.push(black);
+    scene.meshes.push(mesh);
+    scene.instances.push(Instance { mesh: 1, transform: IN_PLACE, layer: Layer::World });
+    scene
+}
+
+/// Half as wide as [`ball`].
+const BALL: f32 = 30.0;
+
+/// Says whether something is as it should be, and by how much it may be off.
+type Say<'a> = &'a mut dyn FnMut(&str, [f32; 3], [f32; 3], f32);
+
+fn save(path: &std::path::Path, pixels: &[[f32; 3]]) -> Result<(), Box<dyn std::error::Error>> {
+    let curve = |light: f32| (light.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+    let bytes = pixels.iter().flat_map(|all| [curve(all[0]), curve(all[1]), curve(all[2]), 255]);
+    specter_testbed::save_png(path, WIDTH, HEIGHT, &bytes.collect::<Vec<u8>>())
+}
+
+/// What has depth looks as if it was built of triangles.
+fn depths(
+    fast: &mut Renderer,
+    slow: &mut Renderer,
+    say: Say,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pictures = std::env::var_os("SPECTER_PICTURES").map(std::path::PathBuf::from);
+    // Nothing is seen through a ball, wherever its triangles meet, but for a little less of it at its rim
+    let camera = look([[-80.0, 20.0, 30.0], [0.0; 3]], 0.45);
+    let scene = ball();
+    for (way, renderer) in [("the slow way", &mut *slow), ("live", &mut *fast)] {
+        let seen = light(renderer, &scene, camera)?;
+        if let Some(folder) = &pictures {
+            save(&folder.join(format!("ball_{way}.png").replace(' ', "_")), &seen)?;
+        }
+        let away = camera.position.iter().map(|part| part * part).sum::<f32>().sqrt();
+        let wide = (BALL / away).asin().tan() / camera.tangent[1] * HEIGHT as f32 / 2.0;
+        let inside = seen.iter().enumerate().filter(|(at, _)| {
+            let (x, y) = ((at % WIDTH as usize) as f32, (at / WIDTH as usize) as f32);
+            let [x, y] = [x + 0.5 - WIDTH as f32 / 2.0, y + 0.5 - HEIGHT as f32 / 2.0];
+            x.hypot(y) < 0.97 * wide
+        });
+        let through = inside.filter(|(_, pixel)| pixel[1] > 0.0).count();
+        say(
+            &format!("a ball with depth, {way}, seen through: {through}"),
+            [through as f32; 3],
+            [0.0; 3],
+            0.0,
+        );
+    }
+    let smooth = Gloss { reflects: 0.3, rough: 0.35, ..Gloss::MATT };
+    for (name, high, gloss) in [
+        ("bricks", bricks as fn(usize, usize) -> f32, Gloss::MATT),
+        ("mounds", mounds, Gloss::MATT),
+        ("smooth bricks", bricks, smooth),
+    ] {
+        for (from, position, towards, tangent) in LOOKS {
+            let camera = look([position, towards], tangent);
+            let right = light(slow, &slab(high, gloss, true), camera)?;
+            let carved = light(slow, &slab(high, gloss, false), camera)?;
+            let live = light(fast, &slab(high, gloss, false), camera)?;
+            // (what patches remember of the sides of bricks is as if those were flat, which shows a little if they mirror)
+            let within = if gloss.reflects > 0.0 { 0.02 } else { 0.01 };
+            for (way, found, within) in [("the slow way", &carved, 0.01), ("live", &live, within)] {
+                let [whole, parts, worst] = apart(found, &right);
+                say(&format!("{name} {from}, {way}"), [whole; 3], [1.0; 3], within);
+                println!(
+                    "      parts {:.1}% off, 1 in 100 over {:.1}%",
+                    parts * 100.0,
+                    worst * 100.0
+                );
+            }
+            if let Some(folder) = &pictures {
+                let name = format!("{name} {from}").replace(' ', "_");
+                for (kind, pixels) in [("built", &right), ("slow", &carved), ("live", &live)] {
+                    save(&folder.join(format!("{name}_{kind}.png")), pixels)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = Options::from_env();
     options.model = None;
     options.levels = Levels::Game;
     let mut renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, options)?;
+    let mut slow = Renderer::new(
+        Gpu::new(specter_testbed::device()?)?,
+        Options { light: Light::Truth, ..options },
+    )?;
     let ahead = Camera {
         position: [-50.0, 10.0, 0.0],
         forward: [1.0, 0.0, 0.0],
@@ -388,6 +707,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{} {what}: {found:.4?}, to be {right:.4?}", if good { "ok   " } else { "WRONG" });
     };
 
+    if std::env::args().nth(1).is_some_and(|only| only == "depth") {
+        return depths(&mut renderer, &mut slow, &mut say);
+    }
     // With white all that comes back is what went in, so nothing is lost but to what shines: a part of 1 over the same
     // (the less shines, the more often all the rest goes round, and with it what the table of surfaces is off by)
     for (shines, within) in [(128, 0.01), (26, 0.02)] {
@@ -513,10 +835,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     say("sheets that cross where two lie in one plane", found, right, 0.02);
 
     // Whatever mirrors, beside the slow way
-    let mut slow = Renderer::new(
-        Gpu::new(specter_testbed::device()?)?,
-        Options { light: Light::Truth, ..options },
-    )?;
     // (of light that comes over another surface, only for what is straight from a lamp is it known which way it goes on)
     for (what, reflects, rough, within) in [
         ("dull room", 0.04, 0.85, 0.02),
@@ -542,6 +860,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let worst = off.max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
         println!("      its worst part is {:+.1}% off", worst * 100.0);
     }
+
+    depths(&mut renderer, &mut slow, &mut say)?;
 
     // Of very many lamps just one shines here, the last: every patch has to find it, and soon
     let mut many = room([128; 3], 0, 1);

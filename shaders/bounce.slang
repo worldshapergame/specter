@@ -5,6 +5,7 @@ import random;
 import surface;
 import rays;
 import cells;
+import relief;
 
 // What is less than such a part of the light on a patch, or less bright, white being 1, is mostly left out, and counts
 // for more when it is not
@@ -41,6 +42,18 @@ void main(uint3 id : SV_DispatchThreadID)
     float likely = (1 - glance) * upright / PI + (glance > 0 ? glance * skin.chance(along) : 0);
     Way way = Way.on(lit, above(along, lit.flat));
     way.carried = (even + clear * skin.mirrors(along, 0)) * (upright / max(likely, 1e-9));
+    if ((seen.layer & SEEN_DENTED) != 0
+        && random.next() >= Dent.unpack(frame->dents[number]).lets(along, lit.flat))
+    {
+        // It comes from what stands beside it on the same surface, which gets about as much light, and gives as much back
+        if (cell == NONE || (frame->cells.gists[cell].flags & GIST_READY) == 0)
+            return;
+        // (a half of all light comes flatter than by this much)
+        Bands back = even * PI + clear * givenBack(gloss, 0.7);
+        back = Bands(min(back.low, 0.95), min(back.high, 0.95));
+        light[pixel].rgb += exposed(way.carried * back * frame->cells.gists[cell].all * (1 / PI));
+        return;
+    }
     Lit there;
     if (way.next(NoGlints(), random, there, even, clear, gloss))
     {

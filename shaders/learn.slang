@@ -5,6 +5,7 @@ import random;
 import surface;
 import rays;
 import cells;
+import relief;
 
 // And for what comes from lamps that move, so many
 static const float SHORT = 8;
@@ -43,6 +44,7 @@ void main(uint3 id : SV_DispatchThreadID)
     lit.flat = unpackDirection(spot.flat);
     lit.normal = unpackDirection(spot.normal);
     lit.far = spot.far != 0;
+    lit.dent = Dent.none();
 
     // Is there a wall between this spot and the ones before? Then the patch speaks for the side it knew first.
     float size = cellSize(lit.place);
@@ -192,6 +194,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Gloss gloss;
     if (way.next(NoGlints(), random, there, even, clear, gloss))
     {
+        there.dent = Dent.none();
         given = giving(there, -way.along, gloss, even, clear * PI, distance(there.place, lit.place), false, false, 0,
             random);
         rest = rest + given.all + given.moving * -1;

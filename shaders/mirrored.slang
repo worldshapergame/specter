@@ -1,0 +1,28 @@
+// The light on what is seen in mirrors, so clearly that it has to be as right as if it was seen straight: with what depth
+// it has, and no edges between patches.
+import scene;
+import spectral;
+import random;
+import rays;
+import cells;
+import relief;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= frame->counts[3].items)
+        return;
+    uint pixels = frame->size.x * frame->size.y;
+    Seen later = frame->later[pixels + id.x];
+    uint number = later.layer >> 8;
+    uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
+    Random random = Random(pixel, frame->number, 8);
+    Lit lit = litAt(later.place, later.flat, later.normal, later.layer);
+    if ((later.layer & SEEN_DENTED) != 0)
+        lit.dent = Dent.unpack(frame->dents[2 * pixels + number]);
+    float away = distance(lit.place, frame->seen[number].place);
+    Given given = giving(lit, unpackDirection(later.view), Gloss.unpack(later.gloss), unpackBands(later.color),
+        unpackBands(later.clear), away, true, false, 0, random);
+    light[pixel].rgb += exposed(given.all);
+}

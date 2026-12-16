@@ -2,7 +2,7 @@
 //! thread of its own while frames are drawn.
 
 use crate::geometry::{self, Geometry, PartMaterial, Placed};
-use crate::gpu::{Buffer, Gpu, Held, Image, Work};
+use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
 use crate::learned::{Net, Thought};
 use crate::light::{self, Lights};
 use crate::matter::{self, Matter, Named, Sources, Want, Worn};
@@ -51,23 +51,28 @@ pub struct GpuMaterial {
     since: f32,
 }
 
-/// The numbers of two pictures of a surface in the list of textures: which way it leans, and what it is like.
-#[repr(transparent)]
+/// The numbers of the pictures of a surface in the list of textures: which way it leans and what it is like, in one, and
+/// how high it is.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
-pub struct Maps(u32);
+pub struct Maps {
+    both: u32,
+    heights: u32,
+}
 
 impl Maps {
     /// The last number in the list is never one of a map.
     const NO_MAP: u32 = 0xffff;
-    pub const NONE: Maps = Maps(u32::MAX);
+    pub const NONE: Maps = Maps { both: u32::MAX, heights: Self::NO_MAP };
 
-    pub fn new(bumps: Option<u32>, stuff: Option<u32>) -> Self {
+    fn new(bumps: Option<u32>, stuff: Option<u32>, heights: Option<u32>) -> Self {
         let number = |one: Option<u32>| one.unwrap_or(Self::NO_MAP) & 0xffff;
-        Maps(number(bumps) | number(stuff) << 16)
+        Maps { both: number(bumps) | number(stuff) << 16, heights: number(heights) }
     }
 
     fn has(self, number: u32) -> bool {
-        number != Self::NO_MAP && (self.0 & 0xffff == number || self.0 >> 16 == number)
+        let all = [self.both & 0xffff, self.both >> 16, self.heights];
+        number != Self::NO_MAP && all.contains(&number)
     }
 }
 
@@ -302,6 +307,9 @@ impl Numbers {
     }
 }
 
+/// What `Store::deeps` has for each.
+const DEEP: u64 = 4;
+
 /// How many materials there is room for.
 const MATERIALS: u32 = 131_072;
 
@@ -339,6 +347,8 @@ pub struct Store {
     pub(crate) texture_layout: vk::DescriptorSetLayout,
     pub(crate) texture_set: vk::DescriptorSet,
     pub(crate) materials_address: u64,
+    /// For each number in the list of textures, if that is a picture of heights, how deep it is.
+    pub(crate) deeps: Buffer,
     pool: vk::DescriptorPool,
     lists: Mutex<Lists>,
     /// What lamps throw, each with its number in the list of textures; none: it cannot be used.
@@ -444,6 +454,12 @@ impl Store {
                 MemoryLocation::CpuToGpu,
             )?;
             let materials_address = material_buffer.address;
+            let deeps = gpu.buffer(
+                "deeps",
+                u64::from(textures::MOST) * DEEP,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?;
             let lists = Mutex::new(Lists {
                 textures: Numbers::new(STILL_TEXTURES),
                 materials: Numbers::new(STILL_MATERIALS),
@@ -462,6 +478,7 @@ impl Store {
                 texture_layout,
                 texture_set,
                 materials_address,
+                deeps,
                 pool,
                 lists,
                 pictures: Mutex::default(),
@@ -541,13 +558,13 @@ impl Store {
         };
         let first = material as usize * size_of::<GpuMaterial>();
         for (at, value) in [
-            (offset_of!(GpuMaterial, maps_before), before[0].0),
-            (offset_of!(GpuMaterial, maps2_before), before[1].0),
-            (offset_of!(GpuMaterial, since), since.to_bits()),
-            (offset_of!(GpuMaterial, maps), now[0].0),
-            (offset_of!(GpuMaterial, maps2), now[1].0),
+            (offset_of!(GpuMaterial, maps_before), bytemuck::bytes_of(&before[0])),
+            (offset_of!(GpuMaterial, maps2_before), bytemuck::bytes_of(&before[1])),
+            (offset_of!(GpuMaterial, since), bytemuck::bytes_of(&since)),
+            (offset_of!(GpuMaterial, maps), bytemuck::bytes_of(&now[0])),
+            (offset_of!(GpuMaterial, maps2), bytemuck::bytes_of(&now[1])),
         ] {
-            list[first + at..first + at + 4].copy_from_slice(&value.to_le_bytes());
+            list[first + at..][..value.len()].copy_from_slice(value);
         }
         Ok(())
     }
@@ -559,7 +576,13 @@ impl Store {
         from: &Sources,
         thought: Option<&Thought>,
     ) -> Result<(Maps, Named)> {
-        let made = self.matter.make(work, self.texture_set, from, thought)?;
+        let last = thought.is_some() || from.color.is_none() || self.net.is_none();
+        let made = self.matter.make(work, self.texture_set, from, thought, last)?;
+        self.name_maps(work, made)
+    }
+
+    /// Gives what was made its numbers.
+    fn name_maps(&self, work: &mut Work, made: matter::Made) -> Result<(Maps, Named)> {
         let mut images = Vec::new();
         let mut name = |image: Image| match self.name_texture(&image) {
             Ok(number) => {
@@ -573,7 +596,20 @@ impl Store {
             }
         };
         let bumps = made.bumps.and_then(&mut name);
-        Ok((Maps::new(bumps, name(made.stuff)), images))
+        let stuff = name(made.stuff);
+        let heights = made.heights.and_then(|(image, deep)| Some((name(image)?, deep)));
+        if let Some((number, (from, at))) = heights {
+            let copy = vk::BufferCopy::default()
+                .src_offset(at)
+                .dst_offset(u64::from(number) * DEEP)
+                .size(DEEP);
+            // SAFETY: what is copied was written before the last barrier, and no frame uses this number yet.
+            unsafe {
+                work.gpu.device.cmd_copy_buffer(work.commands, from, self.deeps.raw, &[copy])
+            };
+            gpu::full_barrier(&work.gpu.device, work.commands);
+        }
+        Ok((Maps::new(bumps, stuff, heights.map(|(number, _)| number)), images))
     }
 
     /// The number in the list of textures of one in a frame's own part.
@@ -830,17 +866,15 @@ impl Store {
             let (now, later) = rest.split_at(full.unwrap_or(rest.len()));
             rest = later;
             let both = self.gpu.once(|work| {
-                let make = |one| self.matter.make(work, self.texture_set, one, None);
+                let make = |one| self.make_one(work, one, None);
                 Ok(now.iter().map(make).collect::<Vec<_>>())
             })?;
             for (from, both) in now.iter().zip(both) {
-                let maps = both.and_then(|both| {
-                    let stuff = self.give(still, both.stuff);
-                    let bumps = both.bumps.map(|image| self.give(still, image)).transpose();
-                    Ok(Maps::new(bumps?, Some(stuff?)))
-                });
-                match maps {
-                    Ok(maps) => drop(made.insert(*from, maps)),
+                match both {
+                    Ok((maps, images)) => {
+                        still.textures.extend(images);
+                        made.insert(*from, maps);
+                    }
                     Err(error) => say!("a surface stays even: {error}"),
                 }
             }
@@ -868,12 +902,17 @@ fn sources(scene: &Scene, places: &[i32], material: &Material, which: usize) -> 
         .and_then(|polish| polish.mask)
         .filter(|_| powers.is_some() || matter::tells_apart(material.gloss.rough, polished))
         .and_then(|(texture, says)| named(texture).map(|(number, size)| ((number, says), size)));
+    let heights = material.heights[which].and_then(|heights| {
+        named(heights.texture).map(|(number, size)| ((number, heights.deep.to_bits()), size))
+    });
     let sizes = [leans.map(|of| of.1), mask.map(|of| of.1), powers.map(|of| of.1)];
+    let sizes = sizes.into_iter().chain([heights.map(|of| of.1)]);
     let from = Sources {
         leans: leans.map(|of| of.0),
         mask: mask.map(|of| of.0),
         powers: powers.map(|of| of.0),
-        ..Sources::new(sizes.into_iter().flatten(), &material.gloss, polished)
+        heights: heights.map(|of| of.0),
+        ..Sources::new(sizes.flatten(), &material.gloss, polished)
     };
     let solid = matches!(material.blend, Blend::None | Blend::Cutout(_));
     let lit = material.glow != Glow::Whole && !material.opening && material.medium.is_none();
@@ -1032,5 +1071,6 @@ impl Drop for Store {
         if let Ok(lists) = self.lists.get_mut() {
             self.gpu.free(std::mem::take(&mut lists.material_buffer));
         }
+        self.gpu.free(std::mem::take(&mut self.deeps));
     }
 }

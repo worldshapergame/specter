@@ -5,6 +5,7 @@ import random;
 import surface;
 import rays;
 import cells;
+import relief;
 
 // What is less bright than this in a pixel, white being 1, is mostly left out, and counts for more when it is not
 static const float FAINT = 0.02;
@@ -30,6 +31,8 @@ struct KnownGlints : Glints
     }
 
     static bool sharp() { return true; }
+
+    static uint places() { return 16; }
 };
 
 [shader("compute")]
@@ -43,6 +46,9 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
     Random random = Random(pixel, frame->number, 7);
     Lit lit = litAt(seen);
+    uint dents = number + frame->size.x * frame->size.y;
+    if ((seen.layer & SEEN_DENTED) != 0)
+        lit.dent = Dent.unpack(frame->dents[dents]);
     Bands clear = unpackBands(seen.clear);
     float3 view = unpackDirection(seen.view);
     Skin skin = Skin.of(lit.normal, view, Gloss.unpack(seen.gloss), 0, clear.brightness());
@@ -65,12 +71,17 @@ void main(uint3 id : SV_DispatchThreadID)
         later.flat = packDirection(there.flat);
         later.color = pack(even * (1 / PI), random.next());
         later.normal = packDirection(there.normal);
-        later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | LATER_SHARP | number << 8;
+        later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | number << 8;
+        if (there.dent.any())
+        {
+            later.layer |= SEEN_DENTED;
+            frame->dents[dents + frame->size.x * frame->size.y] = there.dent.pack();
+        }
         later.clear = pack(clear, random.next());
         later.view = packDirection(-way.along);
         later.gloss = gloss.pack();
         if (any(later.color != 0) || gloss.reflects > 0)
-            frame->later[Count.add(frame->counts + 1)] = later;
+            frame->later[frame->size.x * frame->size.y + Count.add(frame->counts + 3)] = later;
     }
     light[pixel].rgb += exposed(found + way.found);
 

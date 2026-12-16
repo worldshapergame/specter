@@ -29,7 +29,8 @@ struct Count {
 pub const LEARN: u64 = 0;
 pub const LATER: u64 = size_of::<Count>() as u64;
 pub const SHINE: u64 = 2 * LATER;
-const COUNTS: u64 = 3;
+pub const MIRRORED: u64 = 3 * LATER;
+const COUNTS: u64 = 4;
 
 pub struct Cells {
     buffer: Buffer,

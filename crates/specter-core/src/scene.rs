@@ -151,6 +151,15 @@ pub enum Leans {
     Sides,
 }
 
+/// A picture of how high a surface is in each place. All of it lies under the triangles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Heights {
+    /// The place in [`Scene::textures`]: its red is nothing where it is deepest, and full where the triangles are.
+    pub texture: u32,
+    /// How deep that is, as a share of how wide the texture lies there.
+    pub deep: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Material {
     /// For logs only; nothing is decided by it.
@@ -161,6 +170,8 @@ pub struct Material {
     pub base2: Option<u32>,
     /// Which way each of the two leans.
     pub bumps: [Option<Bumps>; 2],
+    /// How high each of them is, if the game knows that itself.
+    pub heights: [Option<Heights>; 2],
     /// Says where the second begins sooner or later than that: as much later as its green is, over a range as wide as
     /// twice its red.
     pub mixed: Option<u32>,

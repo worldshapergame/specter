@@ -29,6 +29,8 @@ pub struct Sources<Texture = u32> {
     pub mask: Option<(Texture, Says)>,
     /// And the bits of the powers it stands for where its red is nothing and where that is full.
     pub powers: Option<(Texture, [u32; 2])>,
+    /// How high it is, and the bits of how deep that is at most.
+    pub heights: Option<(Texture, u32)>,
     /// How rough it is where the mask is dark, how rough where it is bright, and how much of it is metal: the bits.
     pub numbers: [u32; 3],
     /// Its colours, and whether they come as light: what is in none of the others is told by those.
@@ -48,6 +50,7 @@ impl<Texture> Sources<Texture> {
             leans: None,
             mask: None,
             powers: None,
+            heights: None,
             numbers: [gloss.rough, polished, gloss.metal].map(f32::to_bits),
             color: None,
             hints: [0; KINDS as usize],
@@ -64,7 +67,8 @@ impl<Texture> Sources<Texture> {
 
     /// Nothing is different from place to place.
     pub fn even(&self) -> bool {
-        self.leans.is_none() && self.mask.is_none() && self.powers.is_none()
+        let Sources { leans, mask, powers, heights, .. } = self;
+        leans.is_none() && mask.is_none() && powers.is_none() && heights.is_none()
     }
 
     /// The same with no texture, if there is none that it is made of.
@@ -88,12 +92,17 @@ pub struct Made {
     /// None: it is flat.
     pub bumps: Option<Image>,
     pub stuff: Image,
+    /// How high it is in each place, and where the buffer is and the number in it that says how deep that is.
+    pub heights: Option<(Image, (vk::Buffer, u64))>,
 }
 
 /// `Place` in shaders/matter.slang.
-const PLACE: u64 = 20;
-/// A block of 4 by 4 places.
+const PLACE: u64 = 32;
+/// A block of 4 by 4 places, and one that has only heights.
 const BLOCK: u64 = 16;
+const HIGH_BLOCK: u64 = 8;
+/// The largest picture of heights is this wide and high.
+const HIGH_MOST: u32 = 1024;
 
 /// `Job` there.
 #[repr(C)]
@@ -117,9 +126,42 @@ struct Job {
     step: u32,
     least: f32,
     most: f32,
-    unused: u32,
+    heights: i32,
     learned: u64,
     wide: [u32; 2],
+    deep: f32,
+    unused: u32,
+}
+
+/// `Job` in shaders/deepen.slang.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Deepening {
+    places: u64,
+    high: u64,
+    before: u64,
+    blocks: u64,
+    whole: u64,
+    deep: u64,
+    size: [u32; 2],
+    size_before: [u32; 2],
+    step: u32,
+    odd: u32,
+    wide: f32,
+    across: f32,
+    knows: u32,
+    given: f32,
+}
+
+/// What it does.
+mod step {
+    pub const MATCH: u32 = 0;
+    pub const START: u32 = 1;
+    pub const FIT: u32 = 2;
+    pub const HALVE: u32 = 3;
+    pub const RANGE: u32 = 4;
+    pub const PACK: u32 = 5;
+    pub const TAKE: u32 = 6;
 }
 
 /// One level of what is made: how large it is, and where its places and its blocks begin.
@@ -132,6 +174,7 @@ struct Level {
 pub struct Matter {
     layout: vk::PipelineLayout,
     kernel: Kernel,
+    deepen: Kernel,
 }
 
 impl Matter {
@@ -149,21 +192,25 @@ impl Matter {
                     .push_constant_ranges(&[constants]),
                 None,
             )?;
-            Ok(Matter { layout, kernel: Kernel::new(&gpu.device, layout, code)? })
+            let deepen = include_bytes!(concat!(env!("OUT_DIR"), "/deepen.spv"));
+            let deepen = Kernel::new(&gpu.device, layout, deepen)?;
+            Ok(Matter { layout, kernel: Kernel::new(&gpu.device, layout, code)?, deepen })
         }
     }
 
-    /// Records the making of both pictures. The textures must be ready to be read.
+    /// Records the making of all pictures, but of how high it is only if nothing better comes later: if this is the
+    /// `last` time. The textures must be ready to be read.
     pub fn make(
         &self,
         work: &mut Work,
         textures: vk::DescriptorSet,
         from: &Sources,
         learned: Option<&Thought>,
+        last: bool,
     ) -> Result<Made> {
         let gpu = work.gpu;
         let (levels, places, blocks) = levels(from.size);
-        let Some(last) = levels.last() else { return Err(Error("a picture of no size".into())) };
+        let Some(whole) = levels.last() else { return Err(Error("a picture of no size".into())) };
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let size = places * PLACE;
         let room = gpu.buffer("matter places", size, usage, MemoryLocation::GpuOnly)?;
@@ -178,7 +225,7 @@ impl Matter {
         let [rough, polished, metal] = from.numbers.map(f32::from_bits);
         let [least, most] = from.powers.map_or([0; 2], |(_, range)| range).map(f32::from_bits);
         let all = Job {
-            last: room + last.places * PLACE,
+            last: room + whole.places * PLACE,
             leans: number(from.leans.map(|(texture, _)| texture)),
             mask: number(from.mask.map(|(texture, _)| texture)),
             powers: number(from.powers.map(|(texture, _)| texture)),
@@ -189,6 +236,8 @@ impl Matter {
             rough,
             polished,
             metal,
+            heights: number(from.heights.map(|(texture, _)| texture)),
+            deep: from.heights.map_or(0.0, |(_, deep)| f32::from_bits(deep)),
             learned: learned.map_or(0, |thought| thought.room),
             wide: learned.map_or([0; 2], |thought| thought.size),
             ..Job::zeroed()
@@ -237,24 +286,127 @@ impl Matter {
             run(job, level.size.map(|side| side.div_ceil(4)));
         }
         full_barrier(device, commands);
-        let image = |name, format, first: u64| -> Result<Image> {
-            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-            let [width, height] = from.size;
-            let extent = vk::Extent2D { width, height };
-            let image = gpu.image(name, extent, format, levels.len() as u32, usage)?;
-            fill(work, &image, raw, &levels, first);
-            Ok(image)
-        };
-        let bumps = (from.leans.is_some() || learned.is_some())
-            .then(|| image("bumps", vk::Format::BC5_SNORM_BLOCK, 0))
+        let leans = from.leans.is_some() || from.heights.is_some() || learned.is_some();
+        let heights = (last && leans)
+            .then(|| self.deepen(work, &levels, room, from.heights.is_some(), &all))
             .transpose()?;
-        Ok(Made { bumps, stuff: image("stuff", vk::Format::BC3_UNORM_BLOCK, blocks)? })
+        let image = |work: &Work, name, format, first: u64| {
+            image(work, (name, format), raw, &levels, (first, BLOCK))
+        };
+        let bumps =
+            leans.then(|| image(work, "bumps", vk::Format::BC5_SNORM_BLOCK, 0)).transpose()?;
+        let stuff = image(work, "stuff", vk::Format::BC3_UNORM_BLOCK, blocks)?;
+        Ok(Made { bumps, stuff, heights })
+    }
+
+    /// Records the making of the picture of heights from what `make` found out about each place, which begins at `room`.
+    /// `known`: that has the heights.
+    fn deepen(
+        &self,
+        work: &mut Work,
+        levels: &[Level],
+        room: u64,
+        known: bool,
+        made: &Job,
+    ) -> Result<(Image, (vk::Buffer, u64))> {
+        let gpu = work.gpu;
+        let count = |level: &Level| u64::from(level.size[0]) * u64::from(level.size[1]);
+        let across = levels.first().map_or(1.0, |level| count(level) as f32).sqrt();
+        let large = |level: &&Level| level.size.into_iter().max() > Some(HIGH_MOST);
+        let levels = &levels[levels.iter().take_while(large).count()..];
+        let [first, .., last] = levels else {
+            return Err(Error("a surface too small to have a depth".into()));
+        };
+        let all = last.places + count(last) - first.places;
+        let blocks = last.blocks + 1 - first.blocks;
+        // Behind the blocks is what is found out about all of it, `Whole` in the shader, and how deep it is
+        const WHOLE: u64 = 16;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        let heights = gpu.buffer("heights", all * 4, usage, MemoryLocation::GpuOnly)?;
+        let high = heights.address;
+        work.held.buffers.push(heights);
+        let size = blocks * HIGH_BLOCK + 2 * WHOLE;
+        let packed = gpu.buffer("height blocks", size, usage, MemoryLocation::GpuOnly)?;
+        let (out, raw) = (packed.address, packed.raw);
+        work.held.buffers.push(packed);
+        let whole = (blocks * HIGH_BLOCK).next_multiple_of(WHOLE);
+        let deep = whole + 16 - 4;
+
+        let (device, commands) = (&gpu.device, work.commands);
+        let of = |level: &Level, step: u32| Deepening {
+            places: room + level.places * PLACE,
+            high: high + (level.places - first.places) * 4,
+            blocks: out + (level.blocks - first.blocks) * HIGH_BLOCK,
+            whole: out + whole,
+            deep: out + deep,
+            size: level.size,
+            step,
+            wide: across / (count(level) as f32).sqrt(),
+            across,
+            knows: u32::from(known) | u32::from(made.learned != 0) << 1,
+            given: made.deep,
+            ..Deepening::zeroed()
+        };
+        let run = |job: Deepening, size: [u32; 2]| {
+            let [across, down] = size.map(|side| side.div_ceil(8));
+            // SAFETY: as in `make`, whose layout this kernel has too.
+            unsafe {
+                let (stage, bytes) = (vk::ShaderStageFlags::COMPUTE, bytemuck::bytes_of(&job));
+                device.cmd_push_constants(commands, self.layout, stage, 0, bytes);
+                device.cmd_dispatch(commands, across, down, 1);
+            }
+            full_barrier(device, commands);
+        };
+        // SAFETY: the kernel is kept until `free`.
+        unsafe {
+            let point = vk::PipelineBindPoint::COMPUTE;
+            device.cmd_bind_pipeline(commands, point, self.deepen.pipeline);
+        }
+        // (small enough for one place to go over all of it)
+        const SMALL: u32 = 128;
+        let small = levels.iter().find(|level| level.size.into_iter().max() <= Some(SMALL));
+        let small = small.unwrap_or(last);
+        if known {
+            run(of(first, step::TAKE), first.size);
+        } else {
+            run(of(small, step::MATCH), [1; 2]);
+            let mut before: Option<&Level> = None;
+            for level in levels.iter().rev() {
+                let start = Deepening {
+                    before: before.map_or(0, |before| high + (before.places - first.places) * 4),
+                    size_before: before.map_or([0; 2], |before| before.size),
+                    ..of(level, step::START)
+                };
+                run(start, level.size);
+                const ROUNDS: u32 = 8;
+                for odd in (0..ROUNDS).flat_map(|_| [0, 1]) {
+                    run(Deepening { odd, ..of(level, step::FIT) }, level.size);
+                }
+                before = Some(level);
+            }
+        }
+        for both in levels.windows(2) {
+            let halve = Deepening {
+                before: high + (both[0].places - first.places) * 4,
+                size_before: both[0].size,
+                ..of(&both[1], step::HALVE)
+            };
+            run(halve, both[1].size);
+        }
+        let range = Deepening { places: room + last.places * PLACE, ..of(small, step::RANGE) };
+        run(range, [1; 2]);
+        for level in levels {
+            run(of(level, step::PACK), level.size.map(|side| side.div_ceil(4)));
+        }
+        let what = ("heights", vk::Format::BC4_UNORM_BLOCK);
+        Ok((image(work, what, raw, levels, (0, HIGH_BLOCK))?, (raw, deep)))
     }
 
     pub fn free(&self, gpu: &Gpu) {
         // SAFETY: the caller knows the card is done with all that was made with it.
         unsafe {
             gpu.device.destroy_pipeline(self.kernel.pipeline, None);
+            gpu.device.destroy_pipeline(self.deepen.pipeline, None);
             gpu.device.destroy_pipeline_layout(self.layout, None);
         }
     }
@@ -322,6 +474,7 @@ impl Wish {
             leans: from.leans.map(|(_, kind)| Ok::<_, Error>((name(0)?, kind))).transpose()?,
             mask: from.mask.map(|(_, says)| Ok::<_, Error>((name(1)?, says))).transpose()?,
             powers: from.powers.map(|(_, range)| Ok::<_, Error>((name(2)?, range))).transpose()?,
+            heights: None,
             numbers: from.numbers,
             color: from.color.map(|(_, linear)| Ok::<_, Error>((name(3)?, linear))).transpose()?,
             hints: from.hints,
@@ -336,6 +489,7 @@ impl Sources {
         leans: None,
         mask: None,
         powers: None,
+        heights: None,
         numbers: [0; 3],
         color: None,
         hints: [0; KINDS as usize],
@@ -661,15 +815,32 @@ fn levels(size: [u32; 2]) -> (Vec<Level>, u64, u64) {
     (levels.collect(), places, blocks)
 }
 
-/// Puts blocks from number `first` on into an image, and makes it ready to be read.
-fn fill(work: &Work, image: &Image, from: vk::Buffer, levels: &[Level], first: u64) {
+/// Makes an image of `blocks`: the number of the first in the buffer, and how large each is.
+fn image(
+    work: &Work,
+    (name, format): (&str, vk::Format),
+    from: vk::Buffer,
+    levels: &[Level],
+    blocks: (u64, u64),
+) -> Result<Image> {
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+    let [width, height] = levels.first().map_or([1; 2], |level| level.size);
+    let extent = vk::Extent2D { width, height };
+    let image = work.gpu.image(name, extent, format, levels.len() as u32, usage)?;
+    fill(work, &image, from, levels, blocks);
+    Ok(image)
+}
+
+/// Puts blocks into an image, and makes it ready to be read.
+fn fill(work: &Work, image: &Image, from: vk::Buffer, levels: &[Level], (first, size): (u64, u64)) {
     let (device, commands) = (&work.gpu.device, work.commands);
+    let zero = levels.first().map_or(0, |level| level.blocks);
     let copies: Vec<_> = (0..)
         .zip(levels)
         .map(|(number, level)| {
             let [width, height] = level.size;
             vk::BufferImageCopy::default()
-                .buffer_offset((first + level.blocks) * BLOCK)
+                .buffer_offset((first + level.blocks - zero) * size)
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -693,7 +864,8 @@ mod tests {
 
     #[test]
     fn levels_lie_one_after_another() {
-        assert_eq!(size_of::<Job>(), 120);
+        // (more than this is not to be had from every card)
+        assert_eq!((size_of::<Job>(), size_of::<Deepening>()), (128, 88));
         let (all, places, blocks) = levels([8, 2]);
         let sizes: Vec<_> = all.iter().map(|level| level.size).collect();
         assert_eq!(sizes, [[8, 2], [4, 1], [2, 1], [1, 1]]);

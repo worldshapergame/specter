@@ -121,6 +121,8 @@ struct Frame {
     depths: u64,
     /// As `jitter` was a frame ago.
     jitter_before: [f32; 2],
+    deeps: u64,
+    dents: u64,
 }
 
 /// Where in `State` the number of things that glow is.
@@ -138,6 +140,8 @@ const SEEN: u64 = 48;
 const DEPTHS: u64 = 3 * 4;
 /// Those of `SEEN` that are for later: each pixel may ask for two.
 const LATER: u64 = 2 * SEEN;
+/// `Dented` there, for each of the three that may have one.
+const DENTS: u64 = 3 * 16;
 /// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
 const METER: u64 = 4 * eye::STEPS as u64;
 const METERED: u32 = 4;
@@ -250,6 +254,8 @@ struct Traced {
     shines: Buffer,
     /// How far from the eye what each shows is, and was.
     depths: Buffer,
+    /// And where in the depth of a surface it lies.
+    dents: Buffer,
     /// For the slow way, what it has come to so far.
     sum: Option<Buffer>,
 }
@@ -257,7 +263,7 @@ struct Traced {
 impl Traced {
     fn retire(self, held: &mut Held) {
         held.images.extend(self.images);
-        held.buffers.extend([self.seen, self.later, self.shines, self.depths]);
+        held.buffers.extend([self.seen, self.later, self.shines, self.depths, self.dents]);
         held.buffers.extend(self.sum);
     }
 }
@@ -298,6 +304,7 @@ pub struct Renderer {
     learn: Kernel,
     shine: Kernel,
     later: Kernel,
+    mirrored: Kernel,
     light: Kernel,
     truth: Kernel,
     glow: Kernel,
@@ -428,6 +435,8 @@ impl Renderer {
             let shine = Kernel::new(device, layout, shine)?;
             let later = include_bytes!(concat!(env!("OUT_DIR"), "/later.spv"));
             let later = Kernel::new(device, layout, later)?;
+            let mirrored = include_bytes!(concat!(env!("OUT_DIR"), "/mirrored.spv"));
+            let mirrored = Kernel::new(device, layout, mirrored)?;
             let light = include_bytes!(concat!(env!("OUT_DIR"), "/light.spv"));
             let light = Kernel::new(device, layout, light)?;
             let truth = include_bytes!(concat!(env!("OUT_DIR"), "/truth.spv"));
@@ -505,6 +514,7 @@ impl Renderer {
                 learn,
                 shine,
                 later,
+                mirrored,
                 light,
                 truth,
                 glow,
@@ -691,6 +701,7 @@ impl Renderer {
                 |name, size| gpu.buffer(name, pixels * size, storage, MemoryLocation::GpuOnly);
             let [seen, later] = [buffer("seen", SEEN)?, buffer("later", LATER)?];
             let [shines, depths] = [buffer("shines", SEEN)?, buffer("depths", DEPTHS)?];
+            let dents = buffer("dents", DENTS)?;
             let slow = self.options.light == Light::Truth;
             let sum = slow.then(|| buffer("sum", SUM)).transpose()?;
             let mut images = Vec::new();
@@ -704,8 +715,9 @@ impl Renderer {
                 }
             }
             if let Ok(images) = images.try_into() {
+                let fresh = true;
                 self.traced =
-                    Some(Traced { images, fresh: true, seen, later, shines, depths, sum });
+                    Some(Traced { images, fresh, seen, later, shines, depths, dents, sum });
             }
         }
         // (without a cleaner there is still something to name in its place, as small as can be)
@@ -924,6 +936,8 @@ impl Renderer {
                 glares,
                 depths: images.depths.address,
                 jitter_before: self.before.as_ref().map_or([0.0; 2], |last| last.jitter),
+                deeps: store.deeps.address,
+                dents: images.dents.address,
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -1035,6 +1049,8 @@ impl Renderer {
                     slot.clock.part(gpu, commands, "learn");
                     run_counted(&self.later, cells::LATER);
                     slot.clock.part(gpu, commands, "later");
+                    run_counted(&self.mirrored, cells::MIRRORED);
+                    slot.clock.part(gpu, commands, "mirrored");
                     run(&self.light, traced);
                     slot.clock.part(gpu, commands, "light");
                 }
@@ -1292,6 +1308,7 @@ impl Drop for Renderer {
                 &self.learn,
                 &self.shine,
                 &self.later,
+                &self.mirrored,
                 &self.fresh,
                 &self.light,
                 &self.truth,

@@ -6,6 +6,7 @@ import spectral;
 import random;
 import surface;
 import rays;
+import relief;
 
 static const uint CELLS = 1 << 18;
 // A patch is in one of so many places, one after the other
@@ -161,7 +162,8 @@ float movingOn(Lit lit)
     return sum * PI;
 }
 
-// How much of one lamp's light there is on a surface, shadows included.
+// How much of one lamp's light there is on a surface, shadows included. `through`: how much of it gets as far as to where
+// the surface begins; below 0: that has not been looked for.
 Bands lampOn(Lit lit, uint which, inout Random random, out float through)
 {
     Lamp lamp = frame->lamps[which];
@@ -169,8 +171,14 @@ Bands lampOn(Lit lit, uint which, inout Random random, out float through)
     through = 0;
     if (a.light.most() <= 0)
         return Bands(0);
+    float open = lit.dent.lets(a.along, lit.flat);
+    if (open <= 0)
+    {
+        through = -1;
+        return Bands(0);
+    }
     through = passage(lit.start(), a.along, max(a.distance - lamp.holder, 0), lit.layers());
-    return a.light * through;
+    return a.light * (open * through);
 }
 
 // A lamp that was hidden whenever it was looked for is still looked for this often, beside one that never was.
@@ -273,7 +281,7 @@ Bands lampsFrom(Lit lit, Skin skin, uint cell, bool fixed, bool glows, float lea
     float through;
     Bands light = lampOn(lit, picked, random, through);
     // What is learnt of it here, the patch learns
-    if (slot != NONE && random.next() < 0.25)
+    if (slot != NONE && through >= 0 && random.next() < 0.25)
         InterlockedAdd(frame->cells.tests[cell * LAMPS + slot], 0x10000 + (random.next() < through ? 1 : 0));
     return light * (count * sum / weight);
 }
@@ -395,5 +403,8 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
         view = -way.along;
         distance = length(next.place - lit.place);
         lit = next;
+        // (said once more, as a compiler does not see that it is so)
+        lit.dent = Dent.none();
+        lit.which = 0;
     }
 }

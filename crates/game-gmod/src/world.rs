@@ -129,6 +129,7 @@ impl Builder<'_> {
             base,
             base2: vmt.base2.as_deref().and_then(|name| self.texture(name, true)),
             bumps,
+            heights: [None; 2],
             mixed: vmt.mixed.as_deref().and_then(|name| self.texture(name, false)),
             polish,
             blend: match vmt.blend {

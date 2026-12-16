@@ -3,6 +3,77 @@ import scene;
 import spectral;
 import random;
 import surface;
+import relief;
+
+// How much of a place on a triangle's plane is each of its corners'.
+struct Corners
+{
+    float3x3 ways; // for each corner: where its share grows, and by how much over so long a way
+    float3 shares; // at one place; outside of the triangle some are below 0
+    float wide;    // how long its longest side is
+
+    static Corners of(uint3 which, float3x4 toWorld, float3 place)
+    {
+        Instance* m = frame->instances + which.x;
+        uint* index = m.indices + m.parts[which.y].firstIndex + which.z * 3;
+        float3 a = mul(toWorld, float4(m.vertices[index[0]].position, 1));
+        float3 ab = mul(toWorld, float4(m.vertices[index[1]].position, 1)) - a;
+        float3 ac = mul(toWorld, float4(m.vertices[index[2]].position, 1)) - a;
+        float3 across = cross(ab, ac);
+        float square = max(dot(across, across), 1e-20);
+        Corners corners;
+        corners.ways[1] = cross(ac, across) / square;
+        corners.ways[2] = cross(across, ab) / square;
+        corners.ways[0] = -(corners.ways[1] + corners.ways[2]);
+        float b = dot(place - a, corners.ways[1]), c = dot(place - a, corners.ways[2]);
+        corners.shares = float3(1 - b - c, b, c);
+        corners.wide = sqrt(max(dot(ab, ab), max(dot(ac, ac), dot(ac - ab, ac - ab))));
+        return corners;
+    }
+
+    // A ray goes in at the place the shares are for, and under the triangle as far as to its `end`. False: before that it
+    // has come out again through another side of the same thing, and that is how far its `end` is then.
+    bool keep(float3 entry, float3 along, float3 flat, uint layers, inout float end)
+    {
+        // While it is under its own triangle there is nothing to look for
+        float3 falls = -mul(ways, along);
+        float3 ends = select(falls > 0, shares / max(falls, 1e-20), 1e20);
+        float edge = max(min(ends.x, min(ends.y, ends.z)), 0);
+        if (end <= edge)
+            return true;
+        float3 size = abs(entry);
+        float small = 8e-6 * max(size.x, max(size.y, size.z));
+        // A wall that stands on the edge goes on below it: from a little over the plane, across the edge
+        uint at = ends.x <= edge ? 0 : ends.y <= edge ? 1 : 2;
+        float3 beyond = -normalize(ways[at]);
+        float near = 0.002 * frame->unitsPerMeter + small;
+        RayDesc ray;
+        ray.Origin = entry + along * edge - flat * (dot(along, flat) * edge) + (flat - beyond) * near;
+        ray.Direction = beyond;
+        ray.TMin = 0;
+        ray.TMax = 1.5 * near;
+        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE> walls;
+        walls.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+        walls.Proceed();
+        if (walls.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            end = edge;
+            return true;
+        }
+        // Else it is in there until it meets a side from within
+        ray.Origin = entry;
+        ray.Direction = along;
+        ray.TMin = max(0.95 * edge - small, small);
+        ray.TMax = max(end, ray.TMin);
+        RayQuery<RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE> sides;
+        sides.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+        sides.Proceed();
+        if (sides.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            return true;
+        end = sides.CommittedRayT();
+        return false;
+    }
+};
 
 struct Hit
 {
@@ -39,6 +110,60 @@ struct Hit
     void bend(Material m, float3 along, float footprint)
     {
         ::bend(m, instance, part, triangle, toWorld, along, footprint, surface);
+    }
+
+    // Goes on into what depth the surface has, to where the ray meets it there. False: before that it has left again, past
+    // an edge where nothing goes on beside it, and that is how far `distance` is then. No more than `most` places in its
+    // heights are looked at.
+    [mutating]
+    bool sink(Material m, float3 from, float3 along, float spread, float footprint, uint layers, uint most, out Dent dent)
+    {
+        dent = Dent.none();
+        Depth depth = Depth.of(m, surface, footprint);
+        if (depth.deep <= 0 || surface.texelSpread <= 0)
+            return true;
+        float3 entry = from + along * distance;
+        Corners corners = Corners.of(uint3(instance, part, triangle), toWorld, entry);
+        float deep = min(depth.deep / surface.texelSpread, DEEPEST * frame->unitsPerMeter);
+        deep = min(deep, OF_TRIANGLES * corners.wide);
+        deep *= smoothstep(TOO_FINE, PLAIN_TO_SEE, deep / max(distance * spread, 1e-9));
+        if (deep <= 0)
+            return true;
+        // How the texture changes along a way on the triangle
+        Instance* placed = frame->instances + instance;
+        uint* index = placed.indices + placed.parts[part].firstIndex + triangle * 3;
+        float2 first = placed.vertices[index[0]].uv;
+        float2 ofB = placed.vertices[index[1]].uv - first, ofC = placed.vertices[index[2]].uv - first;
+
+        float upright = max(-dot(along, surface.flat), 0.04);
+        float whole = deep / upright; // the way down to the deepest
+        float3 grows = mul(corners.ways, along);
+        float2 far = (ofB * grows.y + ofC * grows.z) * whole;
+        uint width, height;
+        textures[NonUniformResourceIndex(depth.which())].GetDimensions(width, height);
+        // (a ray that comes in flat covers a long strip: as much is seen as if that was as wide as it is long)
+        float level = max(log2(max(footprint * sqrt(upright * width * height), 1e-6)), 0);
+        float places = length(far * float2(width, height)) * exp2(-level);
+        float end = depth.meets(surface.uv, far, level, places, most) * whole;
+        bool stays = corners.keep(entry, along, surface.flat, layers, end);
+        distance += end;
+        if (!stays)
+            return false;
+        corner += grows.yz * end;
+        surface.uv += far * (end / whole);
+
+        dent.heights = depth.which();
+        dent.level = level;
+        dent.high = 1 - end / whole;
+        dent.at = surface.uv;
+        dent.under = end * upright;
+        dent.deep = deep;
+        // (by the side as it is when it was packed)
+        float3x3 axes = around(unpackDirection(packDirection(surface.flat)));
+        float3 right = mul(corners.ways, axes[0]), up = mul(corners.ways, axes[1]);
+        dent.right = (ofB * right.y + ofC * right.z) * deep;
+        dent.up = (ofB * up.y + ofC * up.z) * deep;
+        return true;
     }
 };
 
@@ -515,6 +640,8 @@ struct Lit
     float3 flat;
     float3 normal;
     bool far; // in the surroundings
+    Dent dent; // where under that place it is in truth
+    uint3 which; // the triangle, if that is known
 
     float3 start()
     {
@@ -535,6 +662,8 @@ Lit litAt(float3 place, uint flat, uint normal, uint layer)
     lit.flat = unpackDirection(flat);
     lit.normal = unpackDirection(normal);
     lit.far = (layer & LAYER_FAR) != 0;
+    lit.dent = Dent.none();
+    lit.which = 0;
     return lit;
 }
 
@@ -567,8 +696,11 @@ Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored)
     if (frame->sun.most() <= 0 || upright <= 0 || dot(along, lit.flat) <= 0)
         return Bands(0);
     float3 from = lit.start();
+    float open = lit.dent.lets(along, lit.flat);
+    if (open <= 0)
+        return Bands(0);
     float through = lit.far ? passage(from, along, 1e7, LAYER_FAR) : passageOfSky(from, along, lit.layers());
-    return frame->sun * (through * upright);
+    return frame->sun * (open * through * upright);
 }
 
 // What falls on a surface from a place in a lamp, if nothing is in between.
@@ -634,6 +766,8 @@ Bands glowOn(Lit lit, Skin skin, uint which, inout Random random, out float mirr
     float strength = dot(along, lit.flat) > 0 ? max(dot(along, lit.normal), 0) / max(square, glow.square) : 0;
     if (spark.flat != 0)
         strength *= max(-dot(along, unpackDirection(spark.flat)), 0);
+    if (strength > 0)
+        strength *= lit.dent.lets(along, lit.flat);
     if (strength <= 0)
         return Bands(0);
     // (neither does what shines stop its own light, nor who holds it)
@@ -689,7 +823,9 @@ Bands lampsOn(Lit lit, Skin skin, bool glows, inout Random random, out float mir
     if (picks <= 0)
         return Bands(0);
     Lamp lamp = frame->lamps[which];
-    float through = passage(lit.start(), picked.along, max(picked.distance - lamp.holder, 0), lit.layers());
+    float through = lit.dent.lets(picked.along, lit.flat);
+    if (through > 0)
+        through *= passage(lit.start(), picked.along, max(picked.distance - lamp.holder, 0), lit.layers());
     return picked.light * (through * sum / picks);
 }
 
@@ -709,6 +845,9 @@ interface Glints
 
     // Whether what the ray meets can be told apart in the picture
     static bool sharp();
+
+    // And in how many places to look how deep it is
+    static uint places();
 };
 
 struct NoGlints : Glints
@@ -716,6 +855,8 @@ struct NoGlints : Glints
     Bands shown(Lit lit, Skin skin, inout Random random) { return Bands(0); }
 
     static bool sharp() { return false; }
+
+    static uint places() { return 0; }
 };
 
 struct AllGlints : Glints
@@ -729,6 +870,8 @@ struct AllGlints : Glints
     }
 
     static bool sharp() { return true; }
+
+    static uint places() { return 256; }
 };
 
 // A ray on its way through the scene, against the light's.
@@ -873,6 +1016,8 @@ struct Way
             here.flat = s.flat;
             here.normal = s.normal;
             here.far = layers == LAYER_FAR;
+            here.dent = Dent.none();
+            here.which = uint3(hit.instance, hit.part, hit.triangle);
             if ((m.flags & MATERIAL_MEDIUM) != 0)
             {
                 bool leaves = (m.flags & MATERIAL_LEAVING) != 0;
@@ -903,6 +1048,17 @@ struct Way
                 continue;
             }
             float wide = footprint(s, along, hit.distance, spread);
+            if (G.sharp())
+            {
+                if (!hit.sink(m, from, along, spread, wide, met, G.places(), here.dent))
+                {
+                    nearest = hit.distance * 1.000001 + 1e-4;
+                    plane = {};
+                    continue;
+                }
+                s = hit.surface;
+                here.place = reached(from, along, hit.distance) + here.flat * here.dent.under;
+            }
             Shown shown = shownAt(m, s, wide);
             if ((m.flags & MATERIAL_MIRROR) != 0)
             {

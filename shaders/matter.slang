@@ -8,6 +8,11 @@ struct Place
     float spread; // the mean square of that, over all places this one stands for
     float rough;  // the mean fourth power, which adds up as the leaning of tiny mirrors does
     uint like;    // a byte each: how much is metal, how much brighter than the texture, nothing yet, how far it looks out
+    // For shaders/deepen.slang: how much higher the next place to the right is and the next one down, going by how it leans;
+    // and how high this one is, going by something else. A place is 1 wide; but if it is not known how high the heights of a
+    // texture are, what they are counted in is not either
+    float2 rises;
+    float high;
 };
 
 struct Job
@@ -30,8 +35,11 @@ struct Job
     uint step;
     float least; // the powers that `powers` stands for
     float most;
+    int heights;
     uint64_t learned_; // a `Verdict`, then what the network says of each place: two times four halves; or 0
     uint2 wide;        // so many places there are, `MARGIN` of them beyond each edge
+    float deep;        // how far it is from the lowest to the highest that `heights` has, as a share of the texture's width
+    uint unused;
 };
 
 // As in shaders/net.slang
@@ -122,11 +130,34 @@ void learned(uint2 at, out float4 first, out float4 second)
     }
 }
 
+// How high it is there by the texture of heights, in places.
+float highAt(int2 at)
+{
+    int2 size = int2(job.size);
+    return read(job.heights, uint2((at + size) % size)).r * job.deep * sqrt(float(job.size.x) * job.size.y);
+}
+
+// How much higher it is a place further on, where it leans like this.
+float2 risesWhere(float2 lean)
+{
+    return -lean / sqrt(max(1 - dot(lean, lean), 0.04));
+}
+
 Place look(uint2 at)
 {
     Place place;
     place.lean = 0;
+    place.rises = 0;
+    place.high = 0;
     float outwards = 1;
+    if (job.heights >= 0)
+    {
+        int2 here = int2(at);
+        place.high = highAt(here);
+        place.rises = 0.5 * float2(highAt(here + int2(1, 0)) - highAt(here - int2(1, 0)),
+            highAt(here + int2(0, 1)) - highAt(here - int2(0, 1)));
+        place.lean = -place.rises / sqrt(1 + dot(place.rises, place.rises));
+    }
     if (job.leans >= 0)
     {
         float3 says = read(job.leans, at).rgb;
@@ -141,6 +172,7 @@ Place look(uint2 at)
         outwards = normal.z;
         normal.z = max(normal.z, 0.05);
         place.lean = normalize(normal).xy;
+        place.rises = risesWhere(place.lean);
     }
     place.spread = dot(place.lean, place.lean);
     float polish = 1;
@@ -159,12 +191,15 @@ Place look(uint2 at)
         float4 first, second;
         learned(at, first, second);
         Verdict* verdict = (Verdict*)job.learned_;
-        if (job.leans < 0)
+        if (job.leans < 0 && job.heights < 0)
         {
             place.lean = tanh(first.xy);
             place.lean *= min(0.95 / max(length(place.lean), 1e-3), 1);
             place.spread = dot(place.lean, place.lean);
+            place.rises = risesWhere(place.lean);
         }
+        if (job.heights < 0)
+            place.high = second.x;
         // Where a game says that something is polished, it counts as much as what the picture looks like
         float says = saturate((1 - rough / DULL) * 4) * 0.5;
         rough = exp(lerp(-log(1 + exp(-first.z)), log(max(rough, 0.02)), says));
@@ -188,6 +223,8 @@ Place halve(uint2 at)
         all.lean += one.lean / 4;
         all.spread += one.spread / 4;
         all.rough += one.rough / 4;
+        all.rises += one.rises / 4;
+        all.high += one.high / 4;
         like += parts(one.like) / 4;
     }
     all.like = bytes(like);
@@ -277,7 +314,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 across = (job.before + 3) / 4;
     if (any(at >= across))
         return;
-    // A picture that looks to one side on the whole, or hardly out, says something else
+    // A picture that looks to one side on the whole, or hardly out, says something else (as in shaders/deepen.slang)
     Place whole = *job.last;
     bool flat = length(whole.lean) > 0.5 || parts(whole.like).w < 0.35;
     float right[16], down[16], rough[16];
@@ -293,7 +330,7 @@ void main(uint3 id : SV_DispatchThreadID)
         like[i] = parts(one.like).xy;
     }
     uint number = at.y * across.x + at.x;
-    if (job.leans >= 0 || job.learned_ != 0)
+    if (job.leans >= 0 || job.heights >= 0 || job.learned_ != 0)
         job.bumps[number] = uint4(block(right, 127, -127), block(down, 127, -127));
     job.stuff[number] = uint4(block(rough, 255, 0), colors(like));
 }
