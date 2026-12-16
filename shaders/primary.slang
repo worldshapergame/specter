@@ -237,6 +237,10 @@ struct Sight
                 here.layer |= SEEN_DENTED;
             }
             Shown shown = shownAt(m, s, wide);
+            // (one pixel in sixteen is enough to know which textures are seen from near)
+            uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
+            if ((frame->flags & FRAME_LOOKING) != 0 && all(pixel % 4 == 0))
+                looked(m, wide);
             Gloss gloss = glossAt(m, s, wide);
             Finer finer = finerAt(m, s, wide.even(), gloss.rough);
             shown.color *= exp(finer.bright);

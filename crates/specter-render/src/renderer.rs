@@ -10,6 +10,7 @@ use crate::kept::{Kept, Resting};
 use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
 use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
+use crate::spare::Spare;
 use crate::store::{Shown, Still, Store};
 use crate::{Error, Light, Options, Result, learned, matter, reload};
 use ash::vk;
@@ -128,6 +129,8 @@ struct Frame {
     /// around that.
     grey: f32,
     contrast: f32,
+    /// For each texture, how often it was seen larger than it is: in frames that `LOOKING` is set for.
+    looked: u64,
 }
 
 /// Where in `State` the number of things that glow is.
@@ -138,6 +141,11 @@ const LATELY: f32 = 0.1;
 
 /// For `Frame::flags`.
 const CLOSED: u32 = 1;
+const LOOKING: u32 = 2;
+/// Every so many frames, what is seen from near is counted.
+const LOOK_EVERY: u32 = 8;
+/// What that is counted in: a number for each texture.
+const LOOKED: u64 = 4 * crate::textures::MOST as u64;
 
 /// `Seen` in shaders/scene.slang: so many bytes for each pixel traced.
 const SEEN: u64 = 48;
@@ -217,7 +225,7 @@ pub struct Game<'a> {
 
 /// How many frames may be on their way at once; DXVK lets three wait.
 pub const SLOTS: usize = 4;
-/// About so many multiplications the recogniser does in a frame.
+/// About so many multiplications the networks do in a frame where nobody says what the card leaves unused.
 const THOUGHTS: u64 = 600 << 20;
 /// One frame may be the last to show what stayed before, and each one after it bring something else that stays.
 pub const TURNS: u32 = SLOTS as u32 + 1;
@@ -243,6 +251,11 @@ struct Slot {
     glares: Buffer,
     /// When that is of any use: how long after the frame before, in seconds, and whether that one was of something else.
     look: Option<(f32, bool)>,
+    /// What was seen from near, if it was counted in its frame.
+    looked: Buffer,
+    looking: bool,
+    /// How many multiplications the network did in its frame.
+    thought: u64,
 }
 
 /// The images a picture is made in, all as large as the traced one: its light, and what is known of the surface seen.
@@ -377,6 +390,10 @@ pub struct Renderer {
     held: f32,
     /// What the card counts the brightnesses in.
     meter_counts: Buffer,
+    /// And what is seen from near.
+    looked: Buffer,
+    /// How much of the card's time is left over for work that can wait.
+    spare: Spare,
     slots: Vec<Slot>,
     /// Times in the picture are counted from here.
     began: Instant,
@@ -520,6 +537,7 @@ impl Renderer {
             let state = gpu.buffer("state", STATE, both, MemoryLocation::GpuOnly)?;
             let size = METER + 2 * SPOTTED;
             let meter_counts = gpu.buffer("meter", size, both, MemoryLocation::GpuOnly)?;
+            let looked = gpu.buffer("looked", LOOKED, both, MemoryLocation::GpuOnly)?;
             gpu.once(|work| {
                 device.cmd_fill_buffer(work.commands, state.raw, 0, vk::WHOLE_SIZE, 0);
                 Ok(())
@@ -565,6 +583,8 @@ impl Renderer {
                 seen: 0,
                 held: eye::EVERYDAY,
                 meter_counts,
+                looked,
+                spare: Spare::default(),
                 options,
                 slots,
                 began: Instant::now(),
@@ -638,8 +658,17 @@ impl Renderer {
             if slot.frame == next
                 && let Some(times) = slot.clock.read(&self.store.gpu)
             {
+                let thinking = times.iter().find(|(name, _)| *name == "thinking");
+                self.spare.did(slot.thought, thinking.map_or(0.0, |(_, time)| *time));
                 self.times.add(&times);
                 self.last = times;
+            }
+            let slot = &mut self.slots[next as usize % SLOTS];
+            if slot.frame == next
+                && std::mem::take(&mut slot.looking)
+                && let Some(bytes) = slot.looked.bytes()
+            {
+                self.maps.looked(next, bytemuck::cast_slice(&*bytes));
             }
         }
     }
@@ -690,6 +719,13 @@ impl Renderer {
         self.cleaner.choose(&self.store.gpu, options.model);
         self.eye.speeds = options.eye;
         self.options = options;
+    }
+
+    /// The card has done nothing in so many microseconds since it began, as whoever hands it its work counts that: said
+    /// once for each frame shown. Work that can wait then gets only the room frames leave (spare.rs); without it, a
+    /// small share of each frame.
+    pub fn idle(&mut self, microseconds: u64) {
+        self.spare.frame(microseconds, self.began.elapsed().as_secs_f64());
     }
 
     /// The card's mean time for each part of a frame, in milliseconds, since this was asked last, and for how many frames.
@@ -909,7 +945,8 @@ impl Renderer {
             let mut work = Work { gpu, commands, held: &mut slot.held };
             let around = Around { camera: shot.camera, far_scale };
             let (trail, maps) = (&mut self.trail, &mut self.maps);
-            maps.begin(number, time);
+            let looking = shot.view == View::Color && number.is_multiple_of(LOOK_EVERY);
+            maps.begin(number, time, looking);
             let part = (&*store, at as u32, &mut *maps);
             let mut moving =
                 slot.moving.make(&mut work, &self.makers, part, game.drawn, &around, trail)?;
@@ -928,9 +965,11 @@ impl Renderer {
             let both = (&*store, &mut *maps);
             let all =
                 self.resting.show(number, game.kept, &around, &mut moving, &mut resting, both);
-            maps.make(&mut work, &store, at as u32, self.still.as_mut(), THOUGHTS)?;
-            self.lost |= !all;
             slot.clock.part(gpu, commands, "moving");
+            let most = if self.spare.told() { self.spare.multiplications() } else { THOUGHTS };
+            slot.thought = maps.make(&mut work, &store, at as u32, self.still.as_mut(), most)?;
+            self.lost |= !all;
+            slot.clock.part(gpu, commands, "thinking");
             moving.extend_from_slice(&self.lasting_placed);
             let sky = game.sky.map(|sky| store.name_sky(at as u32, sky)).transpose()?;
             let placed = self.still.as_ref().map_or(&[][..], |still| &still.placed);
@@ -1003,7 +1042,8 @@ impl Renderer {
                 state: self.state.address,
                 sum: images.sum.as_ref().map_or(0, |sum| sum.address),
                 summed: self.summed.0,
-                flags: if lights.is_some_and(|lights| lights.closed) { CLOSED } else { 0 },
+                flags: if lights.is_some_and(|lights| lights.closed) { CLOSED } else { 0 }
+                    | if looking { LOOKING } else { 0 },
                 lamps,
                 lamp_count,
                 sky_strength: brightness(outside.sky),
@@ -1043,6 +1083,7 @@ impl Renderer {
                 grains: store.grains.as_ref().map_or(0, |grains| grains.address()),
                 grey: eye::grey(exposure),
                 contrast: self.options.contrast,
+                looked: self.looked.address,
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -1108,6 +1149,9 @@ impl Renderer {
             device.cmd_fill_buffer(commands, self.state.raw, 4 + 4 * u64::from(number & 1), 4, 0);
             device.cmd_fill_buffer(commands, self.state.raw, GLOWS, 4, 0);
             device.cmd_fill_buffer(commands, self.meter_counts.raw, 0, METER + SPOTTED, 0);
+            if looking {
+                device.cmd_fill_buffer(commands, self.looked.raw, 0, LOOKED, 0);
+            }
             gpu::full_barrier(device, commands);
             if sky.is_some() {
                 run(&self.sky, [1, 1]);
@@ -1136,6 +1180,11 @@ impl Renderer {
                 slot.clock.part(gpu, commands, "truth");
             } else {
                 run(&self.primary, traced);
+                if looking {
+                    let all = [vk::BufferCopy::default().size(LOOKED)];
+                    device.cmd_copy_buffer(commands, self.looked.raw, slot.looked.raw, &all);
+                    slot.looking = true;
+                }
                 slot.clock.part(gpu, commands, "first");
                 if cleaned {
                     run(&self.fresh, traced);
@@ -1345,6 +1394,7 @@ impl Slot {
             let numbers = gpu.buffer("frame", size, usage, MemoryLocation::CpuToGpu)?;
             let usage = vk::BufferUsageFlags::TRANSFER_DST;
             let metered = gpu.buffer("metered", METERED_SIZE, usage, MemoryLocation::GpuToCpu)?;
+            let looked = gpu.buffer("looked", LOOKED, usage, MemoryLocation::GpuToCpu)?;
             Ok(Slot {
                 pool,
                 commands,
@@ -1360,6 +1410,9 @@ impl Slot {
                 shiners: Buffer::default(),
                 glares: Buffer::default(),
                 look: None,
+                looked,
+                looking: false,
+                thought: 0,
             })
         }
     }
@@ -1386,7 +1439,13 @@ impl Drop for Renderer {
         for mut slot in self.slots.drain(..) {
             slot.top.retire(&mut slot.held);
             slot.moving.retire(&mut slot.held);
-            slot.held.buffers.extend([slot.numbers, slot.metered, slot.shiners, slot.glares]);
+            slot.held.buffers.extend([
+                slot.numbers,
+                slot.metered,
+                slot.shiners,
+                slot.glares,
+                slot.looked,
+            ]);
             slot.held.buffers.extend(slot.lamps.retire());
             store.free(&mut slot.held);
             // SAFETY: the card is done with every frame.
@@ -1398,6 +1457,7 @@ impl Drop for Renderer {
         gpu.free(std::mem::take(&mut self.finished));
         gpu.free(std::mem::take(&mut self.state));
         gpu.free(std::mem::take(&mut self.meter_counts));
+        gpu.free(std::mem::take(&mut self.looked));
         for buffer in self.cells.retire() {
             gpu.free(buffer);
         }

@@ -21,6 +21,8 @@ pub struct Device {
     pub loader: vk::PFN_vkGetInstanceProcAddr,
     /// The device has the extensions that library wants.
     pub ngx: bool,
+    /// Cooperative matrices are turned on.
+    pub matrix: bool,
 }
 
 /// Keeps everyone else off the queue while work is handed in. A test's own device needs nothing here.
@@ -47,6 +49,8 @@ pub struct Gpu {
     pub slants: f32,
     /// What NVIDIA's library is started with, where it can be.
     pub vendor: Option<Card>,
+    /// Compute kernels can multiply 16 by 16 halves by 16 by 16 into floats on the card's matrix units.
+    pub matrix: bool,
     queue: vk::Queue,
     lock: QueueLock,
     allocator: Mutex<Allocator>,
@@ -78,18 +82,51 @@ pub struct Image {
     allocation: Option<Allocation>,
 }
 
+/// Whether the card multiplies 16 by 16 halves by as many into floats in a subgroup.
+///
+/// # Safety
+/// The handles are live, and the device was made with cooperative matrices.
+unsafe fn halves_into_floats(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    loader: vk::PFN_vkGetInstanceProcAddr,
+) -> bool {
+    let (half, float) = (vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32);
+    // SAFETY: by the caller's word.
+    unsafe {
+        let entry = ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: loader });
+        let matrices = khr::cooperative_matrix::Instance::new(&entry, instance);
+        let kinds = matrices.get_physical_device_cooperative_matrix_properties(physical);
+        kinds.unwrap_or_default().iter().any(|kind| {
+            [kind.m_size, kind.n_size, kind.k_size] == [16; 3]
+                && [kind.a_type, kind.b_type] == [half; 2]
+                && [kind.c_type, kind.result_type] == [float; 2]
+                && kind.scope == vk::ScopeKHR::SUBGROUP
+        })
+    }
+}
+
 impl Gpu {
     pub fn new(with: Device) -> Result<Self> {
-        let Device { instance, physical, device, queue, family, lock, loader, ngx } = with;
+        let Device { instance, physical, device, queue, family, lock, loader, ngx, matrix } = with;
         // SAFETY: the handles are live by the maker's word, and made with the features Specter asks for.
         unsafe {
             let mut structure = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut stages = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
             let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut structure);
+            if matrix {
+                properties = properties.push_next(&mut stages);
+            }
             instance.get_physical_device_properties2(physical, &mut properties);
             let tick = properties.properties.limits.timestamp_period;
             let slants = properties.properties.limits.max_sampler_anisotropy.min(16.0);
             let scratch_alignment =
                 u64::from(structure.min_acceleration_structure_scratch_offset_alignment);
+            let matrix = matrix
+                && stages
+                    .cooperative_matrix_supported_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE)
+                && halves_into_floats(&instance, physical, loader);
             let allocator = Allocator::new(&AllocatorCreateDesc {
                 instance: instance.clone(),
                 device: device.clone(),
@@ -119,6 +156,7 @@ impl Gpu {
                 tick,
                 slants,
                 vendor,
+                matrix,
                 queue,
                 lock,
                 allocator: Mutex::new(allocator),

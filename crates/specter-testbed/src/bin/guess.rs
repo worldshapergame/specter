@@ -1,4 +1,4 @@
-//! Has the network look at pictures, as it does in a game: `guess <net.bin> <folder> [judged, or finer.bin]`.
+//! Has the network look at pictures, as it does in a game: `guess <net.bin> <folder> [judged, or span.bin]`.
 //!
 //! For each `<name>.rgba` in the folder (width, height, the clues as 32-bit numbers or none, then four bytes for each
 //! pixel) it writes `<name>.each`, `.kinds`, `.whole` and `.verdict`: what tools/matter/net.py answers, and what follows
@@ -54,7 +54,7 @@ fn dds([width, height]: [u32; 2], blocks: &[u8]) -> Vec<u8> {
 fn main() -> Any<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [net, folder, only @ ..] = &args[..] else {
-        return Err("guess <net.bin> <folder> [judged, or finer.bin]".into());
+        return Err("guess <net.bin> <folder> [judged, or span.bin]".into());
     };
     let renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, Options::from_env())?;
     let store = renderer.store();

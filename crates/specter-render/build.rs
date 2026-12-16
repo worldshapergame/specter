@@ -21,10 +21,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
-    // What the recogniser learned, what draws textures finer, and the grain of what is recognised; a build without goes by
-    // what a game says of its surfaces
-    for name in ["net.bin", "finer.bin", "grain.bin"] {
-        let learned = shaders.join("../data/matter").join(name);
+    // What the recogniser learned, the grain of what is recognised, and what draws textures finer; a build without goes by
+    // what a game says of its surfaces, and draws them as they are
+    for (folder, name) in [("matter", "net.bin"), ("matter", "grain.bin"), ("upscale", "span.bin")]
+    {
+        let learned = shaders.join("../data").join(folder).join(name);
         println!("cargo:rerun-if-changed={}", learned.display());
         let learned = std::fs::read(learned).unwrap_or_default();
         std::fs::write(out.join(name), learned).expect("a place for what is learned");
@@ -55,9 +56,12 @@ fn main() {
                 "-fvk-use-entrypoint-name",
             ])
             .args(["-matrix-layout-row-major", "-I"])
-            .arg(&shaders)
-            .arg("-o")
-            .arg(&spirv);
+            .arg(&shaders);
+        // (only a kernel that uses the matrix units asks for them: the rest load on any card)
+        if text.contains("CoopMat") {
+            command.args(["-capability", "spvCooperativeMatrixKHR+spvGroupNonUniformBallot"]);
+        }
+        command.arg("-o").arg(&spirv);
         match command.output() {
             Ok(result) if result.status.success() => {}
             Ok(result) => panic!(

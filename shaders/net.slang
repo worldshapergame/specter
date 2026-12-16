@@ -3,56 +3,7 @@
 // numbers more, and threads beside each other read what lies beside each other: that is what makes it fast.
 
 import blocks;
-
-struct Job
-{
-    // Where they are: pointers to halves, which a push constant may not hold everywhere
-    uint64_t from_;  // the layer it looks at: all numbers of a place, then those of the next
-    uint64_t other_; // one more that is added
-    uint64_t to_;
-    uint64_t weights_;
-    uint2 before; // how large `from` is
-    uint2 size;   // and `to`
-    uint into;    // how many numbers `from` has for each place
-    uint outof;   // and `to`
-    uint step;
-    uint flags;
-    // For READ: so large the picture is without its margin, which shows what is on the other side of it
-    uint2 inner;
-    int texture;
-    int leans; // the one that says how it leans, or -1; and how that does
-    uint kind;
-    uint linear; // 1 where the texture's colours come as light: what was learned is told as they are stored
-    uint places; // so many beside each other are worked on by a group
-    uint first;  // the row of groups to begin with
-    // For READ and DRAW: where in the texture the piece that is worked on begins, if that is not all of it: hints[0].xy
-    // For JUDGE: what else speaks for each kind, as halves. `flags` are two more: how much of it lets through what is
-    // behind it, and how much has holes
-    uint4 hints[2];
-};
-
-static const uint READ = 0;    // a texture, and the way it leans where that is known
-static const uint CLOSE = 1;   // 3 by 3 places
-static const uint AROUND = 2;  // 7 by 7 places, each number by itself
-static const uint MIX = 3;     // all numbers of a place, by way of three times as many
-static const uint POINT = 4;   // the same, straight
-static const uint SMALLER = 5; // 2 by 2 places to one
-static const uint LARGER = 6;  // between the places of one that is half as large
-static const uint WHOLE = 7;   // one answer for all of it
-static const uint JUDGE = 8;   // what it is, going by all answers and what else is known: `Verdict`
-
-static const uint INNER = 11;  // in each row, the mean of each number and of its square
-
-// For textures that are drawn finer than they are, by what tools/matter/finer.py says:
-static const uint DRAW = 9;     // what is said of each place becomes 4 by 4 of them, packed; and half as fine, not packed yet
-static const uint PACK = 10;   // the rest of the levels: the second from those halves, and then as the texture has them
-
-static const uint ONLY_MORE = 1; // what is below 0 becomes 0
-static const uint ADDS = 2;      // `other` is added
-
-static const uint HAS_HOLES = 4; // for READ: the texture's alpha says how solid it is
-static const uint BY_CHANCE = 8; // and the last number of each place is any from 0 to 1
-static const uint HEIGHTS = 16;  // for DRAW and PACK: alpha becomes how high each place is, and not what the texture's is
+import net_job;
 
 static const uint LEANS_UP = 1;
 static const uint LEANS_SIDES = 2;
@@ -83,7 +34,10 @@ Four at(int2 place, uint four)
 {
     if (any(place < 0) || any(place >= int2(job.before)))
         return Four(0);
-    return Fours(job.from_)[placeOf(place, job.before, job.into / 4) + four];
+    Four has = Fours(job.from_)[placeOf(place, job.before, job.into / 4) + four];
+    if ((job.flags & SILU_IN) != 0)
+        return Four(float4(has) / (1 + exp(-float4(has))));
+    return has;
 }
 
 // What four numbers of a layer bring to four of the next. The weights of one number for all of the next lie together.
@@ -160,10 +114,9 @@ void read(uint2 place)
     to[1] = Four(float4(lean.y, job.leans >= 0 ? 1 : 0, solid * 2 - 1, any));
 }
 
-// How finer.py was taught: 4 by 4 places for each one, of which it says by how much they are brighter than what lies
-// between the texture's own, and how high they are, counted in how wide they are.
+// What the upscaler says (tools/matter/export_span.py): 4 by 4 places for each one, their colours, and how high they are,
+// counted in how wide they are.
 static const uint FINER = 4;
-static const float LOUD = 0.2;
 // Of the heights only what no texel can have is kept: how far each place is from what lies between the texels' own means.
 // The highest and the lowest are so far from that; shaders/scene.slang has this too
 static const float HIGHEST = 2;
@@ -212,7 +165,7 @@ void draw(uint2 place)
         float4 color = lerp(lerp(near[4], near[across], abs(off.x)), lerp(near[down], near[both], abs(off.x)), abs(off.y));
         float even = lerp(lerp(high[4], high[across], abs(off.x)), lerp(high[down], high[both], abs(off.x)), abs(off.y));
         float4 more = said[i];
-        drawn[i] = saturate(color.rgb + LOUD * more.rgb);
+        drawn[i] = saturate(float3(more.rgb));
         rest[i] = (job.flags & HEIGHTS) != 0 ? saturate(0.5 + (more.w - even) / (2 * HIGHEST)) : color.a;
         halves[part.y / 2 * 2 + part.x / 2] += float4(lit(drawn[i]), rest[i]) / 4;
     }
@@ -283,7 +236,11 @@ void close(uint2 group, uint thread)
             for (uint n = 0; n < into; n++)
                 sum += brought(weights + ((by * into + n) * job.outof + number), near[from + n], outof);
         }
-        Fours(job.to_)[placeOf(place, job.size, outof) + number] = ended(sum);
+        uint to = placeOf(place, job.size, outof) + number;
+        // (`other` may be where it goes: each number is read there by the thread that writes it)
+        if ((job.flags & GATE) != 0)
+            sum = (sum + float4(Fours(job.other_)[to])) * (1 / (1 + exp(-sum)) - 0.5);
+        Fours(job.to_)[to] = ended(sum);
     }
 }
 

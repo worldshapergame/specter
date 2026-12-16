@@ -17,6 +17,7 @@ mod options;
 mod reload;
 mod renderer;
 mod shelf;
+mod spare;
 mod store;
 mod textures;
 

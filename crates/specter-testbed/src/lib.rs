@@ -68,6 +68,7 @@ pub fn device() -> Any<Device> {
             lock: QueueLock::default(),
             loader: made.loader,
             ngx: made.abilities.ngx,
+            matrix: made.abilities.cooperative_matrix,
         })
     }
 }

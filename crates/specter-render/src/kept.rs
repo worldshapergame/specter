@@ -169,7 +169,11 @@ impl Resting {
                     }
                 };
             }
-            let dress = Wish::of(drawn).map_or_else(Dress::default, |wish| {
+            let wish = Wish::of(drawn);
+            if let (Some(number), Some(wish)) = (shown[0], &wish) {
+                cache.shown_as(number, wish, true);
+            }
+            let dress = wish.map_or_else(Dress::default, |wish| {
                 let (worn, full) = cache.ask(&wish);
                 Dress { wish: (!full).then(|| Box::new(wish)), worn }
             });

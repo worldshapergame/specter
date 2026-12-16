@@ -15,7 +15,7 @@ use gpu_allocator::MemoryLocation;
 use specter_core::clues::{Clue, Clues};
 use specter_core::say;
 use specter_core::scene::{Blend, Gloss, Leans, Says};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// The largest such picture is this wide and high. What is larger is taken from a smaller level.
@@ -777,6 +777,19 @@ pub struct Cache {
     /// What is brought from the shelf, and what is to be put there once the frame is done that makes it.
     coming: Vec<(Sources<u64>, Name, Coming)>,
     keeping: Vec<(u32, Name, Kept)>,
+    /// How many textures were thought about, how many of those drawn finer, how many brought from the shelf, and that
+    /// many together when it was last said.
+    counts: [u32; 4],
+    /// How many multiplications were done in this frame.
+    spent: u64,
+    /// What the textures of the frames that count what is seen from near stand for by their numbers, for those that
+    /// count; and those of what stays, for as long as it does.
+    named: VecDeque<(u32, HashMap<u32, Sources<u64>>)>,
+    lasting: HashMap<u32, Sources<u64>>,
+    /// How much each texture was seen from near lately: those the game draws, and those of the still scene by their
+    /// numbers.
+    near: HashMap<Sources<u64>, f32>,
+    near_still: HashMap<u32, f32>,
 }
 
 /// Images and their numbers in the list of textures.
@@ -849,10 +862,55 @@ const BROUGHT: usize = 4;
 pub const KEPT_FREE: u32 = ((JOBS + 1 + PEEKS) * (INPUTS + 1)) as u32;
 
 impl Cache {
-    /// A frame begins. `time` is in seconds.
-    pub fn begin(&mut self, frame: u32, time: f32) {
-        (self.frame, self.time) = (frame, time);
+    /// A frame begins. `time` is in seconds; `looking`: it counts how much of each texture is seen from near.
+    pub fn begin(&mut self, frame: u32, time: f32, looking: bool) {
+        (self.frame, self.time, self.spent) = (frame, time, 0);
         self.wishes.clear();
+        if looking {
+            // (a frame's count comes before SLOTS more frames are on their way)
+            while self.named.len() > SLOTS {
+                self.named.pop_front();
+            }
+            self.named.push_back((frame, HashMap::new()));
+        }
+    }
+
+    /// What the game draws shows its colours as this number in the list of textures, in this frame, or for as long as it
+    /// stays (`lasting`).
+    pub fn shown_as(&mut self, number: u32, wish: &Wish, lasting: bool) {
+        if lasting {
+            self.lasting.insert(number, wish.from);
+        } else if let Some((frame, named)) = self.named.back_mut()
+            && *frame == self.frame
+        {
+            named.insert(number, wish.from);
+        }
+    }
+
+    /// How often each texture was seen larger than it is in a frame that counted that, by their numbers.
+    pub fn looked(&mut self, frame: u32, counts: &[u32]) {
+        while self
+            .named
+            .front()
+            .is_some_and(|(made, _)| *made != frame && (frame.wrapping_sub(*made) as i32) > 0)
+        {
+            self.named.pop_front();
+        }
+        let named = self.named.front().filter(|(made, _)| *made == frame).map(|(_, named)| named);
+        // (what was seen a few seconds ago counts half as much)
+        const LATELY: f32 = 0.98;
+        self.near.values_mut().chain(self.near_still.values_mut()).for_each(|near| *near *= LATELY);
+        for (number, &count) in (0u32..).zip(counts).filter(|(_, count)| **count > 0) {
+            let drawn = named.and_then(|named| named.get(&number)).or(self.lasting.get(&number));
+            match drawn {
+                Some(from) => *self.near.entry(*from).or_default() += count as f32,
+                None => *self.near_still.entry(number).or_default() += count as f32,
+            }
+        }
+        if frame.is_multiple_of(1024) {
+            self.near.retain(|_, near| *near > 0.01);
+            self.near_still.retain(|_, near| *near > 0.01);
+        }
     }
 
     /// What there is for this, and whether that is all there will be. Otherwise more will be made.
@@ -880,7 +938,8 @@ impl Cache {
     }
 
     /// Records the making of what was asked for in this frame, and lets go of what nobody has asked for in a long time.
-    /// `slot` is the number of the frame's part of the store's lists. The network does about `most` multiplications.
+    /// `slot` is the number of the frame's part of the store's lists. The network does about `most` multiplications: as
+    /// many as it did come back.
     pub fn make(
         &mut self,
         work: &mut Work,
@@ -888,8 +947,9 @@ impl Cache {
         slot: u32,
         still: Option<&mut Still>,
         most: u64,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let (mut jobs, mut places) = (0, 0);
+        let open = still.as_ref().map_or(0, |still| still.open());
         let wishes = std::mem::take(&mut self.wishes);
         for wish in &wishes {
             let from = &wish.from;
@@ -944,7 +1004,14 @@ impl Cache {
             };
             self.leaving.extract_if(.., gone).for_each(|(_, _, images)| retire(images, work.held));
         }
-        Ok(())
+        let [thought, finer, brought, said] = &mut self.counts;
+        if self.frame.is_multiple_of(256) && *thought + *brought != *said {
+            *said = *thought + *brought;
+            say!(
+                "textures: {thought} thought about ({finer} drawn finer), {brought} from the shelf, {open} to go"
+            );
+        }
+        Ok(self.spent)
     }
 
     /// So many bytes may still be drawn finer of what the game draws.
@@ -1002,6 +1069,7 @@ impl Cache {
                     if maps.drawn_finer() {
                         left = left.saturating_sub(from.fine.map_or(0, |fine| fine.bytes()));
                     }
+                    self.counts[2] += 1;
                     // (what nobody came to see in the meantime nobody will)
                     let unseen = known.coming.replace((frame, maps, images));
                     unseen.into_iter().for_each(|(_, _, images)| retire(images, work.held));
@@ -1063,19 +1131,47 @@ impl Cache {
             }
         };
         let idle = self.mind.as_ref().is_none_or(|mind| mind.now.is_none());
+        let (near, near_still) = (&self.near, &self.near_still);
         let mut next = || {
-            let drawn = wishes.iter().find_map(open).map(|(wish, name)| {
-                let named = wish.named(store, slot, mine)?;
-                Ok::<_, Error>((Subject::Drawn(wish.from, name), named))
-            });
-            drawn.or_else(|| {
-                let want = still.as_deref_mut().and_then(|still| still.wants.pop_front())?;
-                let from = want.from;
-                Some(Ok((Subject::Still(want), from)))
-            })
+            // What was seen from nearest lately comes first; of what was seen as much, what the game draws, and of the
+            // still scene the largest
+            let mut drawn: Option<(Wish, _, f32)> = None;
+            for (wish, name) in wishes.iter().filter_map(open) {
+                let seen = near.get(&wish.from).copied().unwrap_or(0.0);
+                if drawn.as_ref().is_none_or(|(.., most)| seen > *most) {
+                    drawn = Some((wish, name, seen));
+                }
+            }
+            let mut standing: Option<(usize, f32)> = None;
+            for (at, want) in
+                still.as_deref().into_iter().flat_map(|still| still.wants.iter().enumerate())
+            {
+                let color = want.from.color.map(|(number, _)| number);
+                let seen = color.and_then(|number| near_still.get(&number)).copied().unwrap_or(0.0);
+                if standing.is_none_or(|(_, most)| seen > most) {
+                    standing = Some((at, seen));
+                }
+            }
+            let nearer =
+                |(_, seen): (usize, f32)| drawn.as_ref().is_none_or(|(.., most)| seen > *most);
+            if !standing.is_some_and(nearer)
+                && let Some((wish, name, seen)) = drawn
+            {
+                let named = wish.named(store, slot, mine);
+                return Some(named.map(|named| (Subject::Drawn(wish.from, name), named, seen)));
+            }
+            let (at, seen) = standing?;
+            let want = still.as_deref_mut()?.wants.remove(at)?;
+            let from = want.from;
+            Some(Ok((Subject::Still(want), from, seen)))
         };
         if idle {
-            let Some((mut subject, mut from)) = next().transpose()? else { return Ok(()) };
+            let Some((mut subject, mut from, seen)) = next().transpose()? else { return Ok(()) };
+            if seen > 0.0 {
+                let what = if matches!(subject, Subject::Drawn(..)) { "drawn" } else { "still" };
+                let [width, height] = from.size;
+                say!("next: a {what} texture of {width}x{height}, seen from near {seen:.0}");
+            }
             // (what there is no room for is not kept either: there may be some another time)
             if let Subject::Drawn(_, name) = &mut subject
                 && from.fine.is_some_and(|fine| fine.bytes() > left)
@@ -1096,7 +1192,7 @@ impl Cache {
         let Some((subject, thought)) = &mut mind.now else { return Ok(()) };
         if !thought.done() {
             full_barrier(&gpu.device, work.commands);
-            net.go_on(gpu, work.commands, store.texture_set, thought, most);
+            self.spent += net.go_on(gpu, work.commands, store.texture_set, thought, most);
         }
         if !thought.done() {
             return Ok(());
@@ -1121,6 +1217,8 @@ impl Cache {
                 let known = self.known.get_mut(from);
                 match (made, known) {
                     (Ok(((maps, images), kept)), known) => {
+                        self.counts[0] += 1;
+                        self.counts[1] += u32::from(maps.drawn_finer());
                         keep(&mut self.keeping, self.frame, *name, kept, work.held);
                         match known {
                             Some(known) => {
@@ -1138,6 +1236,8 @@ impl Cache {
             }
             Subject::Still(want) => match store.make_one(work, &want.from, Some(thought)) {
                 Ok(((maps, images), kept)) => {
+                    self.counts[0] += 1;
+                    self.counts[1] += u32::from(maps.drawn_finer());
                     keep(&mut self.keeping, self.frame, want.name, kept, work.held);
                     if let Some(still) = still {
                         let places = std::mem::take(&mut want.places);

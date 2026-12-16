@@ -5,6 +5,7 @@ use crate::geometry::{GLARE, GpuPart, GpuVertex, NOT_SEEN, Placed, Sizes, Struct
 use crate::glow::Shiner;
 use crate::gpu::{Buffer, Held, Work, full_barrier};
 use crate::matter::{Cache, Wish, Worn};
+use crate::renderer::SLOTS;
 use crate::store::{Finish, GpuMaterial, MOVING_FREE, MOVING_MATERIALS, Store};
 use crate::{Error, Result};
 use ash::vk;
@@ -548,7 +549,12 @@ impl Moving {
                 }),
             });
             let shown = shown.map(|one| one.map(|number| Store::moving_texture(slot, number)));
-            let worn = Wish::of(draw).and_then(|wish| cache.ask(&wish).0);
+            let wish = Wish::of(draw);
+            if let (Some(number), Some(wish)) = (shown[0], &wish) {
+                // (what is drawn once stays as long as the frame's part of the lists that has it)
+                cache.shown_as(number, wish, slot >= SLOTS as u32);
+            }
+            let worn = wish.and_then(|wish| cache.ask(&wish).0);
             let bare = worn.as_deref().unwrap_or(&Worn::BARE);
             materials.push(GpuMaterial::moving(shown, bare, draw, store.levels));
             self.worn.extend(worn);

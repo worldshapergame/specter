@@ -394,6 +394,8 @@ struct Frame
     Grain* grains; // one for each kind of material; or nothing
     float grey;     // as bright a share of white as what is of the usual brightness is shown,
     float contrast; // and the power to which light is taken around that
+    // For each texture, how often it was seen larger than it is, where drawing it finer shows: if FRAME_LOOKING says so
+    uint* looked;
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
@@ -406,6 +408,8 @@ struct Frame
 
 // The scene says where the world ends in sky: light comes from nowhere else.
 static const uint FRAME_CLOSED = 1;
+// Some pixels of this frame count what they see of each texture in `looked`.
+static const uint FRAME_LOOKING = 2;
 
 static const uint VIEW_COLOR = 0;
 static const uint VIEW_NORMAL = 1;
@@ -718,6 +722,20 @@ float4 colorsAt<P : Print>(Material m, int number, Maps maps, Maps before, float
         color.a = 1;
     float share = before.finer() == 0 ? comesIn(m) : 1;
     return share < 1 ? lerp(texel(number, uv, footprint, m.flags), color, share) : color;
+}
+
+// Counts how much larger than it is a texture is seen here: three for more than twice, one for less. What is seen as large as
+// it is or smaller gains nothing from being drawn finer, and counts nothing.
+void looked(Material m, Slant wide)
+{
+    if (m.base < 0)
+        return;
+    uint2 size;
+    uint levels;
+    textures[m.base].GetDimensions(0, size.x, size.y, levels);
+    float level = log2(max(min(length(wide.narrow * size), length(wide.wide * size)), 1e-6));
+    if (level < 0)
+        InterlockedAdd(frame->looked[m.base], level < -1 ? 3u : 1u);
 }
 
 // A game may lay one more texture over the others, so that they look less blurred from near or less alike from afar. Where

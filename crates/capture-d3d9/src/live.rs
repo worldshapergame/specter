@@ -142,6 +142,8 @@ struct Job {
     haul: Haul,
     lamps: Vec<Lamp>,
     flickers: Vec<f32>,
+    /// How many microseconds the card has had nothing to do, as DXVK counts them; not from a DXVK that does not.
+    idle: Option<u64>,
 }
 
 /// DXVK's command thread is at the place in the game's frame where the picture goes.
@@ -178,6 +180,9 @@ unsafe extern "system" fn record(
                 lamps: &job.lamps,
                 flickers: &job.flickers,
             };
+            if let Some(idle) = job.idle {
+                renderer.idle(idle);
+            }
             let recorded = some.then(|| renderer.record(&job.shot, seen, Some(target)));
             if renderer.lost() {
                 job.shared.lost.store(true, Relaxed);
@@ -234,6 +239,7 @@ impl Live {
             lock,
             loader: made.loader,
             ngx: made.abilities.ngx,
+            matrix: made.abilities.cooperative_matrix,
         };
         // SAFETY: the device is live by the caller's word.
         let window = unsafe { focus_window(device) };
@@ -1014,7 +1020,10 @@ impl Live {
             let meter = self.known.as_ref().map_or(1.0, |known| known.units_per_meter);
             self.carried.mark(&shot.camera, meter, &mut lamps);
             let shared = self.shared.clone();
-            let job = Job { shared, shot, target: (width, height), haul, lamps, flickers };
+            type Idle = unsafe extern "system" fn(*mut c_void) -> u64;
+            let idle = dxvk::function("specter_gpu_idle\0")
+                .map(|idle| std::mem::transmute::<*const c_void, Idle>(idle)(device.0));
+            let job = Job { shared, shot, target: (width, height), haul, lamps, flickers, idle };
             let job = Box::into_raw(Box::new(job));
             let result = std::mem::transmute::<*const c_void, Record>(hand_in)(
                 device.0,

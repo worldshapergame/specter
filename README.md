@@ -11,7 +11,7 @@ scene. Garry's Mod comes first. The engine knows nothing about any one game, so 
 | 1 | Specter's `d3d9.dll` runs the game on Vulkan with ray tracing switched on | done |
 | 2 | The game's scene in the ray tracer: map, props, characters, effects, mirrors, water | done |
 | 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | done |
-| 4 | Materials and surface depth from plain game textures | under way: metals by wavelength, bumps and shine from the game's own pictures, and real depth where those have bumps |
+| 4 | Materials and surface depth from plain game textures | under way: metals by wavelength, bumps and shine from the game's own pictures, real depth where those have bumps, and textures drawn four times finer |
 | 5 | Refraction, colour splitting, caustics, thin films, fog, and simulations of its own for water and other fluids, smoke and fire | |
 | 6 | Traced sound | |
 | 7 | Frame generation, AMD cards, Linux | |

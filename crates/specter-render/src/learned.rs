@@ -27,8 +27,8 @@ pub fn known() -> Cow<'static, [u8]> {
     }
 }
 
-/// And what the one knows that draws textures finer, by what tools/matter/sharpen.py taught it; `SPECTER_FINER` names
-/// another file, or says `off`.
+/// And what the one knows that draws textures finer: PBRify's SPAN upscaler, as tools/matter/export_span.py writes it.
+/// `SPECTER_FINER` names another file, or says `off`.
 pub fn finer() -> Cow<'static, [u8]> {
     match specter_settings::var("SPECTER_FINER").as_deref() {
         Some("off") => Cow::Borrowed(&[]),
@@ -36,12 +36,14 @@ pub fn finer() -> Cow<'static, [u8]> {
             say!("{path}: {error}");
             Vec::new()
         })),
-        None => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/finer.bin"))),
+        None => Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/span.bin"))),
     }
 }
 
 /// What runs it.
 pub const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/net.spv"));
+/// CLOSE on the card's matrix units, for cards that have them.
+const MATRIX_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/net_matrix.spv"));
 
 const LEVELS: usize = 5;
 /// For each place: which way it leans (2), how rough, how much metal, how high, how much light was painted in; and two
@@ -54,7 +56,7 @@ const TOLD: u32 = 8;
 pub const MARGIN: u32 = 32;
 const HIDDEN: u64 = 256;
 
-/// `Job` in shaders/net.slang.
+/// `Job` in shaders/net_job.slang.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Job {
@@ -91,37 +93,43 @@ mod step {
     pub const DRAW: u32 = 9;
     pub const PACK: u32 = 10;
     pub const INNER: u32 = 11;
+    pub const MATRIX: u32 = 12;
 }
 const ONLY_MORE: u32 = 1;
 const ADDS: u32 = 2;
 const HAS_HOLES: u32 = 4;
-const BY_CHANCE: u32 = 8;
 const HEIGHTS: u32 = 16;
+const SILU_IN: u32 = 32;
+const GATE: u32 = 64;
 
 pub struct Net {
     layout: vk::PipelineLayout,
     kernel: Kernel,
+    /// What does CLOSE on the card's matrix units, where it has them.
+    matrix: Option<Kernel>,
     weights: Buffer,
     wide: [u32; LEVELS],
     deep: [u32; LEVELS],
     clues: Vec<[f32; CLUE]>,
-    finer: Option<Finer>,
+    finer: Option<Span>,
 }
 
-/// What draws textures finer than they are: tools/matter/finer.py.
-struct Finer {
+/// What draws textures finer than they are: SPAN (tools/matter/export_span.py), 21 layers of 3 by 3 places, with so many
+/// numbers for each place, and in so many blocks of three.
+struct Span {
     weights: Buffer,
-    wide: [u32; FINER_LEVELS],
-    deep: [u32; FINER_LEVELS],
-    last: u32,
 }
 
-const FINER_LEVELS: usize = 3;
-/// So much finer, and so many numbers are said of each place for that.
+const WIDE: u32 = 48;
+const BLOCKS: usize = 6;
+/// So much finer, and so many numbers are said of each place for that: the colours of each new one, and what its height
+/// is drawn from.
 const BY: u32 = 4;
 const SAID: u32 = 4 * BY * BY;
-/// Larger textures are drawn piece by piece.
+/// Textures larger than this become only half as much finer.
 const PIECE: u32 = 512;
+/// And all are drawn piece by piece, each so large, with what lies around it.
+const CUT: u32 = 256;
 
 /// A texture that is to be drawn finer, and where that goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -194,6 +202,8 @@ struct Steps {
     /// How large the first level is.
     size: [u32; 2],
     all: Vec<(Job, [u32; 3], u64)>,
+    /// CLOSE may be done on the card's matrix units.
+    matrix: bool,
 }
 
 impl Steps {
@@ -216,6 +226,16 @@ impl Steps {
             49..=160 => 8,
             _ => 4,
         };
+        // (the matrix units take 16 numbers of 16 places at once, from where 16 bytes begin)
+        let fits = |numbers: u32| numbers.is_multiple_of(16) && numbers <= 64;
+        if self.matrix
+            && job.step == step::CLOSE
+            && fits(job.into)
+            && fits(job.outof)
+            && job.weights.is_multiple_of(16)
+        {
+            (job.step, job.places) = (step::MATRIX, 64);
+        }
         self.push(job, cost);
     }
 
@@ -352,13 +372,18 @@ impl Net {
             )?;
             (layout, Kernel::new(&gpu.device, layout, CODE)?)
         };
-        let mut net = Net { layout, kernel, weights, wide, deep, clues, finer: None };
+        // (`SPECTER_MATRIX=off` leaves them out, to compare)
+        let off = std::env::var("SPECTER_MATRIX").is_ok_and(|matrix| matrix == "off");
+        let matrix = (gpu.matrix && !off).then(|| Kernel::new(&gpu.device, layout, MATRIX_CODE));
+        let matrix = matrix.transpose().map_err(|error| say!("no matrix units: {error}")).ok();
+        let matrix = matrix.flatten();
+        let mut net = Net { layout, kernel, matrix, weights, wide, deep, clues, finer: None };
         let (_, used) = net.steps(&Look::of([32; 2], 0, false), &Buffer::default());
         if used != rest.len() as u64 {
             return Err(bad());
         }
         if !finer.is_empty() {
-            let read = Finer::new(gpu, finer);
+            let read = Span::new(gpu, finer);
             net.finer = read.map_err(|error| say!("textures stay as they are: {error}")).ok();
         }
         Ok(net)
@@ -384,7 +409,7 @@ impl Net {
     pub fn room(&self, gpu: &Gpu, inner: [u32; 2]) -> Result<Buffer> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
         let sizes = [PIECE, 2 * PIECE].map(|side| Fine::of([side; 2], true));
-        let finer = |finer: &Finer| {
+        let finer = |finer: &Span| {
             sizes.iter().flatten().map(|fine| finer.places(fine).bytes).max().unwrap_or(0)
         };
         let size = self.bytes(inner) + self.finer.as_ref().map_or(0, finer);
@@ -411,7 +436,9 @@ impl Net {
         let (layers, end) = self.places(size);
         let at = |level: usize| layers[level].map(|place| room + place);
         let wide = self.wide;
-        let mut steps = Steps { weights: self.weights.address, used: 0, size, all: Vec::new() };
+        let matrix = self.matrix.is_some();
+        let mut steps =
+            Steps { weights: self.weights.address, used: 0, size, all: Vec::new(), matrix };
         let (leans, kind) =
             look.leans.map_or((-1, 0), |(number, kind)| (number as i32, kind as u32));
         let (inner, linear) = (look.size, u32::from(look.linear));
@@ -475,7 +502,7 @@ impl Net {
         let mut fine = None;
         if let Some((finer, wish)) = self.finer.as_ref().zip(look.fine) {
             let behind = self.bytes(look.size).next_multiple_of(16);
-            steps.extend(finer.steps(&wish, look, room + behind));
+            steps.extend(finer.steps(&wish, look, room + behind, matrix));
             fine = Some((wish, behind + finer.places(&wish).blocks));
         }
         let linear = look.linear;
@@ -509,14 +536,22 @@ impl Net {
         textures: vk::DescriptorSet,
         thought: &mut Thought,
         mut most: u64,
-    ) {
-        let device = &gpu.device;
+    ) -> u64 {
+        let (device, all) = (&gpu.device, most);
         // SAFETY: the kernel and the list belong together, and who calls holds all it works on until the commands have run.
         unsafe {
             let point = vk::PipelineBindPoint::COMPUTE;
-            device.cmd_bind_pipeline(commands, point, self.kernel.pipeline);
             device.cmd_bind_descriptor_sets(commands, point, self.layout, 0, &[textures], &[]);
+            let mut bound = None;
             while let Some((job, [x, y, z], cost)) = thought.steps.get(thought.next) {
+                let kernel = match (job.step, &self.matrix) {
+                    (step::MATRIX, Some(matrix)) => matrix,
+                    _ => &self.kernel,
+                };
+                if bound != Some(kernel.pipeline) {
+                    device.cmd_bind_pipeline(commands, point, kernel.pipeline);
+                    bound = Some(kernel.pipeline);
+                }
                 let row = (cost / u64::from(*y)).max(1);
                 let rows = (most / row).clamp(1, u64::from(y - thought.row)) as u32;
                 let job = Job { first: thought.row, ..*job };
@@ -534,12 +569,16 @@ impl Net {
                 }
             }
         }
+        all - most
     }
 
     pub fn free(self, gpu: &Gpu) {
         // SAFETY: the caller knows the card is done with all that was made with it.
         unsafe {
             gpu.device.destroy_pipeline(self.kernel.pipeline, None);
+            if let Some(matrix) = self.matrix {
+                gpu.device.destroy_pipeline(matrix.pipeline, None);
+            }
             gpu.device.destroy_pipeline_layout(self.layout, None);
         }
         gpu.free(self.weights);
@@ -565,77 +604,95 @@ fn known_to(gpu: &Gpu, learned: &[u8]) -> Result<Buffer> {
 
 /// Where everything lies while a texture is drawn finer, in bytes from where its room begins.
 struct Drawing {
-    layers: Vec<[u64; 2]>,
-    /// What is said of each place of a piece.
-    said: u64,
+    /// Six layers of `WIDE` numbers for each place of a piece. What is said of each place takes the room of the first two
+    /// at the end, and what the texture tells of it is in the fourth at first.
+    layers: [u64; 6],
     /// The picture half as fine, not packed yet.
     halves: u64,
     blocks: u64,
     bytes: u64,
 }
 
-impl Finer {
+impl Span {
     fn new(gpu: &Gpu, learned: &[u8]) -> Result<Self> {
         let bad = || Error("the file of what draws them finer is broken".into());
-        const NUMBERS: usize = 2 * FINER_LEVELS + 1;
-        let (head, rest) = learned.split_at_checked(8 + 4 * NUMBERS).ok_or_else(bad)?;
-        let numbers: Vec<u32> =
-            head[8..].as_chunks().0.iter().map(|four| u32::from_le_bytes(*four)).collect();
-        if &head[..8] != b"finer 01" {
+        let (head, rest) = learned.split_at_checked(16).ok_or_else(bad)?;
+        let [wide, blocks] =
+            [8, 12].map(|at| u32::from_le_bytes(head[at..at + 4].try_into().unwrap()));
+        if &head[..8] != b"span 01 " || wide != WIDE || blocks as usize != BLOCKS {
             return Err(bad());
         }
-        let wide = std::array::from_fn(|level| numbers[level]);
-        let deep = std::array::from_fn(|level| numbers[FINER_LEVELS + level]);
-        let weights = known_to(gpu, rest)?;
-        let finer = Finer { weights, wide, deep, last: numbers[NUMBERS - 1] };
-        let layers = finer.places(&Fine { size: [16; 2], half: false, heights: true }).layers;
-        if finer.think([16 + 2 * MARGIN; 2], &layers, 0, 0).used != rest.len() as u64 {
-            gpu.free(finer.weights);
+        let span = Span { weights: known_to(gpu, rest)? };
+        let around = [16 + 2 * MARGIN; 2];
+        if span
+            .think(
+                around,
+                &span.places(&Fine { size: [16; 2], half: false, heights: true }),
+                0,
+                false,
+            )
+            .used
+            != rest.len() as u64
+        {
+            gpu.free(span.weights);
             return Err(bad());
         }
-        Ok(finer)
+        Ok(span)
     }
 
     fn places(&self, fine: &Fine) -> Drawing {
-        let piece = fine.size.map(|side| side.min(PIECE) + 2 * MARGIN);
-        let (layers, said) = layers(0, piece, &self.wide);
+        let piece = fine.size.map(|side| side.min(CUT) + 2 * MARGIN);
         let area = |size: [u32; 2]| u64::from(size[0]) * u64::from(size[1]);
-        let halves = said + area(piece) * u64::from(SAID) * 2;
+        let layer = (area(piece) * u64::from(WIDE) * 2).next_multiple_of(16);
+        let layers = std::array::from_fn(|at| at as u64 * layer);
+        let halves = 6 * layer;
         let blocks = halves + 4 * area(fine.size) * 8;
-        Drawing { layers, said, halves, blocks, bytes: blocks + fine.bytes() }
+        Drawing { layers, halves, blocks, bytes: blocks + fine.bytes() }
     }
 
-    /// What the network does with one piece, which is in the second of its first two layers.
-    fn think(&self, size: [u32; 2], layers: &[[u64; 2]], room: u64, said: u64) -> Steps {
-        let at = |level: usize| layers[level].map(|place| room + place);
-        let wide = self.wide;
-        let mut steps = Steps { weights: self.weights.address, used: 0, size, all: Vec::new() };
-        let [a, b] = at(0);
-        steps.close(0, [b, a], [TOLD, wide[0]], ONLY_MORE);
-        for level in 0..FINER_LEVELS {
-            if level > 0 {
-                let both = [at(level - 1)[0], at(level)[0]];
-                steps.smaller(level, both, [wide[level - 1], wide[level]]);
-            }
-            for _ in 0..self.deep[level] {
-                steps.block(level, at(level), wide[level], level == 0);
-            }
+    /// What the network does with one piece, of which READ put what is known in the fourth layer.
+    fn think(&self, size: [u32; 2], places: &Drawing, room: u64, matrix: bool) -> Steps {
+        let [feature, first, x, one, two, cat] = places.layers.map(|at| room + at);
+        let weights = self.weights.address;
+        let mut steps = Steps { weights, used: 0, size, all: Vec::new(), matrix };
+        let close =
+            |steps: &mut Steps, [from, to]: [u64; 2], [into, outof]: [u32; 2], other, flags| {
+                let job =
+                    Job { from, other, to, into, outof, step: step::CLOSE, flags, ..Job::zeroed() };
+                let weights = u64::from(outof) * (u64::from(into) * 9 + 1);
+                steps.add(0, job, weights, weights);
+            };
+        close(&mut steps, [one, feature], [TOLD, WIDE], 0, 0);
+        for block in 0..BLOCKS {
+            // (the first two blocks' own are kept, those of the rest are made where they were)
+            let from = [feature, first, x][block.min(2)];
+            let to = if block == 0 { first } else { x };
+            close(&mut steps, [from, one], [WIDE; 2], 0, 0);
+            close(&mut steps, [one, two], [WIDE; 2], 0, SILU_IN);
+            close(&mut steps, [two, to], [WIDE; 2], from, SILU_IN | GATE);
         }
-        for level in (0..FINER_LEVELS - 1).rev() {
-            steps.larger(level, at(level + 1), at(level)[0], [wide[level + 1], wide[level]]);
-            for _ in 0..if level == 0 { self.last } else { self.deep[level] } {
-                steps.block(level, at(level), wide[level], level == 0);
-            }
+        close(&mut steps, [x, two], [WIDE; 2], 0, 0);
+        // What all of those say together: what the first layer said, the last, the first block, and the last's first
+        for (from, flags) in [(feature, 0), (two, ADDS), (first, ADDS), (one, ADDS | SILU_IN)] {
+            let job =
+                Job { from, other: cat, to: cat, into: WIDE, outof: WIDE, flags, ..Job::zeroed() };
+            steps.point(0, job);
         }
-        steps.close(0, [a, room + said], [wide[0], SAID], 0);
+        close(&mut steps, [cat, feature], [WIDE, SAID], 0, 0);
         steps
     }
 
     /// All that is to be done for a texture.
-    fn steps(&self, fine: &Fine, look: &Look, room: u64) -> Vec<(Job, [u32; 3], u64)> {
+    fn steps(
+        &self,
+        fine: &Fine,
+        look: &Look,
+        room: u64,
+        matrix: bool,
+    ) -> Vec<(Job, [u32; 3], u64)> {
         let places = self.places(fine);
         let mut all = Vec::new();
-        let (across, down) = (fine.size[0].div_ceil(PIECE), fine.size[1].div_ceil(PIECE));
+        let (across, down) = (fine.size[0].div_ceil(CUT), fine.size[1].div_ceil(CUT));
         let (chain, ..) = levels(fine.drawn());
         let (heights, blocks) = (if fine.heights { HEIGHTS } else { 0 }, room + places.blocks);
         let shown = Job {
@@ -646,20 +703,16 @@ impl Finer {
             ..Job::zeroed()
         };
         for (x, y) in (0..down).flat_map(|y| (0..across).map(move |x| (x, y))) {
-            let first = [x * PIECE, y * PIECE];
-            let size = [0, 1].map(|i| (fine.size[i] - first[i]).min(PIECE));
+            let first = [x * CUT, y * CUT];
+            let size = [0, 1].map(|i| (fine.size[i] - first[i]).min(CUT));
             let around = size.map(|side| side + 2 * MARGIN);
-            let layers = layers(0, around, &self.wide).0;
             let hints = [first[0], first[1], 0, 0, 0, 0, 0, 0];
-            let mut think = self.think(around, &layers, room, places.said);
-            let to = room + layers[0][1];
-            let holes = if fine.heights { 0 } else { HAS_HOLES };
-            let read = Job { to, step: step::READ, flags: BY_CHANCE | holes, hints, ..shown };
-            let mut steps = Steps { weights: 0, used: 0, size: around, all: Vec::new() };
+            let read = Job { to: room + places.layers[3], step: step::READ, hints, ..shown };
+            let mut steps = Steps { weights: 0, used: 0, size: around, all: Vec::new(), matrix };
             steps.push(Job { size: around, before: around, ..read }, 16);
-            steps.all.append(&mut think.all);
+            steps.all.append(&mut self.think(around, &places, room, matrix).all);
             let draw = Job {
-                from: room + places.said,
+                from: room + places.layers[0],
                 other: room + places.halves,
                 to: if fine.half { 0 } else { blocks },
                 before: around,
@@ -672,7 +725,7 @@ impl Finer {
             steps.push(draw, 400);
             all.append(&mut steps.all);
         }
-        let mut steps = Steps { weights: 0, used: 0, size: [0; 2], all };
+        let mut steps = Steps { weights: 0, used: 0, size: [0; 2], all, matrix };
         for (number, level) in (u32::from(fine.half)..).zip(&chain).skip(usize::from(!fine.half)) {
             let pack = Job {
                 other: room + places.halves,
