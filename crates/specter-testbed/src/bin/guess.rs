@@ -1,9 +1,10 @@
-//! Has the network look at pictures, as it does in a game: `guess <net.bin> <folder> [judged, or span.bin]`.
+//! Has the network look at pictures, as it does in a game: `guess <net.bin> <folder> [judged, or span.bin [dat.bin]]`.
 //!
 //! For each `<name>.rgba` in the folder (width, height, the clues as 32-bit numbers or none, then four bytes for each
 //! pixel) it writes `<name>.each`, `.kinds`, `.whole` and `.verdict`: what tools/matter/net.py answers, and what follows
 //! from that, as 32-bit numbers. tools/matter/same.py compares the two. With `judged` behind the folder it writes only
-//! the last; with the file of what draws textures finer, only `<name>.dds`: that texture, with heights for an alpha.
+//! the last; with the file of what draws textures finer, only `<name>.dds`: that texture, with heights for an alpha; and
+//! with DAT's behind it, as DAT draws it.
 
 use specter_core::clues::{ALL, CLUES, Clues};
 use specter_core::scene::{Pixels, Texture};
@@ -54,12 +55,14 @@ fn dds([width, height]: [u32; 2], blocks: &[u8]) -> Vec<u8> {
 fn main() -> Any<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [net, folder, only @ ..] = &args[..] else {
-        return Err("guess <net.bin> <folder> [judged, or span.bin]".into());
+        return Err("guess <net.bin> <folder> [judged, or span.bin [dat.bin]]".into());
     };
     let renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, Options::from_env())?;
     let store = renderer.store();
     let finer = only.first().filter(|only| *only != "judged").map(std::fs::read).transpose()?;
-    let net = store.net(&std::fs::read(net)?, finer.as_deref().unwrap_or_default())?;
+    let finest = only.get(1).map(std::fs::read).transpose()?;
+    let both = [finer.as_deref().unwrap_or_default(), finest.as_deref().unwrap_or_default()];
+    let net = store.net(&std::fs::read(net)?, both)?;
     let (mut spent, mut count) = (0.0, 0);
     for entry in std::fs::read_dir(folder)? {
         let path = entry?.path();
@@ -84,7 +87,7 @@ fn main() -> Any<()> {
         };
         let start = Instant::now();
         if finer.is_some() {
-            let (fine, blocks) = store.draw(&net, &texture, true)?;
+            let (fine, blocks) = store.draw(&net, &texture, true, finest.is_some())?;
             spent += start.elapsed().as_secs_f64();
             count += 1;
             std::fs::write(path.with_extension("dds"), dds(fine.drawn(), &blocks))?;

@@ -6,6 +6,7 @@ use crate::kernel::Kernel;
 use crate::learned::{Fine, Look, MARGIN, Net, Thought};
 use crate::moving::{BASES, Drawn};
 use crate::renderer::SLOTS;
+use crate::shelf;
 use crate::shelf::{Coming, Name, Shelf};
 use crate::store::{Answer, Maps, Shown, Still, Store};
 use crate::{Error, Result};
@@ -140,8 +141,10 @@ pub struct Made {
 
 /// What was made, where the CPU can read it.
 pub struct Kept {
+    /// What its file begins with.
+    head: &'static [u8; 8],
     /// How large the pictures are, and how large that of the grain is; then how large the texture was that was drawn finer,
-    /// and how: the bits of `fine`.
+    /// and how: the bits of `fine`. Of one drawn finer still, only how large that texture was and how.
     sizes: [[u32; 2]; 4],
     blocks: Buffer,
 }
@@ -149,6 +152,8 @@ pub struct Kept {
 /// What a file begins with that has such pictures: this, then how large they are.
 const HEAD: &[u8; 8] = b"specter3";
 const HEADED: usize = HEAD.len() + 32;
+/// And one that has a texture that DAT drew finer still (crate::dat).
+const FINEST: &[u8; 8] = b"finest01";
 
 mod fine {
     pub const THERE: u32 = 1;
@@ -162,12 +167,72 @@ fn finer(linear: bool) -> (&'static str, vk::Format) {
     ("finer", if linear { vk::Format::BC3_SRGB_BLOCK } else { vk::Format::BC3_UNORM_BLOCK })
 }
 
+/// The bits that say how a texture was drawn finer.
+fn how(fine: &Fine, linear: bool) -> u32 {
+    let half = if fine.half { fine::HALF } else { 0 };
+    let heights = if fine.heights { fine::HEIGHTS } else { 0 };
+    let linear = if linear { fine::LINEAR } else { 0 };
+    fine::THERE | half | heights | linear
+}
+
+/// Records the making of the picture of a texture drawn finer still, out of what `thought` made; and all of it, once the
+/// commands have run, if `keep`.
+pub fn finest(
+    work: &mut Work,
+    thought: &Thought,
+    keep: bool,
+) -> Result<((Image, Fine), Option<Kept>)> {
+    let (fine, at) = thought.fine.ok_or_else(|| Error("nothing drawn finer still".into()))?;
+    let (levels, what) = (levels(fine.drawn()).0, finer(thought.linear));
+    let made = image(work, what, thought.raw, &levels, (at / BLOCK, BLOCK))?;
+    let size = fine.bytes();
+    let told = vk::BufferUsageFlags::TRANSFER_DST;
+    let to =
+        keep.then(|| work.gpu.buffer("kept finer still", size, told, MemoryLocation::GpuToCpu));
+    let kept = match to.transpose() {
+        Ok(kept) => kept,
+        Err(error) => {
+            work.held.images.push(made);
+            return Err(error);
+        }
+    };
+    let kept = kept.map(|to| {
+        let copy = [vk::BufferCopy { src_offset: at, dst_offset: 0, size }];
+        // SAFETY: both are as large as that, and held until the commands have run.
+        unsafe { work.gpu.device.cmd_copy_buffer(work.commands, thought.raw, to.raw, &copy) };
+        let sizes = [fine.size, [how(&fine, thought.linear), 0], [0; 2], [0; 2]];
+        Kept { head: FINEST, sizes, blocks: to }
+    });
+    Ok(((made, fine), kept))
+}
+
+/// The same out of what was kept of it.
+pub fn restore_finest(work: &mut Work, kept: &[u8]) -> Result<(Image, Fine)> {
+    let bad = || Error("what was kept is broken".into());
+    let (head, data) = kept.split_at_checked(HEADED).ok_or_else(bad)?;
+    let (name, sizes) = head.split_at(FINEST.len());
+    let side = |at: usize| u32::from_le_bytes(std::array::from_fn(|i| sizes[at * 4 + i]));
+    let how = side(2);
+    let fine = Fine::of([side(0), side(1)], how & fine::HEIGHTS != 0).ok_or_else(bad)?;
+    if name != FINEST || how & fine::THERE == 0 || fine.half != (how & fine::HALF != 0) {
+        return Err(bad());
+    }
+    if data.len() as u64 != fine.bytes() {
+        return Err(bad());
+    }
+    let from = work.gpu.staging("kept", data)?;
+    let (raw, _) = (from.raw, work.held.buffers.push(from));
+    let levels = levels(fine.drawn()).0;
+    let made = image(work, finer(how & fine::LINEAR != 0), raw, &levels, (0, BLOCK))?;
+    Ok((made, fine))
+}
+
 impl Kept {
     /// As `restore` takes it.
     pub fn bytes(&mut self) -> Option<Vec<u8>> {
         let sizes = self.sizes.map(|size| size.map(u32::to_le_bytes));
         let blocks = self.blocks.bytes()?;
-        Some([HEAD, sizes.as_flattened().as_flattened(), blocks].concat())
+        Some([self.head, sizes.as_flattened().as_flattened(), blocks].concat())
     }
 
     pub fn buffer(self) -> Buffer {
@@ -450,13 +515,10 @@ impl Matter {
                         device.cmd_copy_buffer(commands, raw, to.raw, &part);
                     }
                 }
-                let (size, how) = fine.as_ref().map_or(([0; 2], 0), |(_, fine, _)| {
-                    let half = if fine.half { fine::HALF } else { 0 };
-                    let heights = if fine.heights { fine::HEIGHTS } else { 0 };
-                    let linear = if linear { fine::LINEAR } else { 0 };
-                    (fine.size, fine::THERE | half | heights | linear)
-                });
-                Some(Kept { sizes: [from.size, small, size, [how, 0]], blocks: to })
+                let (size, how) = fine
+                    .as_ref()
+                    .map_or(([0; 2], 0), |(_, fine, _)| (fine.size, how(fine, linear)));
+                Some(Kept { head: HEAD, sizes: [from.size, small, size, [how, 0]], blocks: to })
             }
             _ => None,
         };
@@ -780,6 +842,9 @@ pub struct Cache {
     /// How many textures were thought about, how many of those drawn finer, how many brought from the shelf, and that
     /// many together when it was last said.
     counts: [u32; 4],
+    /// What draws them finer still; and how many it drew so, and brought from the shelf.
+    better: Option<Better>,
+    finest: [u32; 2],
     /// How many multiplications were done in this frame.
     spent: u64,
     /// What the textures of the frames that count what is seen from near stand for by their numbers, for those that
@@ -806,6 +871,8 @@ struct Known {
     /// Nothing more will be known of it.
     full: bool,
     called: Called,
+    /// It is drawn finer still, or on its way to that, or nothing is to be.
+    finest: bool,
 }
 
 /// What is known of the name that something has on the shelf.
@@ -825,6 +892,48 @@ struct Mind {
     /// So many frames it has waited to see again what else its maps are made of.
     waits: u32,
 }
+
+/// What draws textures finer still, in the time that frames leave (crate::dat).
+#[derive(Default)]
+struct Better {
+    /// Where it does: made once there is something to draw.
+    room: Option<Buffer>,
+    now: Option<Refining>,
+    /// What it drew before, coming from the shelf beside that.
+    bringing: Vec<Refining>,
+}
+
+/// So many of those come from the shelf at once.
+const BRINGS: usize = 4;
+
+struct Refining {
+    subject: Finer,
+    /// What it is called on the shelf.
+    name: Option<Name>,
+    doing: Doing,
+    /// So many frames in a row it waited to see again what it draws.
+    waits: u32,
+}
+
+/// What it draws finer still: something the game draws, or something in the still scene.
+enum Finer {
+    Drawn(Sources<u64>),
+    Still(Want),
+}
+
+enum Doing {
+    Bringing(Coming),
+    Thinking(Thought),
+}
+
+/// Whether DAT may draw it finer still: SPAN drew it, and nothing is on its way to it.
+fn ready_finest(known: &Known) -> bool {
+    known.full && !known.finest && known.coming.is_none() && known.worn.maps.drawn_finer()
+}
+
+/// So many frames what draws something waits to see it again, and what draws it finer still.
+const PATIENCE: u32 = 60;
+const PATIENCE_FINEST: u32 = 900;
 
 /// What it thinks about: something the game draws, or the next thing in the still scene.
 enum Subject {
@@ -858,8 +967,9 @@ const PEEKS: usize = 16;
 const BROUGHT: usize = 4;
 
 /// So many numbers of a frame's own part of the list of textures are kept for what its maps are made of, then for what is
-/// thought about, and for what is told apart.
-pub const KEPT_FREE: u32 = ((JOBS + 1 + PEEKS) * (INPUTS + 1)) as u32;
+/// thought about, what is drawn finer still, and what is told apart.
+pub const KEPT_FREE: u32 = ((JOBS + 2 + PEEKS) * (INPUTS + 1)) as u32;
+const FINEST_AT: usize = (JOBS + 1) * (INPUTS + 1);
 
 impl Cache {
     /// A frame begins. `time` is in seconds; `looking`: it counts how much of each texture is seen from near.
@@ -926,9 +1036,13 @@ impl Cache {
         if let Some((_, maps, images)) = known.coming.take_if(|(made, ..)| there(made)) {
             let next = Worn { maps, before: known.worn.maps, since: self.time };
             let old = std::mem::replace(&mut known.worn, Arc::new(next));
-            let images = std::mem::replace(&mut known.images, images);
-            if !images.is_empty() {
-                self.leaving.push((self.time, Some(old), images));
+            // (what the new maps still have stays: one drawn finer still has only another picture of its colours)
+            let mut kept = std::mem::take(&mut known.images);
+            let gone: Named = kept.extract_if(.., |(number, _)| !maps.has(*number)).collect();
+            kept.extend(images);
+            known.images = kept;
+            if !gone.is_empty() {
+                self.leaving.push((self.time, Some(old), gone));
             }
         }
         if !known.full && known.coming.is_none() {
@@ -939,14 +1053,14 @@ impl Cache {
 
     /// Records the making of what was asked for in this frame, and lets go of what nobody has asked for in a long time.
     /// `slot` is the number of the frame's part of the store's lists. The network does about `most` multiplications: as
-    /// many as it did come back.
+    /// many as it did come back. `finest`: what is left of those may draw textures finer still.
     pub fn make(
         &mut self,
         work: &mut Work,
         store: &Store,
         slot: u32,
-        still: Option<&mut Still>,
-        most: u64,
+        mut still: Option<&mut Still>,
+        (most, finest): (u64, bool),
     ) -> Result<u64> {
         let (mut jobs, mut places) = (0, 0);
         let open = still.as_ref().map_or(0, |still| still.open());
@@ -975,15 +1089,28 @@ impl Cache {
                 coming = Some((self.frame, made.0, made.1));
             }
             let (worn, last) = (Arc::new(Worn::BARE), self.frame);
-            let called = Called::Unasked;
-            let known = Known { worn, images: Vec::new(), coming, last, full, called };
+            let (called, finest) = (Called::Unasked, false);
+            let known = Known { worn, images: Vec::new(), coming, last, full, called, finest };
             self.known.insert(*from, known);
         }
         if let Some(shelf) = &store.shelf {
             self.recall(work, store, shelf, slot, &wishes)?;
         }
         if let Some(net) = &store.net {
-            self.think(work, store, net, slot, (&wishes, still), most)?;
+            // (while DAT draws one finer still, what is new gets three quarters: there is always something new to think
+            // about where things move, and DAT would wait for ever)
+            let thinking = |now: &Refining| matches!(now.doing, Doing::Thinking(_));
+            let refining = finest
+                && self
+                    .better
+                    .as_ref()
+                    .and_then(|better| better.now.as_ref())
+                    .is_some_and(thinking);
+            let first = if refining { most - most / 4 } else { most };
+            self.think(work, store, net, slot, (&wishes, still.as_deref_mut()), first)?;
+            if finest {
+                self.refine(work, store, net, slot, (&wishes, still), most)?;
+            }
         }
         // (what the network said of something is worth some memory)
         const FORGOTTEN: u32 = 1800;
@@ -1005,10 +1132,12 @@ impl Cache {
             self.leaving.extract_if(.., gone).for_each(|(_, _, images)| retire(images, work.held));
         }
         let [thought, finer, brought, said] = &mut self.counts;
-        if self.frame.is_multiple_of(256) && *thought + *brought != *said {
-            *said = *thought + *brought;
+        let [drawn, kept] = self.finest;
+        if self.frame.is_multiple_of(256) && *thought + *brought + drawn + kept != *said {
+            *said = *thought + *brought + drawn + kept;
             say!(
-                "textures: {thought} thought about ({finer} drawn finer), {brought} from the shelf, {open} to go"
+                "textures: {thought} thought about ({finer} drawn finer), {brought} from the shelf, {open} to go; \
+                 {drawn} drawn finer still, {kept} of those from the shelf"
             );
         }
         Ok(self.spent)
@@ -1084,7 +1213,7 @@ impl Cache {
         for wish in wishes {
             let Some(known) = self.known.get_mut(&wish.from) else { continue };
             if all.len() < PEEKS && !known.full && known.called == Called::Unasked {
-                all.push(wish.named(store, slot, (JOBS + 1 + all.len()) * (INPUTS + 1))?);
+                all.push(wish.named(store, slot, (JOBS + 2 + all.len()) * (INPUTS + 1))?);
                 self.asked.push((frame, first + all.len() - 1, wish.from));
                 known.called = Called::Asked;
             }
@@ -1190,6 +1319,19 @@ impl Cache {
         }
         let Some(mind) = &mut self.mind else { return Ok(()) };
         let Some((subject, thought)) = &mut mind.now else { return Ok(()) };
+        // (what the game draws has its numbers only in a frame that names it)
+        if let Subject::Drawn(from, _) = subject
+            && !thought.done()
+        {
+            let wish = wishes.iter().find(|wish| wish.from == *from);
+            let named = wish.map(|wish| wish.named(store, slot, mine)).transpose()?;
+            thought.shown(named.as_ref().and_then(Sources::look).as_ref().map(numbers));
+            mind.waits = if thought.waiting() { mind.waits + 1 } else { 0 };
+            if mind.waits > PATIENCE {
+                mind.now = None;
+                return Ok(());
+            }
+        }
         if !thought.done() {
             full_barrier(&gpu.device, work.commands);
             self.spent += net.go_on(gpu, work.commands, store.texture_set, thought, most);
@@ -1205,7 +1347,6 @@ impl Cache {
                     Some(wish) => Some(wish.named(store, slot, mine)?),
                     None => from.alone(),
                 };
-                const PATIENCE: u32 = 60;
                 let Some(sources) = sources else {
                     mind.waits += 1;
                     if mind.waits > PATIENCE {
@@ -1240,6 +1381,7 @@ impl Cache {
                     self.counts[1] += u32::from(maps.drawn_finer());
                     keep(&mut self.keeping, self.frame, want.name, kept, work.held);
                     if let Some(still) = still {
+                        still.later(want, maps);
                         let places = std::mem::take(&mut want.places);
                         still.coming.push_back(Answer { frame: self.frame, places, maps, images });
                     } else {
@@ -1253,10 +1395,273 @@ impl Cache {
         Ok(())
     }
 
+    /// Draws what SPAN drew finer still with DAT, in what is left of `most`, what was seen from nearest lately first; or
+    /// brings that from the shelf.
+    fn refine(
+        &mut self,
+        work: &mut Work,
+        store: &Store,
+        net: &Net,
+        slot: u32,
+        (wishes, mut still): (&[Wish], Option<&mut Still>),
+        most: u64,
+    ) -> Result<()> {
+        let Some(dat) = net.finest() else { return Ok(()) };
+        self.finest_bring(work, store, dat, wishes, still.as_deref_mut());
+        if self.better.as_ref().is_none_or(|better| better.now.is_none()) {
+            let Some(subject) = self.finest_next(wishes, still.as_deref_mut()) else {
+                return Ok(());
+            };
+            let now = self.finest_begin(work, store, dat, slot, wishes, subject)?;
+            self.better.get_or_insert_with(Better::default).now = now;
+        }
+        let Some(mut now) = self.better.as_mut().and_then(|better| better.now.take()) else {
+            return Ok(());
+        };
+        let done = match &mut now.doing {
+            Doing::Bringing(coming) => coming.came(),
+            Doing::Thinking(thought) => {
+                if let Finer::Drawn(from) = &now.subject {
+                    let wish = wishes.iter().find(|wish| wish.from == *from);
+                    let named = wish.map(|wish| wish.named(store, slot, FINEST_AT)).transpose()?;
+                    thought.shown(named.as_ref().and_then(Sources::look).as_ref().map(numbers));
+                }
+                now.waits = if thought.waiting() { now.waits + 1 } else { 0 };
+                // (its quarter, though what was thought about first took more than its share by doing a whole row)
+                let left = most.saturating_sub(self.spent).max(most / 4);
+                if left > 0 && !thought.done() && !thought.waiting() {
+                    full_barrier(&work.gpu.device, work.commands);
+                    self.spent +=
+                        net.go_on(work.gpu, work.commands, store.texture_set, thought, left);
+                }
+                if self.frame.is_multiple_of(1024) {
+                    let (done, all) = thought.progress();
+                    let share = done as f64 / all.max(1) as f64 * 100.0;
+                    say!("finer still: {share:.1}% of it done ({} G)", done / 1_000_000_000);
+                }
+                thought.done()
+            }
+        };
+        if !done {
+            if now.waits > PATIENCE_FINEST {
+                // (it is tried again once it is seen again)
+                if let Finer::Drawn(from) = &now.subject
+                    && let Some(known) = self.known.get_mut(from)
+                {
+                    known.finest = false;
+                }
+            } else if let Some(better) = &mut self.better {
+                better.now = Some(now);
+            }
+            return Ok(());
+        }
+        self.finish(work, store, now, still);
+        Ok(())
+    }
+
+    /// Puts on what was drawn finer still, or brought.
+    fn finish(&mut self, work: &mut Work, store: &Store, now: Refining, still: Option<&mut Still>) {
+        let (made, brought) = match now.doing {
+            Doing::Bringing(coming) => match coming.take() {
+                Some(bytes) => (store.restore_finest(work, &bytes).map(|made| (made, None)), true),
+                None => (Err(Error("it is not on the shelf".into())), true),
+            },
+            Doing::Thinking(thought) => {
+                (store.make_finest(work, &thought, now.name.is_some()), false)
+            }
+        };
+        match made {
+            Ok((made, kept)) => {
+                self.finest[usize::from(brought)] += 1;
+                keep(&mut self.keeping, self.frame, now.name, kept, work.held);
+                self.wear_finest(now.subject, made, still, work.held);
+            }
+            Err(error) => say!("a texture stays as SPAN drew it: {error}"),
+        }
+    }
+
+    /// Brings what DAT drew before from the shelf, a few at a time beside what it draws now, so that those come at once.
+    fn finest_bring(
+        &mut self,
+        work: &mut Work,
+        store: &Store,
+        dat: &crate::dat::Dat,
+        wishes: &[Wish],
+        mut still: Option<&mut Still>,
+    ) {
+        let Some(shelf) = &store.shelf else { return };
+        let mut bringing =
+            std::mem::take(&mut self.better.get_or_insert_with(Better::default).bringing);
+        let mut at = 0;
+        while at < bringing.len() {
+            let came = match &mut bringing[at].doing {
+                Doing::Bringing(coming) => coming.came(),
+                Doing::Thinking(_) => true,
+            };
+            if came {
+                let now = bringing.swap_remove(at);
+                self.finish(work, store, now, still.as_deref_mut());
+            } else {
+                at += 1;
+            }
+        }
+        if self.frame.is_multiple_of(16) {
+            let on_shelf = |name: Name| {
+                let name = shelf::finest(name, dat.judge);
+                shelf.has(name).then_some(name)
+            };
+            let bring = |subject: Finer, name: Name| {
+                let doing = Doing::Bringing(shelf.bring(name));
+                Refining { subject, name: Some(name), doing, waits: 0 }
+            };
+            for wish in wishes {
+                if bringing.len() >= BRINGS {
+                    break;
+                }
+                let Some(known) =
+                    self.known.get_mut(&wish.from).filter(|known| ready_finest(known))
+                else {
+                    continue;
+                };
+                let Called::Known(Some(name)) = known.called else { continue };
+                if let Some(name) = on_shelf(name) {
+                    known.finest = true;
+                    bringing.push(bring(Finer::Drawn(wish.from), name));
+                }
+            }
+            if let Some(still) = still {
+                let mut at = 0;
+                while at < still.finer.len() && bringing.len() < BRINGS {
+                    match still.finer[at].name.and_then(on_shelf) {
+                        Some(name) => {
+                            bringing.push(bring(Finer::Still(still.finer.swap_remove(at)), name))
+                        }
+                        None => at += 1,
+                    }
+                }
+            }
+        }
+        if let Some(better) = &mut self.better {
+            better.bringing = bringing;
+        }
+    }
+
+    /// What is to be drawn finer still next: what was seen from nearest lately, of what the game draws now and of the
+    /// still scene.
+    fn finest_next(&mut self, wishes: &[Wish], still: Option<&mut Still>) -> Option<Finer> {
+        let mut drawn: Option<(Sources<u64>, f32)> = None;
+        for wish in wishes {
+            if !self.known.get(&wish.from).is_some_and(ready_finest) {
+                continue;
+            }
+            let seen = self.near.get(&wish.from).copied().unwrap_or(0.0);
+            if drawn.is_none_or(|(_, most)| seen > most) {
+                drawn = Some((wish.from, seen));
+            }
+        }
+        let near = &self.near_still;
+        let seen = |want: &Want| {
+            let color = want.from.color.map(|(number, _)| number);
+            color.and_then(|number| near.get(&number)).copied().unwrap_or(0.0)
+        };
+        let standing = still.as_ref().and_then(|still| {
+            let all = still.finer.iter().enumerate().map(|(at, want)| (at, seen(want)));
+            all.reduce(|best, next| if next.1 > best.1 { next } else { best })
+        });
+        match (drawn, standing) {
+            (Some((from, near)), standing) if standing.is_none_or(|(_, seen)| near >= seen) => {
+                self.known.get_mut(&from)?.finest = true;
+                Some(Finer::Drawn(from))
+            }
+            (_, Some((at, _))) => Some(Finer::Still(still?.finer.swap_remove(at))),
+            _ => None,
+        }
+    }
+
+    /// Begins with it: brings it from the shelf, where it is, or has DAT draw it.
+    fn finest_begin(
+        &mut self,
+        work: &mut Work,
+        store: &Store,
+        dat: &crate::dat::Dat,
+        slot: u32,
+        wishes: &[Wish],
+        subject: Finer,
+    ) -> Result<Option<Refining>> {
+        let name = match &subject {
+            Finer::Drawn(from) => match self.known.get(from).map(|known| known.called) {
+                Some(Called::Known(Some(name))) => Some(name),
+                _ => None,
+            },
+            Finer::Still(want) => want.name,
+        };
+        let name = name.map(|name| shelf::finest(name, dat.judge));
+        if let (Some(shelf), Some(name)) = (&store.shelf, name)
+            && shelf.has(name)
+        {
+            let doing = Doing::Bringing(shelf.bring(name));
+            return Ok(Some(Refining { subject, name: Some(name), doing, waits: 0 }));
+        }
+        let look = match &subject {
+            Finer::Drawn(from) => {
+                let wish = wishes.iter().find(|wish| wish.from == *from);
+                let named = wish.map(|wish| wish.named(store, slot, FINEST_AT)).transpose()?;
+                named.as_ref().and_then(Sources::look)
+            }
+            Finer::Still(want) => want.from.look(),
+        };
+        let Some(look) = look.filter(|look| look.fine.is_some()) else { return Ok(None) };
+        let better = self.better.get_or_insert_with(Better::default);
+        let room = match &mut better.room {
+            Some(room) => room,
+            none => none.insert(dat.room(work)?),
+        };
+        let Some(thought) = dat.look(&look, room) else { return Ok(None) };
+        let [width, height] = look.fine.map_or([0; 2], |fine| fine.size);
+        let what = if matches!(subject, Finer::Drawn(_)) { "drawn" } else { "still" };
+        let all = thought.progress().1 as f64 / 1e9;
+        say!("finer still: a {what} texture of {width}x{height}, about {all:.0} G multiplications");
+        Ok(Some(Refining { subject, name, doing: Doing::Thinking(thought), waits: 0 }))
+    }
+
+    /// Puts on what DAT drew in place of what SPAN did: it fades in as the frames that wear it come.
+    fn wear_finest(
+        &mut self,
+        subject: Finer,
+        (number, image): (u32, Image),
+        still: Option<&mut Still>,
+        held: &mut Held,
+    ) {
+        let (frame, made) = (self.frame, vec![(number, image)]);
+        match subject {
+            Finer::Drawn(from) => {
+                let known = self.known.get_mut(&from).filter(|known| known.coming.is_none());
+                match known.and_then(|known| Some((known.worn.maps.finer_by(number)?, known))) {
+                    Some((maps, known)) => known.coming = Some((frame, maps, made)),
+                    None => retire(made, held),
+                }
+            }
+            Finer::Still(want) => {
+                let maps = still.as_deref().and_then(|still| still.worn(&want.places));
+                match (still, maps.and_then(|maps| maps.finer_by(number))) {
+                    (Some(still), Some(maps)) => {
+                        let places = want.places;
+                        still.coming.push_back(Answer { frame, places, maps, images: made });
+                    }
+                    _ => retire(made, held),
+                }
+            }
+        }
+    }
+
     /// The still scene is another one from here on.
     pub fn forget_still(&mut self) {
         if let Some(mind) = &mut self.mind {
             mind.now.take_if(|(subject, _)| matches!(subject, Subject::Still(_)));
+        }
+        if let Some(better) = &mut self.better {
+            better.now.take_if(|now| matches!(now.subject, Finer::Still(_)));
+            better.bringing.retain(|now| !matches!(now.subject, Finer::Still(_)));
         }
     }
 
@@ -1268,11 +1673,17 @@ impl Cache {
         }
         self.leaving.drain(..).for_each(|(_, _, images)| retire(images, held));
         held.buffers.extend(self.mind.take().map(|mind| mind.room));
+        held.buffers.extend(self.better.take().and_then(|better| better.room));
         held.buffers.extend(self.peeks.take().into_iter().flatten());
         held.buffers.extend(self.keeping.drain(..).map(|(.., kept)| kept.buffer()));
         self.asked.clear();
         self.coming.clear();
     }
+}
+
+/// The numbers of the texture a look is at and of the one that says how it leans, as the kernels take them.
+fn numbers(look: &Look) -> (u32, i32) {
+    (look.color, look.leans.map_or(-1, |(number, _)| number as i32))
 }
 
 /// Remembers to put something on the shelf once this frame is done, if it has a name there.

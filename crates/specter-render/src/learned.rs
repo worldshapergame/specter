@@ -1,6 +1,7 @@
 //! Runs the small network that tells what a texture shows (shaders/net.slang). What it knows is in data/matter/net.bin,
 //! which tools/matter/export.py made.
 
+use crate::dat::Dat;
 use crate::gpu::{Buffer, Gpu, Held, from_half, full_barrier, to_half};
 use crate::kernel::Kernel;
 use crate::matter::{BLOCK, levels};
@@ -59,28 +60,28 @@ const HIDDEN: u64 = 256;
 /// `Job` in shaders/net_job.slang.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Job {
-    from: u64,
-    other: u64,
-    to: u64,
-    weights: u64,
-    before: [u32; 2],
-    size: [u32; 2],
-    into: u32,
-    outof: u32,
-    step: u32,
-    flags: u32,
-    inner: [u32; 2],
-    texture: i32,
-    leans: i32,
-    kind: u32,
-    linear: u32,
-    places: u32,
-    first: u32,
-    hints: [u32; 8],
+pub(crate) struct Job {
+    pub from: u64,
+    pub other: u64,
+    pub to: u64,
+    pub weights: u64,
+    pub before: [u32; 2],
+    pub size: [u32; 2],
+    pub into: u32,
+    pub outof: u32,
+    pub step: u32,
+    pub flags: u32,
+    pub inner: [u32; 2],
+    pub texture: i32,
+    pub leans: i32,
+    pub kind: u32,
+    pub linear: u32,
+    pub places: u32,
+    pub first: u32,
+    pub hints: [u32; 8],
 }
 
-mod step {
+pub(crate) mod step {
     pub const READ: u32 = 0;
     pub const CLOSE: u32 = 1;
     pub const AROUND: u32 = 2;
@@ -94,13 +95,45 @@ mod step {
     pub const PACK: u32 = 10;
     pub const INNER: u32 = 11;
     pub const MATRIX: u32 = 12;
+    // shaders/dat_times.slang, dat_windows.slang and dat.slang (crate::dat)
+    pub const DAT_TIMES: u32 = 13;
+    pub const DAT_CLOSE: u32 = 14;
+    pub const DAT_WINDOWS: u32 = 15;
+    pub const DAT_GRAM: u32 = 16;
+    pub const DAT_GIVEN: u32 = 17;
+    pub const DAT_NORM: u32 = 18;
+    pub const DAT_AROUND: u32 = 19;
+    pub const DAT_POOL: u32 = 20;
+    pub const DAT_POOLED: u32 = 21;
+    pub const DAT_MIX: u32 = 22;
+    pub const DAT_SOFTMAX: u32 = 23;
+
+    /// Whether it reads the game's texture, which something the game draws has a number for only in a frame that names
+    /// it.
+    pub fn reads(step: u32) -> bool {
+        matches!(step, READ | JUDGE | DRAW | PACK)
+    }
 }
-const ONLY_MORE: u32 = 1;
-const ADDS: u32 = 2;
-const HAS_HOLES: u32 = 4;
-const HEIGHTS: u32 = 16;
-const SILU_IN: u32 = 32;
-const GATE: u32 = 64;
+
+/// As shaders/net_job.slang says.
+pub(crate) mod flag {
+    pub const ONLY_MORE: u32 = 1;
+    pub const ADDS: u32 = 2;
+    pub const HAS_HOLES: u32 = 4;
+    pub const HEIGHTS: u32 = 16;
+    pub const SILU_IN: u32 = 32;
+    pub const GATE: u32 = 64;
+    pub const GELU: u32 = 128;
+    pub const LEAKY: u32 = 256;
+    pub const FROM_FLOAT: u32 = 512;
+    pub const TO_FLOAT: u32 = 1024;
+    pub const SHUFFLE: u32 = 2048;
+    pub const SAID_OUT: u32 = 4096;
+    pub const SHIFTED: u32 = 8192;
+    pub const BY_CONV: u32 = 16384;
+    pub const TIMES_OTHER: u32 = 32768;
+}
+use flag::{ADDS, GATE, HAS_HOLES, HEIGHTS, ONLY_MORE, SILU_IN};
 
 pub struct Net {
     layout: vk::PipelineLayout,
@@ -112,6 +145,8 @@ pub struct Net {
     deep: [u32; LEVELS],
     clues: Vec<[f32; CLUE]>,
     finer: Option<Span>,
+    /// What draws them finer still, once SPAN has.
+    finest: Option<Dat>,
 }
 
 /// What draws textures finer than they are: SPAN (tools/matter/export_span.py), 21 layers of 3 by 3 places, with so many
@@ -125,7 +160,7 @@ const BLOCKS: usize = 6;
 /// So much finer, and so many numbers are said of each place for that: the colours of each new one, and what its height
 /// is drawn from.
 const BY: u32 = 4;
-const SAID: u32 = 4 * BY * BY;
+pub(crate) const SAID: u32 = 4 * BY * BY;
 /// Textures larger than this become only half as much finer.
 const PIECE: u32 = 512;
 /// And all are drawn piece by piece, each so large, with what lies around it.
@@ -149,6 +184,12 @@ impl Fine {
         let fits = |side: u32| side.is_multiple_of(4) && (16..=MOST).contains(&side);
         let large = size[0].max(size[1]) > PIECE;
         size.map(fits).iter().all(|fits| *fits).then_some(Fine { size, half: large, heights })
+    }
+
+    /// Those that need the most memory to be drawn.
+    pub fn largest() -> [Fine; 2] {
+        let fine = |side: u32| Fine { size: [side; 2], half: side > PIECE, heights: true };
+        [fine(PIECE), fine(2 * PIECE)]
     }
 
     /// So large it gets.
@@ -328,11 +369,54 @@ pub struct Thought {
     /// The texture drawn finer, and how far behind `room` its blocks begin; `linear`: its colours came as light.
     pub fine: Option<(Fine, u64)>,
     pub linear: bool,
+    /// The numbers its textures had are no more, and no others are known yet.
+    blind: bool,
 }
 
 impl Thought {
+    /// Of what draws a texture finer: its steps, in `room`.
+    pub(crate) fn of(
+        steps: Vec<(Job, [u32; 3], u64)>,
+        room: &Buffer,
+        fine: Option<(Fine, u64)>,
+        linear: bool,
+    ) -> Self {
+        let (room, raw) = (room.address, room.raw);
+        let (each, kinds, whole) = (0, 0, 0);
+        let (next, row, size, blind) = (0, 0, [0; 2], false);
+        Thought { steps, next, row, size, room, raw, each, kinds, whole, fine, linear, blind }
+    }
+
     pub fn done(&self) -> bool {
         self.next == self.steps.len()
+    }
+
+    /// About so many multiplications are done, of so many in all.
+    pub fn progress(&self) -> (u64, u64) {
+        let all = self.steps.iter().map(|(.., cost)| cost).sum();
+        let before = self.steps[..self.next].iter().map(|(.., cost)| cost).sum::<u64>();
+        let now = self.steps.get(self.next).map_or(0, |(_, [_, rows, _], cost)| {
+            cost * u64::from(self.row) / u64::from(*rows).max(1)
+        });
+        (before + now, all)
+    }
+
+    /// It cannot go on before it knows again what number its texture has.
+    pub fn waiting(&self) -> bool {
+        self.blind && self.steps.get(self.next).is_some_and(|(job, ..)| step::reads(job.step))
+    }
+
+    /// In this frame the texture it looks at, and the one that says how that leans, have these numbers; none: it has
+    /// none, and what reads them waits.
+    pub fn shown(&mut self, numbers: Option<(u32, i32)>) {
+        self.blind = numbers.is_none();
+        let Some((texture, leans)) = numbers else { return };
+        for (job, ..) in &mut self.steps[self.next..] {
+            if step::reads(job.step) {
+                job.texture = texture as i32;
+                job.leans = if job.leans < 0 { job.leans } else { leans };
+            }
+        }
     }
 }
 
@@ -342,7 +426,7 @@ impl Net {
         gpu: &Gpu,
         textures: vk::DescriptorSetLayout,
         learned: &[u8],
-        finer: &[u8],
+        [finer, finest]: [&[u8]; 2],
     ) -> Result<Self> {
         let bad = || Error("the recogniser's file is broken".into());
         let (head, rest) = learned.split_at_checked(8 + 8 * LEVELS).ok_or_else(bad)?;
@@ -377,7 +461,8 @@ impl Net {
         let matrix = (gpu.matrix && !off).then(|| Kernel::new(&gpu.device, layout, MATRIX_CODE));
         let matrix = matrix.transpose().map_err(|error| say!("no matrix units: {error}")).ok();
         let matrix = matrix.flatten();
-        let mut net = Net { layout, kernel, matrix, weights, wide, deep, clues, finer: None };
+        let mut net =
+            Net { layout, kernel, matrix, weights, wide, deep, clues, finer: None, finest: None };
         let (_, used) = net.steps(&Look::of([32; 2], 0, false), &Buffer::default());
         if used != rest.len() as u64 {
             return Err(bad());
@@ -385,6 +470,11 @@ impl Net {
         if !finer.is_empty() {
             let read = Span::new(gpu, finer);
             net.finer = read.map_err(|error| say!("textures stay as they are: {error}")).ok();
+        }
+        if net.finer.is_some() && !finest.is_empty() && !off {
+            let read = Dat::new(gpu, layout, finest);
+            net.finest =
+                read.map_err(|error| say!("textures stay as SPAN draws them: {error}")).ok();
         }
         Ok(net)
     }
@@ -403,6 +493,11 @@ impl Net {
     /// Whether it can draw textures finer than they are.
     pub fn draws(&self) -> bool {
         self.finer.is_some()
+    }
+
+    /// What draws them finer still, once SPAN has.
+    pub fn finest(&self) -> Option<&Dat> {
+        self.finest.as_ref()
     }
 
     /// Memory for any picture to go through, one after another, that is looked at no larger than this.
@@ -506,8 +601,11 @@ impl Net {
             fine = Some((wish, behind + finer.places(&wish).blocks));
         }
         let linear = look.linear;
-        let (next, row) = (0, 0);
-        (Thought { steps, next, row, size, room, raw, each, kinds, whole, fine, linear }, used)
+        let (next, row, blind) = (0, 0, false);
+        (
+            Thought { steps, next, row, size, room, raw, each, kinds, whole, fine, linear, blind },
+            used,
+        )
     }
 
     /// How much all clues together speak for each kind, as logarithms.
@@ -544,8 +642,12 @@ impl Net {
             device.cmd_bind_descriptor_sets(commands, point, self.layout, 0, &[textures], &[]);
             let mut bound = None;
             while let Some((job, [x, y, z], cost)) = thought.steps.get(thought.next) {
-                let kernel = match (job.step, &self.matrix) {
-                    (step::MATRIX, Some(matrix)) => matrix,
+                if thought.blind && step::reads(job.step) {
+                    break;
+                }
+                let kernel = match (job.step, &self.matrix, &self.finest) {
+                    (step::MATRIX, Some(matrix), _) => matrix,
+                    (step::DAT_TIMES..=step::DAT_SOFTMAX, _, Some(dat)) => dat.kernel(job.step),
                     _ => &self.kernel,
                 };
                 if bound != Some(kernel.pipeline) {
@@ -554,6 +656,8 @@ impl Net {
                 }
                 let row = (cost / u64::from(*y)).max(1);
                 let rows = (most / row).clamp(1, u64::from(y - thought.row)) as u32;
+                // (what reads a texture reads all of it while its number is known)
+                let rows = if step::reads(job.step) { y - thought.row } else { rows };
                 let job = Job { first: thought.row, ..*job };
                 let (stage, bytes) = (vk::ShaderStageFlags::COMPUTE, bytemuck::bytes_of(&job));
                 device.cmd_push_constants(commands, self.layout, stage, 0, bytes);
@@ -583,11 +687,12 @@ impl Net {
         }
         gpu.free(self.weights);
         self.finer.into_iter().for_each(|finer| gpu.free(finer.weights));
+        self.finest.into_iter().for_each(|finest| finest.free(gpu));
     }
 }
 
 /// Puts what is learned where the card can read it.
-fn known_to(gpu: &Gpu, learned: &[u8]) -> Result<Buffer> {
+pub(crate) fn known_to(gpu: &Gpu, learned: &[u8]) -> Result<Buffer> {
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
     let size = learned.len() as u64;
     let weights = gpu.buffer("what is learned", size, usage, MemoryLocation::GpuOnly)?;
@@ -693,7 +798,6 @@ impl Span {
         let places = self.places(fine);
         let mut all = Vec::new();
         let (across, down) = (fine.size[0].div_ceil(CUT), fine.size[1].div_ceil(CUT));
-        let (chain, ..) = levels(fine.drawn());
         let (heights, blocks) = (if fine.heights { HEIGHTS } else { 0 }, room + places.blocks);
         let shown = Job {
             texture: look.color as i32,
@@ -725,22 +829,35 @@ impl Span {
             steps.push(draw, 400);
             all.append(&mut steps.all);
         }
-        let mut steps = Steps { weights: 0, used: 0, size: [0; 2], all, matrix };
-        for (number, level) in (u32::from(fine.half)..).zip(&chain).skip(usize::from(!fine.half)) {
-            let pack = Job {
-                other: room + places.halves,
-                to: blocks + level.blocks * BLOCK,
-                before: level.size,
-                size: level.size.map(|side| side.div_ceil(4)),
-                step: step::PACK,
-                flags: heights,
-                kind: number,
-                ..shown
-            };
-            steps.push(pack, 400);
-        }
-        steps.all
+        all.extend(packs(fine, &shown, room + places.halves, blocks));
+        all
     }
+}
+
+/// The levels of a texture drawn finer, packed: from `halves`, the picture half as fine, and then from the texture's own.
+pub(crate) fn packs(
+    fine: &Fine,
+    shown: &Job,
+    halves: u64,
+    blocks: u64,
+) -> Vec<(Job, [u32; 3], u64)> {
+    let (chain, ..) = levels(fine.drawn());
+    let heights = if fine.heights { HEIGHTS } else { 0 };
+    let mut steps = Steps { weights: 0, used: 0, size: [0; 2], all: Vec::new(), matrix: false };
+    for (number, level) in (u32::from(fine.half)..).zip(&chain).skip(usize::from(!fine.half)) {
+        let pack = Job {
+            other: halves,
+            to: blocks + level.blocks * BLOCK,
+            before: level.size,
+            size: level.size.map(|side| side.div_ceil(4)),
+            step: step::PACK,
+            flags: heights,
+            kind: number,
+            ..*shown
+        };
+        steps.push(pack, 400);
+    }
+    steps.all
 }
 
 /// All that the network says of a texture.
@@ -824,14 +941,20 @@ impl Store {
         Ok(answers)
     }
 
-    /// The network with what it learned, and what it knows of how to draw textures finer, or nothing.
-    pub fn net(&self, learned: &[u8], finer: &[u8]) -> Result<Net> {
+    /// The network with what it learned, and what it knows of how to draw textures finer and finer still, or nothing.
+    pub fn net(&self, learned: &[u8], finer: [&[u8]; 2]) -> Result<Net> {
         Net::new(&self.gpu, self.texture_layout, learned, finer)
     }
 
-    /// Draws a texture finer than it is, at once: how, and the blocks of all its levels. `heights`: its alpha says nothing.
-    /// For tests and tools.
-    pub fn draw(&self, net: &Net, texture: &Texture, heights: bool) -> Result<(Fine, Vec<u8>)> {
+    /// Draws a texture finer than it is, at once: how, and the blocks of all its levels. `heights`: its alpha says nothing;
+    /// `finest`: by DAT, and not by SPAN. For tests and tools.
+    pub fn draw(
+        &self,
+        net: &Net,
+        texture: &Texture,
+        heights: bool,
+        finest: bool,
+    ) -> Result<(Fine, Vec<u8>)> {
         let gpu = &self.gpu;
         let size = [texture.width, texture.height];
         let fine = Fine::of(size, heights).filter(|_| net.draws());
@@ -840,8 +963,18 @@ impl Store {
         let color = self.name_texture(&image)?;
         let looked_at = Net::fitting(size, 512);
         let look = Look { fine: Some(fine), ..Look::of(looked_at, color, texture.color) };
-        let room = net.room(gpu, looked_at)?;
-        let mut thought = net.look(&look, &room);
+        let (room, mut thought) = match net.finest().filter(|_| finest) {
+            Some(dat) => {
+                let room = gpu.once(|work| dat.room(work))?;
+                let thought = dat.look(&look, &room);
+                (room, thought.ok_or_else(|| Error("nothing to draw".into()))?)
+            }
+            None => {
+                let room = net.room(gpu, looked_at)?;
+                let thought = net.look(&look, &room);
+                (room, thought)
+            }
+        };
         let at = thought.fine.map_or(0, |(_, at)| at);
         let told = vk::BufferUsageFlags::TRANSFER_DST;
         let size = fine.bytes();

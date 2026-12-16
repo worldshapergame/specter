@@ -84,7 +84,7 @@ impl Maps {
         Maps { both: two(bumps, stuff), heights: two(heights, grain), fine }
     }
 
-    fn has(self, number: u32) -> bool {
+    pub(crate) fn has(self, number: u32) -> bool {
         let all = [self.both, self.heights].map(|both| [both & 0xffff, both >> 16]);
         let all = all.as_flattened().iter().copied().chain([self.fine & 0xffff]);
         number != Self::NO_MAP && all.into_iter().any(|one| one == number)
@@ -92,6 +92,12 @@ impl Maps {
 
     pub fn drawn_finer(self) -> bool {
         self.fine & 0xffff != Self::NO_MAP
+    }
+
+    /// The same, with its colours drawn finer by another picture, as finely: this number in the list.
+    pub(crate) fn finer_by(self, number: u32) -> Option<Maps> {
+        let fine = (self.fine & !0xffff) | (number & 0xffff);
+        self.drawn_finer().then_some(Maps { fine, ..self })
     }
 }
 
@@ -403,6 +409,8 @@ pub struct Still {
     maps: Vec<[Maps; 2]>,
     /// What the network is still to look at, the largest first.
     pub(crate) wants: VecDeque<Want>,
+    /// What SPAN drew finer, for DAT to draw finer still.
+    pub(crate) finer: Vec<Want>,
     /// What it said of that.
     pub(crate) coming: VecDeque<Answer>,
 }
@@ -465,8 +473,8 @@ impl Store {
                 None,
             )?;
             let matter = Matter::new(&gpu, texture_layout)?;
-            let finer = learned::finer();
-            let net = || Net::new(&gpu, texture_layout, learned, &finer);
+            let (finer, finest) = (learned::finer(), crate::dat::known());
+            let net = || Net::new(&gpu, texture_layout, learned, [&finer, &finest]);
             let net = (!learned.is_empty()).then(net);
             let net = net.transpose()?;
             let folder = net.as_ref().and_then(|_| shelf::folder());
@@ -644,6 +652,34 @@ impl Store {
         self.name_maps(work, made)
     }
 
+    /// Records the making of the picture of a texture drawn finer still, out of what `thought` made, and gives it its
+    /// number; and all of it for the shelf, if that is wished.
+    pub(crate) fn make_finest(
+        &self,
+        work: &mut Work,
+        thought: &Thought,
+        keep: bool,
+    ) -> Result<((u32, Image), Option<Kept>)> {
+        let ((image, _), kept) = matter::finest(work, thought, keep && self.shelf.is_some())?;
+        Ok((self.name_finest(work, image)?, kept))
+    }
+
+    /// The same out of what was on the shelf.
+    pub(crate) fn restore_finest(&self, work: &mut Work, kept: &[u8]) -> Result<(u32, Image)> {
+        let (image, _) = matter::restore_finest(work, kept)?;
+        self.name_finest(work, image)
+    }
+
+    fn name_finest(&self, work: &mut Work, image: Image) -> Result<(u32, Image)> {
+        match self.name_texture(&image) {
+            Ok(number) => Ok((number, image)),
+            Err(error) => {
+                work.held.images.push(image);
+                Err(error)
+            }
+        }
+    }
+
     /// Gives what was made its numbers.
     fn name_maps(&self, work: &mut Work, made: matter::Made) -> Result<(Maps, Named)> {
         let mut images = Vec::new();
@@ -769,6 +805,7 @@ impl Store {
             meshes: Vec::new(),
             maps: Vec::new(),
             wants: VecDeque::new(),
+            finer: Vec::new(),
             coming: VecDeque::new(),
         };
         // A few at a time, so that what is copied from never takes much memory.
@@ -891,6 +928,7 @@ impl Store {
                 }
                 self.gpu.free(kept.buffer());
             }
+            still.later(&want, made.0);
             self.put_on(still, &want.places, made)?;
         }
         self.gpu.free(room);
@@ -940,6 +978,7 @@ impl Store {
             for (want, made) in now.into_iter().zip(made) {
                 match made {
                     Some(made) => {
+                        still.later(&want, made.0);
                         self.put_on(still, &want.places, made)?;
                         count += 1;
                     }
@@ -1203,6 +1242,19 @@ impl Still {
         self.wants.len()
     }
 
+    /// What is worn where SPAN drew something finer, which DAT may draw finer still.
+    pub(crate) fn later(&mut self, want: &Want, maps: Maps) {
+        if maps.drawn_finer() {
+            self.finer.push(Want { places: want.places.clone(), ..want.clone() });
+        }
+    }
+
+    /// What those who wear it wear.
+    pub(crate) fn worn(&self, places: &[(u32, usize)]) -> Option<Maps> {
+        let &(material, which) = places.first()?;
+        Some(self.maps.get(material as usize)?[which])
+    }
+
     /// Puts maps on materials, all that wear the ones there were: at once, or fading in from a time on. Gives those that
     /// nobody wears any more.
     fn dress(
@@ -1224,7 +1276,9 @@ impl Still {
                 None => store.wear(number, now, now, -1.0)?,
             }
         }
-        let gone = |(number, _): &mut (u32, Image)| old.is_some_and(|old| old.has(*number));
+        let gone = |(number, _): &mut (u32, Image)| {
+            old.is_some_and(|old| old.has(*number)) && !maps.has(*number)
+        };
         Ok(self.textures.extract_if(.., gone).collect())
     }
 

@@ -28,6 +28,16 @@ fn named(so_far: Name, bytes: &[u8]) -> Name {
 }
 const FIRST: Name = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 
+/// The name of all of these together.
+pub fn name_of(all: &[&[u8]]) -> Name {
+    all.iter().fold(FIRST, |name, bytes| named(name, bytes))
+}
+
+/// What is called so when it is drawn finer still by what `judge` names.
+pub fn finest(name: Name, judge: Name) -> Name {
+    named(named(name, b"finest"), &judge.to_le_bytes())
+}
+
 /// Files with more than so many bytes together are too many: the ones not used for longest go.
 const ROOM: u64 = 12 << 30;
 const ENDING: &str = "matter";

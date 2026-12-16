@@ -721,6 +721,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mean = mean(furnace.iter().copied());
         say(&format!("white room, {shines}/255 of it shining"), mean, [1.0; 3], within);
     }
+    if std::env::args().nth(1).is_some_and(|only| only == "white") {
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
+    }
     // Nor does it matter how much of that comes back as from a mirror
     // (with much of it, what that table is off by adds up)
     for (reflects, rough, within) in [

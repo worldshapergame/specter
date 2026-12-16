@@ -56,8 +56,16 @@ impl Clock {
         if self.parts.len() < MOST {
             self.parts.push(name);
             self.stamp(gpu, commands, self.parts.len());
+            // (after the one before, which nothing may have come between)
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
             // SAFETY: as in `stamp`, outside of any drawing.
             unsafe {
+                let after = vk::DependencyInfo::default().memory_barriers(&after);
+                gpu.device.cmd_pipeline_barrier2(commands, &after);
                 gpu.device.cmd_fill_buffer(
                     commands,
                     self.reached.raw,

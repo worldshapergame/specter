@@ -969,7 +969,8 @@ impl Renderer {
                 self.resting.show(number, game.kept, &around, &mut moving, &mut resting, both);
             slot.clock.part(gpu, commands, "moving");
             let most = if self.spare.told() { self.spare.multiplications() } else { THOUGHTS };
-            slot.thought = maps.make(&mut work, &store, at as u32, self.still.as_mut(), most)?;
+            let budget = (most, self.spare.told());
+            slot.thought = maps.make(&mut work, &store, at as u32, self.still.as_mut(), budget)?;
             self.lost |= !all;
             slot.clock.part(gpu, commands, "thinking");
             moving.extend_from_slice(&self.lasting_placed);

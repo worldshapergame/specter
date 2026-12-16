@@ -51,6 +51,8 @@ pub struct Gpu {
     pub vendor: Option<Card>,
     /// Compute kernels can multiply 16 by 16 halves by 16 by 16 into floats on the card's matrix units.
     pub matrix: bool,
+    /// How many threads a subgroup has.
+    pub lanes: u32,
     queue: vk::Queue,
     lock: QueueLock,
     allocator: Mutex<Allocator>,
@@ -113,7 +115,10 @@ impl Gpu {
         unsafe {
             let mut structure = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
             let mut stages = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
-            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut structure);
+            let mut subgroups = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut structure)
+                .push_next(&mut subgroups);
             if matrix {
                 properties = properties.push_next(&mut stages);
             }
@@ -122,6 +127,7 @@ impl Gpu {
             let slants = properties.properties.limits.max_sampler_anisotropy.min(16.0);
             let scratch_alignment =
                 u64::from(structure.min_acceleration_structure_scratch_offset_alignment);
+            let lanes = subgroups.subgroup_size;
             let matrix = matrix
                 && stages
                     .cooperative_matrix_supported_stages
@@ -157,6 +163,7 @@ impl Gpu {
                 slants,
                 vendor,
                 matrix,
+                lanes,
                 queue,
                 lock,
                 allocator: Mutex::new(allocator),

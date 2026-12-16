@@ -40,9 +40,20 @@ pub fn device() -> Any<Device> {
             .runtime_descriptor_array(true)
             .scalar_block_layout(true)
             .timeline_semaphore(true)
-            .host_query_reset(true);
+            .host_query_reset(true)
+            .vulkan_memory_model(true)
+            .storage_buffer8_bit_access(true)
+            .shader_int8(true);
         let mut core13 =
             vk::PhysicalDeviceVulkan13Features::default().synchronization2(true).maintenance4(true);
+        // Halves in buffers DXVK always asks for, and in push constants where the card has them: the kernels with
+        // halves say they may use both
+        let mut has11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut has = vk::PhysicalDeviceFeatures2::default().push_next(&mut has11);
+        instance.get_physical_device_features2(physical, &mut has);
+        let mut core11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(true)
+            .storage_push_constant16(has11.storage_push_constant16 == vk::TRUE);
         let features = vk::PhysicalDeviceFeatures::default()
             .shader_int64(true)
             .sampler_anisotropy(true)
@@ -54,7 +65,8 @@ pub fn device() -> Any<Device> {
             .queue_create_infos(&queues)
             .enabled_features(&features)
             .push_next(&mut core13)
-            .push_next(&mut core12);
+            .push_next(&mut core12)
+            .push_next(&mut core11);
         let device = instance.create_device(physical, &info, None)?;
         let made = specter_vk::game_device().filter(|made| made.abilities.ray_query);
         let made = made.ok_or("this card does not trace rays")?;
