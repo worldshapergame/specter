@@ -43,12 +43,14 @@ void main(uint3 id : SV_DispatchThreadID)
     uint steps = shiner.how & 15, parts = 1 << (2 * steps);
     uint at = id.x - shiner.first;
     uint triangle = at / parts;
-    // (where there are too many, one of them by chance stands for its neighbours)
+    // (where there are too many, one of them by chance stands for its neighbours: the same one in each frame, as long as
+    // the draw is shared out alike. Picked anew each frame, a draw whose glow is masked to a few of its triangles, as a
+    // chandelier's candles, would bring now much and now little, and all it lights would flicker)
     float each = 1;
     if (shiner.count < shiner.triangles * parts)
     {
         each = float(shiner.triangles) / shiner.count;
-        Random random = Random(uint2(id.x, 0), frame->number, 8);
+        Random random = Random(uint2(at, shiner.triangles), shiner.count, 8);
         triangle = min(uint((at + random.next()) * each), shiner.triangles - 1);
     }
     float2 corner = middleOf(at % parts, steps);
