@@ -77,6 +77,8 @@ struct Sight
     uint medium;
     float since;
     Seen water;
+    // Which of its wavelengths it carries, as they part where they go out of what bends them unlike each other
+    Parting parting;
     // The one surface in the pixel that light is gathered for, picked by how much of the pixel it is, for all there are
     Seen lit;
     Bands share;
@@ -185,6 +187,14 @@ struct Sight
         clear = clear * through;
     }
 
+    // A number from 0 up to 1 for this pixel in this frame: from frame to frame it goes round all of them as evenly as
+    // can be (by the golden ratio), from where it began by chance for this pixel. So the pixels beside one another pick
+    // otherwise, and each picks all in turn: what the cleaning puts together of them is as even as can be.
+    float evenly()
+    {
+        return float((Random.mix(number) + frame->number * 0x9e3779b9u) >> 8) * 0x1p-24;
+    }
+
     // What is nearly hidden is left out by chance, and counts for more when it is not.
     [mutating]
     bool hidden()
@@ -259,7 +269,8 @@ struct Sight
             float upright = max(dot(s.normal, -along), 0.002);
             if (face)
             {
-                float eta = mediumEta(m);
+                bool parts = SEEN_PARTS && (frame->flags & FRAME_PARTS) != 0 && frame->view == VIEW_COLOR;
+                float eta = parts ? parting.index(m) : mediumEta(m);
                 // (its waves, as Way.follow has them)
                 float3 smooth = s.normal;
                 hit.bend(m, along, hit.print(along, grown + hit.distance * spread));
@@ -275,16 +286,27 @@ struct Sight
                     // From within, the face gives back more the more aslant it is met, and beyond a cone round its
                     // normal all of it: by chance the ray is the one or the other, as much of the time as each is
                     float on;
-                    if (random.next() < dielectric(upright, 1 / eta, on))
+                    bool back = random.next() < dielectric(upright, 1 / eta, on);
+                    if (!back)
+                    {
+                        bent(was, s.normal, 1 / eta, along);
+                        // (its colours part where they go out unlike each other, the first time as evenly as can be
+                        // from pixel to pixel; then the group that goes on may not get out there)
+                        if (parts)
+                            back = parting.leave(m, was, s.normal, eta, spread,
+                                parting.bands == ALL_BANDS ? evenly() : -1, random, along, clear) == 2;
+                    }
+                    if (back)
                     {
                         from = outOf(here.place, s.flat);
-                        along = reflect(along, s.normal);
+                        along = reflect(was, s.normal);
                         turn.mirror(s.normal);
                         own = LAYER_OWN;
+                        if (parts)
+                            parting.mirror(s.normal);
                     }
                     else
                     {
-                        bent(was, s.normal, 1 / eta, along);
                         turn.bend(was, along);
                         from = outOf(at, -s.flat);
                         spread *= eta;
@@ -309,6 +331,8 @@ struct Sight
                     // squeezed into a narrower cone in it, so less bright out of it, by the square of how many times
                     // slower it is there (as Way.follow has it)
                     bent(was, s.normal, eta, along);
+                    if (parts)
+                        parting.into(s.normal);
                     if (frame->view == VIEW_COLOR)
                         clear = clear * (1 / (eta * eta));
                     turn.bend(was, along);
@@ -506,6 +530,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // (as far off a face of water that the eye is on as rays leave one by, on its side: shaders/hand.slang)
     sight.from = frame->state->eyeFrom;
     sight.along = along;
+    sight.parting = Parting.all(along);
     sight.spread = frame->spread;
     sight.clear = Bands(1);
     sight.random = Random(pixel, frame->number, 0);

@@ -153,6 +153,8 @@ const LOOKING: u32 = 2;
 const AFRESH: u32 = 4;
 /// The sun's light that water and clear solids bend, or mirrors turn, comes by paths from the sun: `Frame::caustics`.
 const CAUSTICS: u32 = 8;
+/// The wavelengths of what is seen part where they go out of what bends them unlike each other (`Options::parts`).
+const PARTS: u32 = 16;
 /// Every so many frames, what is seen from near is counted.
 const LOOK_EVERY: u32 = 8;
 /// What that is counted in: a number for each texture.
@@ -1137,7 +1139,8 @@ impl Renderer {
                 flags: if lights.is_some_and(|lights| lights.closed) { CLOSED } else { 0 }
                     | if looking { LOOKING } else { 0 }
                     | if self.before.is_none() { AFRESH } else { 0 }
-                    | if caustic { CAUSTICS } else { 0 },
+                    | if caustic { CAUSTICS } else { 0 }
+                    | if self.options.parts { PARTS } else { 0 },
                 lamps,
                 lamp_count,
                 sky_strength: brightness(outside.sky),

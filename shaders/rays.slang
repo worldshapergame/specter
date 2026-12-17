@@ -597,6 +597,122 @@ float mediumEta(Material m)
     return (m.flags & MATERIAL_SOLID) != 0 ? indexOf(float(m.gloss >> 8 & 0xff) / 255) : WATER_ETA;
 }
 
+// How many times slower light at `band` is in a medium, as mediumEta has it for all wavelengths at once: in water as
+// measured, and in a clear solid as window glass's colours part (solidIndex).
+float mediumIndex(Material m, uint band)
+{
+    float eta = mediumEta(m);
+    if (band == 4)
+        return eta;
+    return (m.flags & MATERIAL_SOLID) != 0 ? solidIndex(eta, band) : waterIndex(band);
+}
+
+// Which of the eight wavelengths a way carries, as they part where it goes out of a clear thing whose faces do not lie
+// the same way (a prism, cut glass, a ball of glass, waves): those from `lo` up to but not `hi` (`bands` is lo | hi << 4),
+// all going one way, that of the one at their middle. Inside such a thing, `face` is the normal of the face the way came
+// in by, facing where it came from, turned as the way is wherever it is given back inside: where the way goes out, how
+// far its wavelengths have gone apart follows from that, each bent by its own index, from where it came from (Snell's
+// law turned round). Where the faces it goes in and out by lie the same way (a pane, a slab, flat water), they come out
+// together, and nothing parts. (How far aside they go from each other inside is left out: under a pixel for things
+// smaller than a few metres; in large water seen from above, what lies in it would show its colours parting by about a
+// pixel)
+struct Parting
+{
+    uint bands;
+    uint face;
+
+    // All of them, going `along`, as if that were straight into what it may be in
+    static Parting all(float3 along)
+    {
+        return { ALL_BANDS, packDirection(-along) };
+    }
+
+    uint lo() { return bands & 15; }
+    uint hi() { return bands >> 4; }
+
+    // How many times slower light at the one that stands for all it carries is in `m`
+    float index(Material m)
+    {
+        return mediumIndex(m, middleBand(lo(), hi()));
+    }
+
+    // Into a clear thing by a face whose normal is `normal`, facing where it comes from
+    [mutating]
+    void into(float3 normal)
+    {
+        face = packDirection(normal);
+    }
+
+    // Given back inside by a face whose normal is `normal`
+    [mutating]
+    void mirror(float3 normal)
+    {
+        face = packDirection(reflect(unpackDirection(face), normal));
+    }
+
+    // Of `groups` groups of neighbours among the wavelengths it carries, the one `pick` (0 up to 1) falls in goes on, as
+    // many times as bright, and none of the rest
+    [mutating]
+    void keep(uint groups, float pick, inout Bands carried)
+    {
+        uint lo = this.lo(), hi = this.hi();
+        uint k = min(uint(pick * groups), groups - 1);
+        uint from = lo + k * (hi - lo) / groups, to = lo + (k + 1) * (hi - lo) / groups;
+        bands = from | to << 4;
+        carried = carried * bandsFrom(from, to) * float(groups);
+    }
+
+    // Into `m` by a face whose normal is `normal` (facing where it comes from), coming `was`. For light that is not seen
+    // where it goes out again but where it lands, in there as well (the sun's light into water, onto what lies in it),
+    // its wavelengths part there already where their ways go apart by more than `spread` (radians), as `leave` has it.
+    [mutating]
+    void enter(Material m, float3 was, float3 normal, float spread, inout Random random, inout Bands carried)
+    {
+        face = packDirection(normal);
+        uint lo = this.lo(), hi = this.hi();
+        if (hi - lo < 2)
+            return;
+        float3 first, last;
+        bent(was, normal, mediumIndex(m, lo), first);
+        bent(was, normal, mediumIndex(m, hi - 1), last);
+        uint groups = partsOver(length(first - last), spread, hi - lo);
+        if (groups >= 2)
+            keep(groups, random.next(), carried);
+    }
+
+    // Going out of `m` by a face whose normal is `normal` (facing in), coming `was`, bent by `eta` in there (`index`):
+    // where its wavelengths part by more than `spread` (radians), how wide the way is, they go on in groups of neighbours,
+    // one for each `spread` they part (partsOver), of which one goes on by chance, as many times as bright and with none
+    // of the rest: `along` is its way. Which one is `pick` (0 up to 1), or where that is below 0 the next of `random`.
+    // 0: nothing parted; 1: parted; 2: parted, but the group that goes on cannot get out there (all of it comes back in).
+    [mutating]
+    uint leave(Material m, float3 was, float3 normal, float eta, float spread, float pick, inout Random random,
+        inout float3 along, inout Bands carried)
+    {
+        uint lo = this.lo(), hi = this.hi();
+        if (hi - lo < 2)
+            return 0;
+        float3 into = unpackDirection(face);
+        float3 back;
+        bent(-was, -into, 1 / eta, back);
+        float3 first, last;
+        bool firstOut = through(-back, into, normal, mediumIndex(m, lo), first);
+        bool lastOut = through(-back, into, normal, mediumIndex(m, hi - 1), last);
+        if (!firstOut && !lastOut)
+            return 0;
+        // (where the one gets out and the other does not, they part as far as can be)
+        uint groups = partsOver(firstOut && lastOut ? length(first - last) : 2, spread, hi - lo);
+        if (groups < 2)
+            return 0;
+        keep(groups, pick < 0 ? random.next() : pick, carried);
+        float3 on;
+        if (!through(-back, into, normal, index(m), on))
+            return 2;
+        along = on;
+        return 1;
+    }
+};
+
 // What a medium takes of light of each wavelength over each unit of length. Water: what pure water takes, and what is
 // dissolved in it. A clear solid: as its material holds it, worked out once for all (store.rs's GpuMaterial::solid).
 Bands mediumTakes(Material m)
@@ -1132,6 +1248,10 @@ interface Glints
     // Whether what the ray meets can be told apart in the picture
     static bool sharp();
 
+    // Whether its wavelengths part where they go out of what bends them unlike each other (Parting): where the way is
+    // seen, or is the reference. (Light that only gets to a surface and goes on is not: its colours come together again)
+    static bool splits();
+
     // And in how many places to look how deep it is
     static uint places();
 };
@@ -1141,6 +1261,8 @@ struct NoGlints : Glints
     Bands shown(Lit lit, Skin skin, inout Random random) { return Bands(0); }
 
     static bool sharp() { return false; }
+
+    static bool splits() { return false; }
 
     static uint places() { return 0; }
 };
@@ -1156,6 +1278,8 @@ struct AllGlints : Glints
     }
 
     static bool sharp() { return true; }
+
+    static bool splits() { return true; }
 
     static uint places() { return 256; }
 };
@@ -1310,6 +1434,9 @@ struct Way
         // (from a place in water, in that; but of where its surface is it knows nothing until it meets that)
         else if (within != 0)
             inWater = within;
+        // Which of its wavelengths part where they go out of what bends them, and how far they went apart in there
+        bool parts = G.splits() && (frame->flags & FRAME_PARTS) != 0;
+        Parting parting = Parting.all(along);
         Plane plane = {};
         Hit hit = {};
         while (true)
@@ -1408,7 +1535,7 @@ struct Way
                 if (!leaves && inWater != 0)
                     continue;
                 // Its waves: the way given back and the way bent through it go as they lean it
-                float eta = mediumEta(m);
+                float eta = parts ? parting.index(m) : mediumEta(m);
                 float3 smooth = s.normal;
                 hit.bend(m, along, footprint(s, along, hit.distance, spread));
                 s.normal = faceNormal(along, hit.surface.normal, smooth, s.flat, leaves ? 1 / eta : eta);
@@ -1433,15 +1560,27 @@ struct Way
                 // nothing gets out: from within, by chance the face gives the ray back, as much of the time as it does
                 float on;
                 float upright = max(dot(s.normal, -along), 0.002);
-                if (leaves && random.next() < dielectric(upright, 1 / eta, on))
+                float3 was = along;
+                bool back = leaves && random.next() < dielectric(upright, 1 / eta, on);
+                if (!back)
+                {
+                    bent(was, s.normal, leaves ? 1 / eta : eta, along);
+                    // (its colours part where they go out unlike each other; then the group that goes on may not get
+                    // out there)
+                    if (parts && leaves)
+                        back = parting.leave(m, was, s.normal, eta, spread, -1, random, along, carried) == 2;
+                    else if (parts)
+                        parting.into(s.normal);
+                }
+                if (back)
                 {
                     from = outOf(here.place, s.flat);
-                    along = reflect(along, s.normal);
+                    along = reflect(was, s.normal);
+                    if (parts)
+                        parting.mirror(s.normal);
                 }
                 else
                 {
-                    float3 was = along;
-                    bent(was, s.normal, leaves ? 1 / eta : eta, along);
                     from = outOf(at, -s.flat);
                     // Light that crosses the face is squeezed into a narrower cone on its slower side, and opens out
                     // on the other: so many times brighter or less, by the square of how many times slower it is

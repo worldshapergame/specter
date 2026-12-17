@@ -33,6 +33,9 @@ pub struct Options {
     /// How many paths are sent from the sun in a frame for the light that water and clear solids bend; 0: none, and
     /// that light goes straight through them.
     pub caustics: u32,
+    /// Whether the wavelengths part where they go out of what bends them unlike each other (a prism, cut glass, waves):
+    /// off, all of them go the way of the one the eye finds most.
+    pub parts: bool,
     /// How fast the eye gets used to more light and to less.
     pub eye: Speeds,
 }
@@ -66,6 +69,7 @@ impl Default for Options {
             sharp: SHARP,
             depth: DEPTH,
             caustics: 1 << 17,
+            parts: true,
             eye: Speeds::default(),
         }
     }
@@ -130,6 +134,7 @@ impl Options {
             depth: number("SPECTER_DEPTH").unwrap_or(usual.depth),
             caustics: number("SPECTER_CAUSTICS")
                 .map_or(usual.caustics, |paths| paths.round() as u32),
+            parts: find("SPECTER_PARTS").map_or(usual.parts, |parts| parts != "off"),
             contrast: number("SPECTER_CONTRAST").unwrap_or(usual.contrast),
             exposure,
             model,

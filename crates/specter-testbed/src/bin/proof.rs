@@ -26,6 +26,9 @@
 //!   it and exact Fresnel's share, the mirror's in a patch with sharp edges; a polished floor as the slow way finds.
 //! - Glass that closes round a solid, clear and grey, looked down through over a white light: what its faces give back and
 //!   let through by exact Fresnel, and what it takes on the way, as its gloss and colour say.
+//! - Colours that part, the slow way: looked through aslant, glass that closes round a box shows the same to the bit with
+//!   its colours parting as with none, since faces that lie the same way part none. A 60 degree prism of window glass
+//!   shows a line of white light beyond it where each wavelength's own index bends it, and as much light of it.
 
 use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
@@ -593,6 +596,254 @@ fn block(scene: &mut Scene, middle: [f32; 3], half: f32, color: [u8; 3]) {
     scene.materials.push(material);
 }
 
+/// Faces that close round a solid of glass whose texture is `color`, as [`block`]'s: each its corners going round and the
+/// way it faces, out.
+fn solid_of(scene: &mut Scene, all: &[(Vec<[f32; 3]>, [f32; 3])], color: [u8; 3]) {
+    let number = scene.meshes.len() as u32;
+    let (texture, mut material) = material(color, 255);
+    (material.base, material.glow) = (Some(scene.textures.len() as u32), Glow::None);
+    (material.blend, material.alpha, material.gloss) = (Blend::Alpha, 0.5, Gloss::GLASS);
+    let mut mesh = Mesh { name: "solid".into(), ..Mesh::default() };
+    for (corners, normal) in all {
+        let base = mesh.vertices.len() as u32;
+        for &position in corners {
+            mesh.vertices.push(Vertex { position, normal: *normal, uv: [0.5; 2], second: 0.0 });
+        }
+        // (a fan from the first corner, each turned the other way from the clock seen from where the face faces)
+        for corner in 1..corners.len() as u32 - 1 {
+            let [a, b, c] = [0, corner, corner + 1].map(|at| corners[at as usize]);
+            let (u, v) = ([0, 1, 2].map(|i| b[i] - a[i]), [0, 1, 2].map(|i| c[i] - a[i]));
+            let across =
+                [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let turned = if dot(across, *normal) > 0.0 {
+                [0, corner, corner + 1]
+            } else {
+                [0, corner + 1, corner]
+            };
+            mesh.indices.extend(turned.map(|at| base + at));
+        }
+    }
+    let material_number = scene.materials.len() as u32;
+    let indices = mesh.indices.len() as u32;
+    mesh.parts = vec![Part { material: material_number, first_index: 0, indices }];
+    scene.meshes.push(mesh);
+    scene.instances.push(Instance { mesh: number, transform: IN_PLACE, layer: Layer::World });
+    scene.textures.push(texture);
+    scene.materials.push(material);
+}
+
+/// How wide each side of [`prism`] is, how long its edges are, and how far beyond its far side a wall stands with the
+/// line of light on it; how many units make a meter there.
+const PRISM: f32 = 20.0;
+const PRISM_LONG: f32 = 400.0;
+const PRISM_WALL: f32 = 2000.0;
+const PRISM_UNITS: f32 = 400.0;
+
+/// The corners of an end of [`prism`] in x and z, going round: its base from left to right, then its top edge.
+fn prism_corners() -> [[f64; 2]; 3] {
+    let side = f64::from(PRISM);
+    [[-side / 2.0, 0.0], [side / 2.0, 0.0], [0.0, side * 3f64.sqrt() / 2.0]]
+}
+
+/// A prism of clear glass, its edges along y, standing on its base: each of its ends a triangle whose sides are as long
+/// and whose corners are 60 degrees.
+fn prism(scene: &mut Scene) {
+    let corners = prism_corners().map(|[x, z]| [x as f32, z as f32]);
+    let ends = [-PRISM_LONG / 2.0, PRISM_LONG / 2.0];
+    let at = |[x, z]: [f32; 2], y: f32| [x, y, z];
+    let mut all: Vec<_> = ends
+        .iter()
+        .zip([-1.0, 1.0])
+        .map(|(&y, side)| (corners.map(|c| at(c, y)).to_vec(), [0.0, side, 0.0]))
+        .collect();
+    for at_corner in 0..3 {
+        let [a, b] = [corners[at_corner], corners[(at_corner + 1) % 3]];
+        // (out: to the right going round)
+        let [across, up] = [b[0] - a[0], b[1] - a[1]];
+        let long = across.hypot(up);
+        let normal = [up / long, 0.0, -across / long];
+        all.push((vec![at(a, ends[0]), at(b, ends[0]), at(b, ends[1]), at(a, ends[1])], normal));
+    }
+    solid_of(scene, &all, [255; 3]);
+}
+
+/// Where a way from `from` going `along` meets the line through `a` and `b` (in x and z), how far along the way.
+fn meets(from: [f64; 2], along: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let edge = [b[0] - a[0], b[1] - a[1]];
+    let to = [a[0] - from[0], a[1] - from[1]];
+    (to[1] * edge[0] - to[0] * edge[1]) / (along[1] * edge[0] - along[0] * edge[1])
+}
+
+/// The way on through a smooth face (in x and z), coming `along` where its `normal` faces where it comes from, `eta`
+/// times slower beyond it; none where none gets out.
+fn bend(along: [f64; 2], normal: [f64; 2], eta: f64) -> Option<[f64; 2]> {
+    let c = -(along[0] * normal[0] + along[1] * normal[1]);
+    let sideways = (1.0 - c * c) / (eta * eta);
+    let k = c / eta - (1.0 - sideways).sqrt();
+    (sideways < 1.0).then(|| [along[0] / eta + normal[0] * k, along[1] / eta + normal[1] * k])
+}
+
+/// From `eye` going `up` (radians over level) into [`prism`]'s left side and out of its right, light `n` times slower in
+/// it, that the glass takes `takes` of over each unit of the way: how high it meets the wall beyond, and how much of it
+/// gets there, by exact Fresnel at both faces and what the glass takes. None where it does not get through.
+fn through_prism(eye: [f64; 2], up: f64, n: f64, takes: f64) -> Option<(f64, f64)> {
+    let [left, right, top] = prism_corners();
+    let root = 3f64.sqrt() / 2.0;
+    let (near, far) = ([-root, 0.5], [root, 0.5]);
+    let along = [up.cos(), up.sin()];
+    let to = meets(eye, along, left, top);
+    let at = [eye[0] + along[0] * to, eye[1] + along[1] * to];
+    let inside = bend(along, near, n)?;
+    let way = meets(at, inside, right, top);
+    let out_at = [at[0] + inside[0] * way, at[1] + inside[1] * way];
+    let out = bend(inside, far.map(|f| -f), 1.0 / n)?;
+    let wall = f64::from(PRISM / 2.0 + PRISM_WALL);
+    let high = out_at[1] + out[1] * (wall - out_at[0]) / out[0];
+    let upright = |a: [f64; 2], b: [f64; 2]| (a[0] * b[0] + a[1] * b[1]).abs() as f32;
+    let kept = (1.0 - optics::dielectric(upright(along, near), n as f32))
+        * (1.0 - optics::dielectric(upright(inside, far), 1.0 / n as f32));
+    Some((high, f64::from(kept) * (-takes * way).exp()))
+}
+
+/// What the traced picture holds of light of this red, green and blue: as purer ones (shaders/scene.slang's `wide`), none
+/// below 0, and back (`narrow`, as `Renderer::light` has it). Light of one wavelength may lie outside of what it holds.
+fn held(color: [f32; 3]) -> [f32; 3] {
+    const WIDE: [[f32; 3]; 3] = [
+        [0.627404, 0.329283, 0.043313],
+        [0.069097, 0.919540, 0.011362],
+        [0.016391, 0.088013, 0.895595],
+    ];
+    const NARROW: [[f32; 3]; 3] = [
+        [1.660491, -0.587641, -0.072850],
+        [-0.124550, 1.1329, -0.008349],
+        [-0.018151, -0.100579, 1.11873],
+    ];
+    let wide = WIDE.map(|row| dot(row, color).max(0.0));
+    NARROW.map(|row| dot(row, wide))
+}
+
+/// Glass whose faces lie the same way parts no colours: looked through aslant, a box of it shows the same to the bit
+/// with colours parting as with none. A 60 degree prism of window glass parts them: an eye that looks up through it at
+/// a line of white light on a far wall, where the glass's middle wavelength comes from it straight ahead, sees each of
+/// red, green and blue as high as the mean of where each wavelength comes from (by its own index, and by how much of
+/// it the glass lets through), and as much of each as the picture holds of them. The slow way: the eye's own picture
+/// parts no colours yet (shaders/scene.slang's SEEN_PARTS).
+fn parted(options: Options, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    // (the box as [`block`], looked into aslant: light that gets into a box of glass slower than 1.41 times can only get
+    // out again by the face it came in by or the one across from it)
+    let mut lit = room([255; 3], 255, 6);
+    block(&mut lit, [0.0; 3], 4.0, [255; 3]);
+    let slant = 30f32.to_radians();
+    let aslant = [slant.sin(), 0.0, -slant.cos()];
+    let from = std::array::from_fn(|i| [0.0, 0.0, 4.0][i] - 6.0 * aslant[i]);
+    let into_box = facing(from, aslant, [0.0, -1.0, 0.0], [16.0 / 90.0, 0.1]);
+
+    // The prism, its middle wavelength's way through it level, as light that goes through it bent the least
+    let mut scene = Scene { units_per_meter: PRISM_UNITS, ..Scene::default() };
+    prism(&mut scene);
+    let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
+    let bands = optics::dispersed(n).map(f64::from);
+    let level = (bands[4] * 0.5).asin() - 30f64.to_radians();
+    let [left, _, top] = prism_corners();
+    let middle = [(left[0] + top[0]) / 2.0, (left[1] + top[1]) / 2.0];
+    let eye = [middle[0] - 100.0 * level.cos(), middle[1] - 100.0 * level.sin()];
+    let takes = |band: usize| f64::from(optics::WINDOW.takes[band] / PRISM_UNITS);
+    let Some((line, _)) = through_prism(eye, level, bands[4], takes(4)) else {
+        return Err("the prism's middle wavelength does not get through it".into());
+    };
+    let (wall, [low, high]) = (PRISM / 2.0 + PRISM_WALL, [line as f32 - 0.5, line as f32 + 0.5]);
+    let strip =
+        [[wall, -600.0, low], [wall, 600.0, low], [wall, 600.0, high], [wall, -600.0, high]];
+    faces(&mut scene, &[(strip, [-1.0, 0.0, 0.0])], [255; 3]);
+    if let Some(glows) = scene.materials.last_mut() {
+        glows.glow = Glow::Whole;
+    }
+    let tangent = [0.08, 0.045];
+    let ahead = [level.cos() as f32, 0.0, level.sin() as f32];
+    let through = facing([eye[0] as f32, 0.0, eye[1] as f32], ahead, [0.0, -1.0, 0.0], tangent);
+
+    // Where each wavelength is seen, as high up the picture as from -1 at its bottom to 1 at its top, and how much of it
+    let seen_at = |band: usize| -> Option<(f64, f64)> {
+        let (mut low, mut up) = (level - 0.03, level + 0.03);
+        for _ in 0..60 {
+            let half = (low + up) / 2.0;
+            let (at, _) = through_prism(eye, half, bands[band], takes(band))?;
+            if at < line { low = half } else { up = half }
+        }
+        let (_, kept) = through_prism(eye, low, bands[band], takes(band))?;
+        Some(((low - level).tan() / f64::from(tangent[1]), kept))
+    };
+    // (each wavelength apart from the others where it parts, and all together where none part: there the glass takes of
+    // each as much as of the middle one's way)
+    let glows = spectral::light([1.0; 3]);
+    let (mut right, mut together) = ([[0.0f64; 2]; 3], [0.0f64; 3]);
+    for band in 0..8 {
+        let found = seen_at(band).zip(through_prism(eye, level, bands[4], takes(band)));
+        let Some(((at, kept), (_, whole))) = found else {
+            return Err("a wavelength does not get through the prism".into());
+        };
+        let mut alone = [0.0; 8];
+        alone[band] = 1.0;
+        let color = spectral::color(&alone);
+        for (channel, held) in held(color).into_iter().enumerate() {
+            let weight = f64::from(held * glows[band]) * kept;
+            right[channel] = [right[channel][0] + weight * at, right[channel][1] + weight];
+            together[channel] += f64::from(color[channel] * glows[band]) * whole;
+        }
+    }
+    // (where, from the middle columns only: the further aside a way goes, the more a prism bends it; how much, from all,
+    // as which of them goes on is picked by chance)
+    let sums = |pixels: &[[f32; 3]], columns: std::ops::Range<u32>| {
+        let mut sums = [[0.0f64; 2]; 3];
+        for row in 0..HEIGHT {
+            let high = 1.0 - (f64::from(row) + 0.5) / f64::from(HEIGHT) * 2.0;
+            for column in columns.clone() {
+                for (sum, light) in sums.iter_mut().zip(pixels[(row * WIDTH + column) as usize]) {
+                    *sum = [sum[0] + f64::from(light) * high, sum[1] + f64::from(light)];
+                }
+            }
+        }
+        sums
+    };
+    let (mut boxes, mut prisms) = (Vec::new(), Vec::new());
+    for parts in [true, false] {
+        let gpu = Gpu::new(specter_testbed::device()?)?;
+        let mut renderer = Renderer::new(gpu, Options { parts, light: Light::Truth, ..options })?;
+        boxes.push(light_over(&mut renderer, &lit, into_box, 30)?);
+        let seen = light_over(&mut renderer, &scene, through, 256)?;
+        if let Some(folder) = std::env::var_os("SPECTER_PICTURES") {
+            let name = if parts { "prism_parting.png" } else { "prism_whole.png" };
+            save(&std::path::Path::new(&folder).join(name), &seen)?;
+        }
+        prisms.push((sums(&seen, WIDTH / 2 - 10..WIDTH / 2 + 10), sums(&seen, 0..WIDTH)));
+    }
+    let differ = boxes[0].iter().zip(&boxes[1]).filter(|(a, b)| a != b).count();
+    let what =
+        "pixels not the same as with no colours parting, through a box of glass looked into aslant";
+    say(what, [differ as f32; 3], [0.0; 3], 0.0);
+
+    // (how many degrees over the middle wavelength red, green and blue are seen, and how far off; within 0.05)
+    let degrees = |sums: [[f64; 2]; 3]| {
+        sums.map(|[moment, all]| {
+            (moment / all.max(1e-30) * f64::from(tangent[1])).atan().to_degrees() as f32
+        })
+    };
+    let [parting, whole, right_at] = [degrees(prisms[0].0), degrees(prisms[1].0), degrees(right)];
+    println!(
+        "      seen at {parting:.4?} degrees parting, {whole:.4?} with none, to be {right_at:.4?}"
+    );
+    let off = |found: [f32; 3], right: [f32; 3]| std::array::from_fn(|i| found[i] - right[i]);
+    let what = "degrees off that red, green and blue of a line of light are seen through a prism";
+    say(what, off(parting, right_at), [0.0; 3], 1.0);
+    let what = "the same with no colours parting, all where the middle wavelength is seen";
+    say(what, off(whole, [0.0; 3]), [0.0; 3], 1.0);
+    let more = std::array::from_fn(|i| (prisms[0].1[i][1] / prisms[1].1[i][1].max(1e-30)) as f32);
+    let right_more = std::array::from_fn(|i| (right[i][1] / together[i].max(1e-30)) as f32);
+    let what = "light of each through the prism, of that with no colours parting";
+    say(what, more, right_more, 0.02);
+    Ok(())
+}
+
 /// A camera at `from` looking along `forward`, with `right` to its right.
 fn facing(from: [f32; 3], forward: [f32; 3], right: [f32; 3], tangent: [f32; 2]) -> Camera {
     let [f, r] = [forward, right];
@@ -1155,6 +1406,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return depths(&mut renderer, &mut slow, &mut say);
     }
     // (or only what paths from the sun bring)
+    // (or only colours that part)
+    if std::env::args().nth(1).is_some_and(|only| only == "parts") {
+        parted(options, &mut say)?;
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
+    }
     if std::env::args().nth(1).is_some_and(|only| only == "caustics") {
         calm(&mut renderer, "the fast way", &mut say)?;
         calm(&mut slow, "the slow way", &mut say)?;
@@ -1424,6 +1680,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             0.01,
         );
     }
+
+    // Colours that part where glass's faces do not lie the same way, and nowhere else
+    parted(options, &mut say)?;
 
     // Looking down from beside the lamp at the spot below it, which is 120 away
     let down = Camera {

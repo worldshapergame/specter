@@ -40,6 +40,7 @@ struct Path
     float3 tu, tv; // and how their ways go apart from its own
     uint slot;     // the tile it was sent from
     uint inside;   // what it goes through, if not 0: the material, 1 more
+    Parting parting; // which of its wavelengths it carries, as they part in what bends them unlike each other
     bool turned;   // something bent or mirrored it, so that the sun's own rays do not have its light where it comes to
     bool mirrored; // something mirrored it
     bool checked;  // how much of the sun gets to where it was first turned is counted, as a shadow ray from there finds
@@ -255,7 +256,10 @@ bool follow(inout Path path, bool forks, inout Random random, out Path other)
         path.moving = path.moving || movedAt(hit);
         // Its normal there, with its bumps or waves over as much of them as the path stands for, as Way.follow has
         // them; and its neighbours'
-        float eta = medium ? mediumEta(m) : 1;
+        // (its wavelengths part as much as the sun's disc is wide: within that the light of one blurs as much)
+        bool parts = medium && (frame->flags & FRAME_PARTS) != 0;
+        float cone = 2 * frame->sunRadius;
+        float eta = medium ? (parts ? path.parting.index(m) : mediumEta(m)) : 1;
         float by = medium ? (leaves ? 1 / eta : eta) : 0;
         float3 was = path.along;
         float3 normal = s.flat, normalU = s.flat, normalV = s.flat;
@@ -328,9 +332,26 @@ bool follow(inout Path path, bool forks, inout Random random, out Path other)
         float on;
         float crosses = leaves ? 1 - dielectric(upright, by, on) : 1 - givenBack(gloss, upright);
         bool goes = crosses > 0;
+        // Its wavelengths part going in, where it lands in there, or going out (rays.slang's Parting); going out, the
+        // group that goes on may not get out there
+        if (goes && parts && !leaves)
+        {
+            path.parting.enter(m, was, normal, cone, random, path.flux);
+            eta = path.parting.index(m);
+            by = eta;
+        }
         if (goes)
         {
             bent(was, normal, by, path.along);
+            if (parts && leaves)
+            {
+                uint parted = path.parting.leave(m, was, normal, eta, cone, -1, random, path.along, path.flux);
+                goes = parted != 2;
+                by = 1 / path.parting.index(m);
+            }
+        }
+        if (goes)
+        {
             path.flux = path.flux * crosses;
             path.inside = leaves ? 0 : s.material + 1;
             path.from = outOf(at, -s.flat);
@@ -339,6 +360,8 @@ bool follow(inout Path path, bool forks, inout Random random, out Path other)
         {
             path.along = reflect(was, normal);
             path.from = outOf(at, s.flat);
+            if (parts)
+                path.parting.mirror(normal);
         }
         path.tu = neighbourOn(normalize(was + path.tu), normalU, by, goes) - path.along;
         path.tv = neighbourOn(normalize(was + path.tv), normalV, by, goes) - path.along;
@@ -375,6 +398,7 @@ Path begin(uint slot, float2 on, float step, float3x3 axes, inout Random random)
     path.tv = 0;
     path.slot = slot;
     path.inside = 0;
+    path.parting = Parting.all(path.along);
     path.turned = false;
     path.mirrored = false;
     path.checked = false;

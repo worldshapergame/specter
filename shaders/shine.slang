@@ -32,6 +32,9 @@ struct KnownGlints : Glints
 
     static bool sharp() { return true; }
 
+    // (as the eye's own picture does: scene.slang's SEEN_PARTS)
+    static bool splits() { return SEEN_PARTS; }
+
     static uint places() { return 16; }
 };
 

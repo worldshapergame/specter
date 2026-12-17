@@ -87,6 +87,9 @@ struct SunGlints : Glints
 
     static bool sharp() { return false; }
 
+    // (the reference parts the colours of all its ways)
+    static bool splits() { return true; }
+
     static uint places() { return 0; }
 };
 

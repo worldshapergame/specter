@@ -151,6 +151,69 @@ static const float4 WATER_TAKES_HIGH = float4(0.0509, 0.1191, 0.2849, 0.3657);
 // Until the wavelengths go their own ways through it, all of them take the way of the one the eye finds most: 542.5 nm.
 static const float WATER_ETA = WATER_N_HIGH.x;
 
+// Window glass (soda-lime, Rubin 1985: optics.rs's WINDOW): how many times slower light is in it at each wavelength.
+static const float4 WINDOW_N_LOW = float4(1.53518, 1.53314, 1.53076, 1.52802);
+static const float4 WINDOW_N_HIGH = float4(1.52553, 1.52343, 1.52209, 1.52072);
+
+// The wavelengths a way carries, as Parting has them: all eight, from the first up to but not the ninth.
+static const uint ALL_BANDS = 8 << 4;
+
+// Of the two halves of something said for each wavelength, what it is at `band`.
+float atBand(float4 low, float4 high, uint band)
+{
+    float4 four = band < 4 ? low : high;
+    uint at = band & 3;
+    return at == 0 ? four.x : at == 1 ? four.y : at == 2 ? four.z : four.w;
+}
+
+// All of light at the wavelengths from `lo` up to but not `hi`, and none at the others.
+Bands bandsFrom(uint lo, uint hi)
+{
+    float4 first = float4(0, 1, 2, 3), second = float4(4, 5, 6, 7);
+    float4 below = float4(float(lo)), above = float4(float(hi));
+    return Bands(select(first >= below, 1.0, 0.0) * select(first < above, 1.0, 0.0),
+        select(second >= below, 1.0, 0.0) * select(second < above, 1.0, 0.0));
+}
+
+// Which wavelength stands for those from `lo` up to but not `hi`, where they go one way: the one at their middle, which
+// for all eight is the one the eye finds most (as WATER_ETA).
+uint middleBand(uint lo, uint hi)
+{
+    return (lo + hi) >> 1;
+}
+
+// How many times slower light at `band` is in water.
+float waterIndex(uint band)
+{
+    return atBand(WATER_N_LOW, WATER_N_HIGH, band);
+}
+
+// How many times slower light at `band` is in a clear solid that slows light at 542.5 nm `eta` times: its colours part
+// as window glass's do, as much more or less as it slows light more or less (what a clear solid is taken to be when
+// nothing says more: optics.rs's dispersed). Plastics part theirs more: must be made universal, by the recogniser's kind.
+float solidIndex(float eta, uint band)
+{
+    return 1 + (eta - 1) * ((atBand(WINDOW_N_LOW, WINDOW_N_HIGH, band) - 1) / (WINDOW_N_HIGH.x - 1));
+}
+
+// The way light goes on through a clear thing that it went into `along` by a face whose normal was `into`, and goes out
+// of by one whose normal is `out` (each facing where it comes from), where light is `eta` times slower inside: false
+// where it cannot get out there (then `on` is the way all of it comes back in).
+bool through(float3 along, float3 into, float3 out, float eta, out float3 on)
+{
+    float3 inside;
+    bent(along, into, eta, inside);
+    return bent(inside, out, 1 / eta, on);
+}
+
+// How far apart in angle (radians, about, for small ones) the ways of the first and the last of the wavelengths a way
+// carries are, and so into how many groups of neighbours they part where the way is `spread` wide (radians): at most one
+// for each of them, and 1 where they cannot be told apart.
+uint partsOver(float apart, float spread, uint bands)
+{
+    return min(uint(ceil(apart / max(spread, 1e-7))), bands);
+}
+
 // What water takes of light over each unit of length, at each wavelength: what pure water takes, and `more` of all of
 // them alike for what is in it (a medium's Material.more).
 Bands waterTakes(float more, float unitsPerMeter)

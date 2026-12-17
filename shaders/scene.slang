@@ -491,6 +491,14 @@ static const uint FRAME_LOOKING = 2;
 static const uint FRAME_AFRESH = 4;
 // The sun's light that water and clear solids bend, or mirrors turn, comes by paths from the sun: `caustics` has it.
 static const uint FRAME_CAUSTICS = 8;
+// The wavelengths of what is seen part where they go out of what bends them unlike each other (rays.slang's Parting).
+static const uint FRAME_PARTS = 16;
+// And whether they part in the eye's own picture too, frame by frame. Not yet: what a pixel holds of one group of them in
+// a frame may lie outside what the traced picture can hold (below 0 in `wide`: 500 nm has red at -0.73), and `exposed`
+// cuts that off frame by frame, which adds light over many frames (white through glass that parts it: 6.5% brighter
+// and 11% redder). The slow way sums its frames before it cuts anything off, and paths from the sun land in sums of each
+// wavelength: only those part, until the traced picture holds every wavelength at 0 or more.
+static const bool SEEN_PARTS = false;
 
 static const uint VIEW_COLOR = 0;
 static const uint VIEW_NORMAL = 1;

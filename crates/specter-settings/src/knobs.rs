@@ -282,6 +282,15 @@ pub static KNOBS: &[Knob] = &[
         effect: Effect::Now,
         help: "Paths from the sun each frame, for the light water and glass gather and spread; 0: none.",
     },
+    Knob {
+        name: "SPECTER_PARTS",
+        label: "Colours that part",
+        section: "Light",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "Light that glass and water throw lands parted into its colours, as from a prism; off: all colours go one way.",
+    },
     // The eye
     Knob {
         name: "SPECTER_EYE_BRIGHTER",

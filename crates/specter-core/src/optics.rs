@@ -192,6 +192,14 @@ pub fn solid_takes(through: [f32; 3], chord: f32, units_per_meter: f32) -> Bands
     })
 }
 
+/// How many times slower light is at each wavelength in a clear solid that slows it `eta` times at 542.5 nm (the
+/// wavelength the eye finds most): where nothing says more, its colours part as window glass's do, as much more or less
+/// as it slows light more or less. (shaders/optics.slang's solidIndex)
+pub fn dispersed(eta: f32) -> Bands {
+    let middle = WINDOW.n[4] - 1.0;
+    WINDOW.n.map(|n| 1.0 + (eta - 1.0) * ((n - 1.0) / middle))
+}
+
 /// From how steep inside something light must leave it for none to be held back (as the angle from its face's normal):
 /// beyond, all of it comes back in.
 pub fn critical(n: f32) -> f32 {
@@ -663,6 +671,7 @@ mod tests {
         assert_eq!(eight("WATER_N"), WATER.n);
         assert_eq!(eight("WATER_TAKES"), WATER.takes);
         assert_eq!(eight("WINDOW_TAKES"), WINDOW.takes);
+        assert_eq!(eight("WINDOW_N"), WINDOW.n);
         assert_eq!(four("FIT_HOFFMAN"), FIT_HOFFMAN);
         assert_eq!(four("FIT_BESIDES"), FIT_BESIDES);
         let one = |name: &str| -> f32 {
@@ -724,5 +733,20 @@ mod tests {
             "half through 10 cm takes more of green than window glass does"
         );
         assert!(solid_takes([0.0; 3], 4.0, 40.0).iter().all(|takes| takes.is_finite()));
+    }
+
+    /// A clear solid that is not known to be any one: its colours part as window glass's, in proportion. For the
+    /// glasses measured, that is within 4 parts in 10 000 at every wavelength of what each truly is, where its index at
+    /// 542.5 nm is known. Plastics part more than glass that slows light as much (acrylic by up to 26 in 10 000, and
+    /// polycarbonate by 160): must be made universal, by the recogniser's kind on the card.
+    #[test]
+    fn solids_part_their_colours_as_glass() {
+        for clear in [WINDOW, CROWN, SILICA] {
+            let found = dispersed(clear.n[4]);
+            for band in 0..8 {
+                let off = (found[band] - clear.n[band]).abs();
+                assert!(off < 4e-4, "{band}: {found:?} {:?}", clear.n);
+            }
+        }
     }
 }
