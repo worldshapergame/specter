@@ -1192,10 +1192,23 @@ impl Catcher {
             named_all = true;
         }
         let (look, over, traits) = self.look(textures);
-        let stage = look.as_ref().map_or(Some(0), |look| look.texture);
         let bound = |stage: Option<usize>| {
             stage.and_then(|at| textures.bound.get(at)).copied().unwrap_or(0)
         };
+        // Where that cannot be told, the first bound texture that the shader lays on the surface where the vertices
+        // say, and that is no picture of which way it leans. Others stay bound for draws that never read them, or are
+        // read where the pixel is in the picture: a noise, or the depth there. With no shader of its own, the first.
+        let laid = self.shaders.get(&self.pixel_shader).map(|it| it.code.laid());
+        let colours = laid.clone().unwrap_or_else(|| (0..textures.bound.len()).collect());
+        let mut colours = colours.into_iter().filter(|at| Some(*at) != traits.bumps);
+        let colour = colours.find(|at| bound(Some(*at)) != 0);
+        // A see-through draw like that which lays no texture shows what the game works out from what is there already,
+        // as a shade by the depth: as a surface it would come out as something else
+        let solid = matches!(blend, Blend::None | Blend::Cutout(_));
+        if look.is_none() && laid.is_some() && colour.is_none() && !solid {
+            return Ok(false);
+        }
+        let stage = look.as_ref().map_or(colour, |look| look.texture);
         let texture = bound(stage);
         wanted.textures[0] = texture as *mut c_void;
         wanted.place = number(look.as_ref().and_then(|look| look.place).unwrap_or(PLACE));
@@ -1212,10 +1225,9 @@ impl Catcher {
         wanted.paint_alpha = paint_alpha.map_or(u32::MAX, number);
         // The second of two textures that go over into each other, if its share has room where the alpha would be
         let shader = self.shaders.get(&self.pixel_shader).filter(|_| look.is_some());
-        let mix = shader.and_then(|shader| shader.code.mix()).filter(|mix| {
-            let solid = matches!(blend, Blend::None | Blend::Cutout(_));
-            bound(Some(mix.texture)) != 0 && (solid || paint_alpha.is_none())
-        });
+        let mix = shader
+            .and_then(|shader| shader.code.mix())
+            .filter(|mix| bound(Some(mix.texture)) != 0 && (solid || paint_alpha.is_none()));
         if let Some(mix) = mix {
             wanted.textures[1] = bound(Some(mix.texture)) as *mut c_void;
             wanted.paint_alpha = number(mix.by);
@@ -1266,7 +1278,9 @@ impl Catcher {
                     let texture = bound(Some(at));
                     (texture != 0 && !textures.painted.contains(&texture)).then_some(texture)
                 };
-                let bumps = traits.bumps.and_then(still);
+                // (one that keeps its red in its alpha the renderer cannot read yet: as plain red, it would lean all
+                // that way)
+                let bumps = traits.bumps.filter(|_| !traits.bumps_by_alpha).and_then(still);
                 let by = traits.mirrored_by.filter(|_| shines > 0.0).or(traits.lit_by);
                 let mask = by.and_then(|(at, says)| still(at).zip(Some(says)));
                 let powers = traits.powers.and_then(|(at, range)| still(at).zip(Some(range)));

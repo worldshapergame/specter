@@ -74,6 +74,7 @@ mod op {
     pub const IFC: u32 = 41;
     pub const ELSE: u32 = 42;
     pub const ENDIF: u32 = 43;
+    pub const BREAKC: u32 = 45;
     pub const DEFB: u32 = 47;
     pub const DEFI: u32 = 48;
     pub const TEXKILL: u32 = 65;
@@ -84,6 +85,7 @@ mod op {
     pub const DP2ADD: u32 = 90;
     pub const TEXLDD: u32 = 93;
     pub const TEXLDL: u32 = 95;
+    pub const BREAKP: u32 = 96;
     pub const COMMENT: u32 = 0xfffe;
     pub const END: u32 = 0xffff;
 }
@@ -238,6 +240,27 @@ fn kind(token: u32) -> u32 {
     token >> 28 & 7 | token >> 8 & 0x18
 }
 
+/// What a number in a register is made of, as far as where a texture is read goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Laid {
+    /// Constants alone.
+    Constant,
+    /// One of the values that the vertices give, by register kind and number, and constants.
+    By(u32, usize),
+    /// Anything else.
+    Worked,
+}
+
+impl Laid {
+    fn and(self, other: Laid) -> Laid {
+        match (self, other) {
+            (Laid::Constant, other) | (other, Laid::Constant) => other,
+            (one, other) if one == other => one,
+            _ => Laid::Worked,
+        }
+    }
+}
+
 impl Code {
     /// Takes a shader apart; `None` where it is not one of shader model 2 or 3, or not whole.
     pub fn read(tokens: &[u32]) -> Option<Code> {
@@ -310,7 +333,11 @@ impl Code {
                     };
                     let writes = !matches!(
                         op,
-                        op::CALL..=op::ENDLOOP | op::REP..=op::IFC | op::ELSE | op::ENDIF | op::TEXKILL
+                        op::CALL..=op::ENDLOOP
+                            // (and break, 44)
+                            | op::REP..=op::BREAKC
+                            | op::BREAKP
+                            | op::TEXKILL
                     );
                     let mut own = own.iter();
                     let mut first = writes;
@@ -354,6 +381,53 @@ impl Code {
     /// The places it reads flat textures at.
     pub fn textures(&self) -> &[usize] {
         &self.flat
+    }
+
+    /// The places of flat textures it reads where the vertices say: at a place of theirs, perhaps moved, turned or made
+    /// larger by constants. Those are the ones that a surface's own colours can be in; not one read at a place worked
+    /// out otherwise, as a noise where the pixel is in the picture, the depth there, or a picture of what is around.
+    pub fn laid(&self) -> Vec<usize> {
+        let mut held: HashMap<(u32, usize), [Laid; 4]> = HashMap::new();
+        let mut laid = Vec::new();
+        for step in &self.steps {
+            let of = |source: &Source, i: usize| match source.kind {
+                register::INPUT | register::ADDRESS => Laid::By(source.kind, source.number),
+                register::CONSTANT => Laid::Constant,
+                kind => held
+                    .get(&(kind, source.number))
+                    .map_or(Laid::Worked, |held| held[source.from[i]]),
+            };
+            let parts = |parts: usize| {
+                let each =
+                    step.sources.iter().flat_map(|source| (0..parts).map(move |i| (source, i)));
+                each.map(|(source, i)| of(source, i)).fold(Laid::Constant, Laid::and)
+            };
+            if matches!(step.op, op::TEX | op::TEXLDD | op::TEXLDL)
+                && let [at, sampler, ..] = step.sources[..]
+                && matches!(of(&at, 0).and(of(&at, 1)), Laid::By(..))
+            {
+                laid.push(sampler.number);
+            }
+            if step.kind == u32::MAX {
+                continue;
+            }
+            let what: [Laid; 4] = std::array::from_fn(|i| match step.op {
+                op::MOV | op::ADD | op::SUB | op::MUL | op::MAD => {
+                    step.sources.iter().map(|source| of(source, i)).fold(Laid::Constant, Laid::and)
+                }
+                op::DP3 => parts(3),
+                op::DP4 => parts(4),
+                _ => Laid::Worked,
+            });
+            let held = held.entry((step.kind, step.number)).or_insert([Laid::Worked; 4]);
+            for i in (0..4).filter(|i| step.mask[*i]) {
+                held[i] = what[i];
+            }
+        }
+        laid.retain(|at| self.flat.contains(at));
+        laid.sort_unstable();
+        laid.dedup();
+        laid
     }
 
     /// The constants the shader reads from the game.
@@ -781,6 +855,9 @@ struct Value {
     span: Option<(f32, f32)>,
     /// And what it is on the whole, where that can be told: so it is with a texture that is read somewhere not known.
     mean: Option<f32>,
+    /// A colour the vertex shader worked out, as it is: one given to the vertices in some other way. Beside a mask it
+    /// counts as white, as a vertex colour does.
+    worked: bool,
 }
 
 /// How many times as much one end of a [`Value::between`] may be as the other for it to count as its middle. (Blends
@@ -838,8 +915,7 @@ impl Value {
             known: self.known.map(|known| known * by),
             part: self.part.map(|(which, share)| (which, share.map(|row| row.map(|n| n * by)))),
             paints: self.paints,
-            span: None,
-            mean: None,
+            ..Value::default()
         }
     }
 
@@ -860,7 +936,12 @@ impl Value {
                 ends.iter().copied().fold(f32::MAX, f32::min),
                 ends.iter().copied().fold(f32::MIN, f32::max),
             );
-            let mean = a.mean.zip(b.mean).map(|(a, b)| a * b);
+            // (a mask times a colour the vertex shader worked out is on the whole what the mask is)
+            let mean = match (a.worked, b.worked) {
+                (true, false) => b.mean,
+                (false, true) => a.mean,
+                _ => a.mean.zip(b.mean).map(|(a, b)| a * b),
+            };
             return Value { paints, ..Value::about(least, most, mean) };
         }
         let part = match (a.part, b.part) {
@@ -890,7 +971,7 @@ impl Value {
                 Some((if first == ALPHA { second } else { first }, share))
             }
         };
-        Value { known: None, part, paints, span: None, mean: None }
+        Value { part, paints, ..Value::default() }
     }
 
     /// The vertex colours of a known factor count too, unless it was nothing.
@@ -903,13 +984,9 @@ impl Value {
 
     fn plus(self, other: Value) -> Value {
         match (self, other) {
-            (Value { known: Some(a), .. }, Value { known: Some(b), .. }) => Value {
-                known: Some(a + b),
-                part: None,
-                paints: Value::summed(self, other),
-                span: None,
-                mean: None,
-            },
+            (Value { known: Some(a), .. }, Value { known: Some(b), .. }) => {
+                Value { known: Some(a + b), paints: Value::summed(self, other), ..Value::default() }
+            }
             // A vertex colour added to what is not known is nothing there: it says how much where it multiplies,
             // and where it is added it moves a mask, which most vertices leave as it is
             (Value { known: Some(_), part: None, paints, .. }, b @ Value { span: Some(_), .. })
@@ -918,6 +995,15 @@ impl Value {
             {
                 b
             }
+            // So too a colour the vertex shader worked out
+            (
+                Value { span: Some(_), worked: true, .. },
+                b @ Value { span: Some(_), worked: false, .. },
+            )
+            | (
+                b @ Value { span: Some(_), worked: false, .. },
+                Value { span: Some(_), worked: true, .. },
+            ) => b,
             (
                 a @ Value { known: Some(by), part: None, .. },
                 b @ Value { span: Some((least, most)), mean, .. },
@@ -937,9 +1023,15 @@ impl Value {
                 a @ Value { part: Some((which, x)), .. },
                 b @ Value { part: Some((other, y)), .. },
             ) => {
-                let share = match which == other {
-                    true => std::array::from_fn(|k| std::array::from_fn(|i| x[k][i] + y[k][i])),
-                    false => x,
+                // What the texture's alpha says where it is added to its colour is light of another kind too, as a
+                // window's light by night where the alpha says the window is, or a picture of what is around where it
+                // says the surface shines. (That light is lost here until surfaces can carry light of their own.)
+                let (which, share) = match (which == other, which == ALPHA, other == ALPHA) {
+                    (true, ..) => {
+                        (which, std::array::from_fn(|k| std::array::from_fn(|i| x[k][i] + y[k][i])))
+                    }
+                    (false, true, false) => (other, y),
+                    (false, ..) => (which, x),
                 };
                 Value {
                     part: Some((which, share)),
@@ -1092,6 +1184,8 @@ struct Ran {
     place: Option<Meaning>,
     /// The steps that take something to a power, and which, if that is known.
     powers: Vec<(usize, Option<f32>)>,
+    /// Which of the followed texture's colours, as a bit each, it multiplies with a constant that is nothing.
+    zeroed: u32,
 }
 
 impl<'a> Given<'a> {
@@ -1213,6 +1307,8 @@ pub fn scales(
 pub struct Traits {
     /// Where the one is bound that says which way the surface leans.
     pub bumps: Option<usize>,
+    /// Whether that keeps its red in its alpha.
+    pub bumps_by_alpha: bool,
     /// What says where surroundings are mirrored in it.
     pub mirrored_by: Option<(usize, Says)>,
     /// And where there are highlights of lamps.
@@ -1248,7 +1344,9 @@ impl Traits {
             return found;
         }
         let given = Given::new(code, constants, &[], &[]);
-        found.bumps = bumps(code, constants);
+        if let Some((at, by_alpha)) = bumps(code, constants) {
+            (found.bumps, found.bumps_by_alpha) = (Some(at), by_alpha);
+        }
         let mut flat = code.flat.clone();
         flat.sort_unstable();
         flat.dedup();
@@ -1315,16 +1413,25 @@ fn says_where(
 }
 
 /// Finds a texture that says which way the surface leans: its red and green go from -1 to 1 in place of from 0 to 1, and
-/// then are turned into a way in the world, or are put together with one.
-fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<usize> {
+/// then are turned into a way in the world, or are put together with one. And whether its red is in its alpha.
+fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<(usize, bool)> {
     /// So many times a part of a texture, and so much more.
     type Line = Option<(usize, usize, f32, f32)>;
     let mut lines: HashMap<(u32, usize), [Line; 4]> = HashMap::new();
     // Where there is something in a register of a texture that was taken to -1 to 1
     let mut held: HashMap<(u32, usize), [Option<usize>; 4]> = HashMap::new();
     let mut whole: HashMap<usize, [bool; 2]> = HashMap::new();
+    let mut by_alpha = HashSet::new();
     let mut turned = HashSet::new();
+    // Those read where the vertices say, as they say
+    let mut laid = HashSet::new();
     for step in code.steps.iter().filter(|step| step.kind != u32::MAX) {
+        if matches!(step.op, op::TEX | op::TEXLDD | op::TEXLDL)
+            && let [at, sampler, ..] = step.sources[..]
+            && matches!(at.kind, register::INPUT | register::ADDRESS)
+        {
+            laid.insert(sampler.number);
+        }
         let constant = |source: &Source, i: usize| {
             let value = code.own.get(&source.number).or_else(|| constants.get(source.number))?;
             let value = value[source.from[i]];
@@ -1348,7 +1455,18 @@ fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<usize> {
         let product = |i: usize| {
             let (a, b) = (step.sources.first()?, step.sources.get(1)?);
             let other = || times(line(b, i), constant(a, i)?);
-            constant(b, i).and_then(|by| times(line(a, i), by)).or_else(other)
+            // (one may keep its red in its alpha and leave the red full, or the other way round: its red times its
+            // alpha is the red either way, and counts as its alpha)
+            let red = || match (line(a, i)?, line(b, i)?) {
+                ((at, 0, x, 0.0), (other, ALPHA, y, 0.0))
+                | ((at, ALPHA, x, 0.0), (other, 0, y, 0.0))
+                    if at == other =>
+                {
+                    Some((at, ALPHA, x * y, 0.0))
+                }
+                _ => None,
+            };
+            constant(b, i).and_then(|by| times(line(a, i), by)).or_else(other).or_else(red)
         };
         let sum = |a: Line, (n, i): (usize, usize), sign: f32| {
             let b = step.sources.get(n)?;
@@ -1383,7 +1501,14 @@ fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<usize> {
             turned.extend(step.sources.iter().filter_map(sees));
         }
         let holding: [Option<usize>; 4] = std::array::from_fn(|i| match made[i] {
-            Some((at, part, by, more)) if by != 0.0 && (more / by + 0.5).abs() < 0.02 => {
+            Some((at, part, by, more))
+                if step.mask[i] && by != 0.0 && (more / by + 0.5).abs() < 0.02 =>
+            {
+                // (an alpha that is taken so is the red, kept there)
+                if part == ALPHA {
+                    by_alpha.insert(at);
+                }
+                let part = if part == ALPHA { 0 } else { part };
                 if let Some(known) = whole.entry(at).or_default().get_mut(part) {
                     *known = true;
                 }
@@ -1398,10 +1523,13 @@ fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<usize> {
             (line[i], hold[i]) = (made[i], holding[i]);
         }
     }
-    let mut found =
-        whole.into_iter().filter(|(at, both)| *both == [true; 2] && turned.contains(at));
-    let first = found.next()?.0;
-    Some(found.fold(first, |first, (at, _)| first.min(at)))
+    let found = whole.into_iter().filter(|(at, both)| *both == [true; 2] && turned.contains(at));
+    // Only one laid on the surface, best as the vertices say: one read somewhere worked out otherwise, as a noise by
+    // where in the picture it is, says nothing of the surface
+    let on_it = code.laid();
+    let found = found.map(|(at, _)| at).filter(|at| on_it.contains(at));
+    let at = found.min_by_key(|at| (!laid.contains(at), *at))?;
+    Some((at, by_alpha.contains(&at)))
 }
 
 /// How much of a picture of what is around a shader adds to what it shows, where that is most. `by` says where it is.
@@ -1448,7 +1576,7 @@ fn shape(code: &Code, given: Given, texture: usize) -> Option<Look> {
     if code.shows(texture, false) {
         return None;
     }
-    let Ran { out, place, powers } = run(code, given, Followed::Texture(texture))?;
+    let Ran { out, place, powers, .. } = run(code, given, Followed::Texture(texture))?;
     let Value { part: Some((ALPHA, _)), .. } = out[3] else { return None };
     // (how the light falls on it cannot be told, so its colour is any that is read at all)
     let read = |paint: &&Paint| {
@@ -1481,12 +1609,14 @@ fn run(
     let mut registers: HashMap<(u32, usize), [Value; 4]> = HashMap::new();
     let mut place = None;
     let mut depth = 0;
+    let mut zeroed = 0;
     for (number, step) in code.steps.iter().enumerate() {
         match step.op {
-            op::IF | op::IFC => depth += 1,
-            op::ENDIF => depth -= 1,
+            // (what a loop does may be done or not, as in a branch: how often cannot be told)
+            op::IF | op::IFC | op::LOOP | op::REP => depth += 1,
+            op::ENDIF | op::ENDLOOP | op::ENDREP => depth -= 1,
             op::ELSE | op::TEXKILL => {}
-            op::CALL | op::CALLNZ | op::LOOP | op::REP => return None,
+            op::CALL | op::CALLNZ => return None,
             _ => {}
         }
         if step.kind == u32::MAX {
@@ -1516,7 +1646,7 @@ fn run(
                         },
                         // A colour the vertex shader worked out is still a colour, from nothing to full
                         (None, None) if matches!(meaning, Some((COLOR, _))) => {
-                            Value::between(0.0, 1.0)
+                            Value { worked: true, ..Value::between(0.0, 1.0) }
                         }
                         (None, None) => Value::default(),
                     }
@@ -1616,6 +1746,19 @@ fn run(
             _ => Value::default(),
         };
         let mut values: [Value; 4] = std::array::from_fn(value);
+        // A colour of the texture times a constant that is nothing: the shader shows none of that colour
+        if matches!(step.op, op::MUL | op::MAD) {
+            for i in (0..4).filter(|i| step.mask[*i]) {
+                let (a, b) = (of(0, i), of(1, i));
+                for (part, factor) in [(a, b), (b, a)] {
+                    if let (Some((which, _)), Some(0.0)) = (part.part, factor.known)
+                        && which < ALPHA
+                    {
+                        zeroed |= 1 << which;
+                    }
+                }
+            }
+        }
         if step.op == op::POW {
             powers.push((number, of(1, 0).known));
         }
@@ -1643,7 +1786,7 @@ fn run(
         }
     }
 
-    Some(Ran { out: *registers.get(&(register::PIXEL_OUT, 0))?, place, powers })
+    Some(Ran { out: *registers.get(&(register::PIXEL_OUT, 0))?, place, powers, zeroed })
 }
 
 /// How many times as small a number counts as none.
@@ -1663,7 +1806,7 @@ fn solid(alpha: Value) -> Alpha {
 fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
     let paints = given.paints;
     let followed = texture.map_or(Followed::Nothing, Followed::Texture);
-    let Ran { out, place, powers } = run(code, given, followed)?;
+    let Ran { out, place, powers, zeroed } = run(code, given, followed)?;
     let mut look = Look {
         texture,
         place,
@@ -1678,6 +1821,13 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
         covered: false,
         own_alpha: texture.is_some() && matches!(out[3].part, Some((ALPHA, _))),
     };
+    // A texture whose every colour it multiplies with nothing, and whose alpha says where the surface is, makes it
+    // black there, whatever light or fog is added after
+    let colour = |value: &Value| matches!(value.part, Some((which, _)) if which < ALPHA);
+    if look.own_alpha && zeroed & 0b111 == 0b111 && !out[..3].iter().all(colour) {
+        look.paint_alpha = first(paints, out[3].paints, true);
+        return Some(look);
+    }
     let mut seen = false;
     for (i, value) in out[..3].iter().enumerate() {
         match (texture, value) {
@@ -1841,6 +1991,84 @@ pub(crate) mod tests {
         assert_eq!(painted.paint, Some((TEXCOORD, 2)));
     }
 
+    /// A loop that adds light, left early on a texture's red: the texture is still what is seen.
+    #[test]
+    fn a_texture_beside_a_loop() {
+        use register::*;
+        const WHOLE: u32 = 7;
+        let [declare, sample] = texture();
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                sample,
+                step(op::MOV, &[to(TEMPORARY, 1, ALL), from(CONSTANT, 2, PLAIN)]),
+                step(op::REP, &[from(WHOLE, 0, PLAIN)]),
+                step(
+                    op::ADD,
+                    &[to(TEMPORARY, 1, ALL), from(TEMPORARY, 1, PLAIN), from(CONSTANT, 2, PLAIN)],
+                ),
+                // (greater than)
+                step(op::BREAKC | 1 << 16, &[from(TEMPORARY, 0, W), from(CONSTANT, 2, W)]),
+                step(op::ENDREP, &[]),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 0, ALL), from(TEMPORARY, 0, PLAIN), from(CONSTANT, 1, PLAIN)],
+                ),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 0, PLAIN)]),
+            ],
+        );
+        let constants = [[0.0; 4], [1.0, 0.25, 0.5, 1.0], [0.1; 4]];
+        let seen = look(&code, &constants, &[], &[], &Traits::default()).expect("a look");
+        assert_eq!((seen.texture, seen.glow), (Some(0), plain([1.0, 0.25, 0.5])));
+        assert_eq!((seen.tint, seen.alpha), (Share::default(), Alpha::Texture(1.0)));
+    }
+
+    /// A texture tinted with nothing, under light and fog that cannot be told: black where its alpha says.
+    #[test]
+    fn a_texture_tinted_with_nothing() {
+        use register::*;
+        let [declare, sample] = texture();
+        let tinted = |alpha_from: u32| {
+            shader(
+                PIXEL,
+                &[
+                    declare.clone(),
+                    sample.clone(),
+                    step(
+                        op::MUL,
+                        &[
+                            to(TEMPORARY, 0, ALL),
+                            from(TEMPORARY, 0, PLAIN),
+                            from(CONSTANT, 1, PLAIN),
+                        ],
+                    ),
+                    step(op::MOV, &[to(TEMPORARY, 0, 8), from(alpha_from, 0, W)]),
+                    step(
+                        op::LRP,
+                        &[
+                            to(TEMPORARY, 0, RGB),
+                            from(ADDRESS, 3, W),
+                            from(CONSTANT, 2, PLAIN),
+                            from(TEMPORARY, 0, PLAIN),
+                        ],
+                    ),
+                    step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 0, PLAIN)]),
+                ],
+            )
+        };
+        let constants = [[0.0; 4], [0.0, 0.0, 0.0, 1.0], [0.3, 0.3, 0.4, 0.0]];
+        let black = look(&tinted(TEMPORARY), &constants, &[], &[], &Traits::default());
+        let black = black.expect("a look");
+        assert_eq!(
+            (black.texture, black.tint, black.glow),
+            (Some(0), Share::default(), Share::default())
+        );
+        assert_eq!(black.alpha, Alpha::Texture(1.0));
+        // Not where the alpha is not the texture's: then there is no telling what it is
+        assert!(look(&tinted(CONSTANT), &constants, &[], &[], &Traits::default()).is_none());
+    }
+
     /// The vertices' colour says how much of each of three colours there is, one after the other, over a first one.
     #[test]
     fn a_vertex_colour_that_picks_colours() {
@@ -1905,6 +2133,115 @@ pub(crate) mod tests {
         let picked = look(&code, &constants, &[all((TEXCOORD, 2))], &[], &Traits::default())
             .expect("a look");
         assert_eq!((picked.glow, picked.paint), (plain([0.2, 0.3, 0.4]), None));
+    }
+
+    #[test]
+    fn bumps_with_their_red_in_their_alpha_beside_a_noise() {
+        use register::*;
+        let [declare, sample] = texture();
+        let sampler = |number| step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, number, ALL)]);
+        let own = |number, [a, b, c, d]: [f32; 4]| {
+            let parts = [a, b, c, d].map(f32::to_bits);
+            step(op::DEF, &[&[to(CONSTANT, number, ALL)], &parts[..]].concat())
+        };
+        let r = |n: u32| from(TEMPORARY, n, PLAIN);
+        let (x, z, yx) = (0x00, 0xaa, 0xe1);
+        let bumps = [
+            // The bumps where the surface says, their red times their alpha, from 0 and 1 to -1 and 1, and
+            // what is left of a whole way for the third
+            step(
+                op::TEX,
+                &[to(TEMPORARY, 2, ALL), from(ADDRESS, 0, PLAIN), from(SAMPLER, 2, PLAIN)],
+            ),
+            step(op::MUL, &[to(TEMPORARY, 2, 1), from(TEMPORARY, 2, W), from(TEMPORARY, 2, x)]),
+            step(op::ADD, &[to(TEMPORARY, 3, 3), r(2), from(CONSTANT, 9, x)]),
+            step(op::ADD, &[to(TEMPORARY, 3, 3), r(3), r(3)]),
+            step(op::DP2ADD, &[to(TEMPORARY, 4, 1), r(3), r(3) | 1 << 24, from(CONSTANT, 9, z)]),
+        ];
+        let rest = [
+            // A noise where in the picture it is, turned the other way round
+            step(op::MUL, &[to(TEMPORARY, 5, 3), from(MISC, 0, PLAIN), from(CONSTANT, 9, z)]),
+            step(op::TEX, &[to(TEMPORARY, 1, ALL), r(5), from(SAMPLER, 1, PLAIN)]),
+            step(op::ADD, &[to(TEMPORARY, 6, 3), from(TEMPORARY, 1, yx), from(CONSTANT, 9, x)]),
+            step(
+                op::DP2ADD,
+                &[to(TEMPORARY, 7, 1), r(6), from(CONSTANT, 10, PLAIN), from(CONSTANT, 9, z)],
+            ),
+            step(op::MUL, &[to(TEMPORARY, 0, ALL), r(0), from(TEMPORARY, 4, x)]),
+            step(op::MUL, &[to(TEMPORARY, 0, ALL), r(0), from(TEMPORARY, 7, x)]),
+            step(op::MOV, &[to(PIXEL_OUT, 0, ALL), r(0)]),
+        ];
+        let start = [declare, sampler(1), sampler(2), own(9, [-0.5, 2.0, 1.0, 0.0]), sample];
+        let constants = [[0.0; 4]; 11];
+        let with = shader(PIXEL, &[&start[..], &bumps[..], &rest[..]].concat());
+        let traits = Traits::of(&with, &constants);
+        assert_eq!((traits.bumps, traits.bumps_by_alpha), (Some(2), true));
+        // The noise alone is no bumps of the surface's
+        let without = shader(PIXEL, &[&start[..], &rest[..]].concat());
+        assert_eq!(Traits::of(&without, &constants).bumps, None);
+    }
+
+    /// A texture's colours under light, and light of another kind where its alpha says, added to them: the surface is
+    /// the texture's, whichever of the two the shader adds to the other.
+    #[test]
+    fn light_where_the_alpha_says_added_to_the_colour() {
+        use register::*;
+        let r = |n: u32| from(TEMPORARY, n, PLAIN);
+        let light = from(ADDRESS, 1, PLAIN);
+        for alpha_first in [true, false] {
+            let [declare, sample] = texture();
+            let mask = step(op::MUL, &[to(TEMPORARY, 1, ALL), from(TEMPORARY, 0, W), light]);
+            let lit = step(op::MUL, &[to(TEMPORARY, 2, ALL), r(0), light]);
+            let (first, second) = if alpha_first { (r(1), r(2)) } else { (r(2), r(1)) };
+            let code = shader(
+                PIXEL,
+                &[
+                    declare,
+                    sample,
+                    mask,
+                    lit,
+                    step(op::ADD, &[to(TEMPORARY, 3, ALL), first, second]),
+                    step(op::MOV, &[to(PIXEL_OUT, 0, ALL), r(3)]),
+                ],
+            );
+            let found = look(&code, &[], &[], &[], &Traits::default()).expect("a look");
+            assert_eq!((found.texture, found.tint.plain), (Some(0), [1.0; 3]), "{alpha_first}");
+        }
+    }
+
+    /// Of the textures a shader reads, those read where the vertices say are laid on the surface, even where constants
+    /// move and turn that place: not a noise read where the pixel is in the picture, nor one read where that says.
+    #[test]
+    fn what_is_laid_on_a_surface() {
+        use register::*;
+        let [declare, sample] = texture();
+        let sampler = |number| step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, number, ALL)]);
+        let r = |n: u32| from(TEMPORARY, n, PLAIN);
+        let c = |n: u32| from(CONSTANT, n, PLAIN);
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                sampler(1),
+                sampler(2),
+                sampler(3),
+                sample,
+                step(
+                    op::TEX,
+                    &[to(TEMPORARY, 1, ALL), from(MISC, 0, PLAIN), from(SAMPLER, 1, PLAIN)],
+                ),
+                step(op::ADD, &[to(TEMPORARY, 2, ALL), from(ADDRESS, 1, PLAIN), r(1)]),
+                step(op::TEX, &[to(TEMPORARY, 2, ALL), r(2), from(SAMPLER, 2, PLAIN)]),
+                step(op::MAD, &[to(TEMPORARY, 3, ALL), from(ADDRESS, 1, PLAIN), c(0), c(1)]),
+                step(op::DP3, &[to(TEMPORARY, 4, 1), r(3), c(2)]),
+                step(op::DP3, &[to(TEMPORARY, 4, 2), r(3), c(3)]),
+                step(op::TEX, &[to(TEMPORARY, 4, ALL), r(4), from(SAMPLER, 3, PLAIN)]),
+                step(op::MUL, &[to(TEMPORARY, 0, ALL), r(0), r(2)]),
+                step(op::MUL, &[to(TEMPORARY, 0, ALL), r(0), r(4)]),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), r(0)]),
+            ],
+        );
+        assert_eq!(code.laid(), [0, 3]);
     }
 
     /// A surface with bumps, in which there is a picture of surroundings by the bumps' alpha, and highlights by the
@@ -2011,6 +2348,7 @@ pub(crate) mod tests {
         let with = |power: f32| [[0.0; 4], [power, 0.0, 0.0, 0.0], [0.3, 0.2, 0.1, 0.0]];
         let mut right = Traits {
             bumps: Some(1),
+            bumps_by_alpha: false,
             mirrored_by: Some((1, Says::Alpha)),
             lit_by: Some((0, Says::Alpha)),
             powers: None,
@@ -2378,15 +2716,16 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_blend_of_near_colours_by_a_mask_is_the_surface_s_own() {
+    /// Twice the texture times c0 blended towards c1, c2 and c3 by a mask at sampler 1, whose weights a colour the
+    /// vertex shader worked out moves, lit by something not known.
+    fn blend_by_mask() -> Code {
         use register::*;
         const NEGATIVE: u32 = 1 << 24;
         let [declare, sample] = texture();
         let (x, y, z) = (0x00, 0x55, 0xaa);
         let constant = |n: u32| from(CONSTANT, n, PLAIN);
         let r = |n: u32| from(TEMPORARY, n, PLAIN);
-        let code = shader(
+        shader(
             PIXEL,
             &[
                 declare,
@@ -2410,12 +2749,41 @@ pub(crate) mod tests {
                 step(op::MUL, &[to(TEMPORARY, 0, RGB), r(0), from(ADDRESS, 1, PLAIN)]),
                 step(op::MOV, &[to(PIXEL_OUT, 0, ALL), r(0)]),
             ],
-        );
+        )
+    }
+
+    #[test]
+    fn a_blend_of_near_colours_by_a_mask_is_the_surface_s_own() {
         let constants = [[0.5; 4], [0.4; 4], [0.4; 4], [0.4; 4], [1.0; 4]];
-        let found = look(&code, &constants, &[], &[], &Traits::default()).expect("a look");
+        let found =
+            look(&blend_by_mask(), &constants, &[], &[], &Traits::default()).expect("a look");
         assert_eq!(found.texture, Some(0));
         assert!(found.tint.plain.iter().all(|n| (0.6..=1.0).contains(n)), "{:?}", found.tint);
         assert_eq!(found.glow, Share::default());
+    }
+
+    #[test]
+    fn a_colour_the_vertex_shader_worked_out_moves_a_mask_no_further_than_its_colours() {
+        // Greys from a half down to some three tenths: the mask's colours, not light
+        let constants = [
+            [0.5, 0.5, 0.5, 0.0],
+            [0.44, 0.41, 0.33, 0.0],
+            [0.43, 0.4, 0.37, 0.0],
+            [0.34, 0.29, 0.29, 0.0],
+            [1.0; 4],
+        ];
+        let found =
+            look(&blend_by_mask(), &constants, &[], &[], &Traits::default()).expect("a look");
+        assert_eq!(found.texture, Some(0));
+        assert!(found.tint.plain.iter().all(|n| (0.5..=1.0).contains(n)), "{:?}", found.tint);
+        assert_eq!(found.glow, Share::default());
+        // A mask full everywhere is the last colour
+        let means = [None, Some([1.0; 4])];
+        let found =
+            look(&blend_by_mask(), &constants, &[], &means, &Traits::default()).expect("a look");
+        let last = constants[3].map(|n| 2.0 * n);
+        let near = found.tint.plain.iter().zip(last).all(|(n, m)| (n - m).abs() < 1e-5);
+        assert!(near, "{:?}", found.tint);
     }
 
     #[test]
