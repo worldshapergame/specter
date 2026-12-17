@@ -80,6 +80,7 @@ const CULL_BOX: usize = 33;
 const WORLD_TO_SCREEN: usize = 36;
 const GET_LEVEL_NAME: usize = 51;
 /// And in IVRenderView's.
+const GET_VISIBLE_FOG_VOLUME: usize = 10;
 const DRAW_WORLD_LISTS: usize = 13;
 /// The first of three ways in IVEfx's to leave a mark on something.
 const DECAL_SHOOT: usize = 1;
@@ -98,8 +99,23 @@ type CullBox = unsafe extern "C" fn(*mut c_void, *const [f32; 3], *const [f32; 3
 /// The last argument is not in the public SDK: a material to draw everything with, or null.
 type DrawWorldLists = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, f32, *mut c_void);
 type FrameStage = unsafe extern "C" fn(*mut c_void, i32);
+type GetVisibleFogVolume = unsafe extern "C" fn(*mut c_void, *const [f32; 3], *mut FogVolume);
+
+/// What the engine says of the water an eye sees: VisibleFogVolumeInfo_t of the public SDK, and room to spare.
+#[repr(C)]
+struct FogVolume {
+    volume: i32,
+    leaf: i32,
+    eye_in: u8,
+    distance: f32,
+    height: f32,
+    material: *mut c_void,
+    spare: [u8; 32],
+}
 
 static FOLLOWED: AtomicBool = AtomicBool::new(false);
+/// Whether the engine took the eye of the last view of the world it drew to be in water.
+static EYE_IN_WATER: AtomicBool = AtomicBool::new(false);
 static REAL_CULL_BOX: OnceLock<CullBox> = OnceLock::new();
 static REAL_DRAW_WORLD_LISTS: OnceLock<DrawWorldLists> = OnceLock::new();
 static REAL_FRAME_STAGE: OnceLock<FrameStage> = OnceLock::new();
@@ -180,10 +196,11 @@ impl Marks {
 }
 
 unsafe extern "C" fn frame_stage(client: *mut c_void, stage: i32) {
-    if stage == RENDER_START
-        && let Ok(mut marks) = MARKS.lock()
-    {
-        marks.next_frame();
+    if stage == RENDER_START {
+        if let Ok(mut marks) = MARKS.lock() {
+            marks.next_frame();
+        }
+        refraction_follows_eye();
     }
     if let Some(real) = REAL_FRAME_STAGE.get() {
         // SAFETY: the engine's own arguments, handed on.
@@ -233,6 +250,28 @@ unsafe fn draw_body(engine: &Interface) {
     }
 }
 
+/// Whether the engine takes an eye at a place to be in water: what it picks its view from under water by.
+///
+/// # Safety
+/// `view` is the engine's IVRenderView, and this runs on the thread the game draws on.
+unsafe fn in_water(view: *mut c_void, eye: [f32; 3]) -> bool {
+    let mut seen = FogVolume {
+        volume: -1,
+        leaf: -1,
+        eye_in: 0,
+        distance: 0.0,
+        height: 0.0,
+        material: std::ptr::null_mut(),
+        spare: [0; 32],
+    };
+    // SAFETY: by the caller's word; the function is there with this signature, and only looks.
+    unsafe {
+        let look: GetVisibleFogVolume = Interface(view).function(GET_VISIBLE_FOG_VOLUME);
+        look(view, &eye, &mut seen);
+    }
+    seen.eye_in != 0
+}
+
 /// Draws the map itself: of which only the sky is wanted, and what was left on the walls since.
 unsafe extern "C" fn draw_world_lists(
     view: *mut c_void,
@@ -266,6 +305,8 @@ unsafe extern "C" fn draw_world_lists(
             let due = !heard || marks.due();
             if let Some(camera) = matrix.as_ref().and_then(view::camera) {
                 marks.eye = camera.position;
+                // SAFETY: the engine's own view, on the thread it draws on.
+                EYE_IN_WATER.store(unsafe { in_water(view, camera.position) }, Relaxed);
                 // Not in the surroundings. But in every picture from here: nothing tells which of them is the world's own,
                 // and what comes twice is caught once
                 const STILL_HERE: f32 = 200.0;
@@ -340,15 +381,44 @@ impl Setting {
 }
 
 /// Settings that keep the game from work that shows nowhere while Specter draws, each with its value for that: things
-/// the scene already has, shadows and reflections of the game's own, and what is left out beside the eye's view.
+/// the scene already has, shadows, reflections and refraction of the game's own, and what is left out beside the eye's
+/// view. (But for refraction where the eye is under water: `refraction_follows_eye`)
 const SETTINGS: [(&CStr, i32); 6] = [
     (c"r_frustumcullworld", 0),
     (c"r_PortalTestEnts", 0),
     (c"r_drawstaticprops", 0),
     (c"r_shadows", 0),
     (c"r_WaterDrawReflection", 0),
-    (c"r_WaterDrawRefraction", 0),
+    (REFRACTS, 0),
 ];
+const REFRACTS: &CStr = c"r_WaterDrawRefraction";
+
+/// The game's setting for refraction while Specter has it changed: the game's own value of it, and whether that is what
+/// it is now.
+struct Refraction {
+    setting: Setting,
+    game: i32,
+    drawn: bool,
+}
+static REFRACTION: Mutex<Option<Refraction>> = Mutex::new(None);
+
+/// Where the eye is under water, the game draws what is above it only into the picture it refracts there: so there the
+/// setting is the game's own, and elsewhere what it does shows nowhere.
+fn refraction_follows_eye() {
+    let Ok(mut refraction) = REFRACTION.lock() else { return };
+    let Some(refraction) = refraction.as_mut() else { return };
+    let under = EYE_IN_WATER.load(Relaxed);
+    if under == refraction.drawn {
+        return;
+    }
+    refraction.drawn = under;
+    refraction.setting.set(if under { refraction.game } else { 0 });
+    if under {
+        say!("the eye is under water: the game draws what it refracts, as its own setting says");
+    } else {
+        say!("the eye is out of the water: the game draws nothing it refracts");
+    }
+}
 
 /// Settings that were changed, and what they were. Kept beyond the device they were changed for: the next one's adapter
 /// finds them changed already.
@@ -456,6 +526,9 @@ impl Game for Gmod {
                 marks.drawn = None;
             }
         }
+        if REAL_FRAME_STAGE.get().is_none() {
+            refraction_follows_eye();
+        }
         if FOLLOWED.swap(on, Relaxed) == on {
             return;
         }
@@ -465,13 +538,22 @@ impl Game for Gmod {
             for (name, value) in SETTINGS {
                 match Setting::named(name) {
                     Some(setting) => {
-                        changed.push((setting, setting.value()));
+                        let game = setting.value();
+                        changed.push((setting, game));
                         setting.set(value);
+                        if name == REFRACTS
+                            && let Ok(mut refraction) = REFRACTION.lock()
+                        {
+                            *refraction = Some(Refraction { setting, game, drawn: false });
+                        }
                     }
                     None => say!("the game has no {}", name.to_string_lossy()),
                 }
             }
         } else {
+            if let Ok(mut refraction) = REFRACTION.lock() {
+                *refraction = None;
+            }
             for (setting, value) in changed.drain(..) {
                 setting.set(value);
             }
