@@ -131,6 +131,9 @@ struct Frame {
     contrast: f32,
     /// For each texture, how often it was seen larger than it is: in frames that `LOOKING` is set for.
     looked: u64,
+    /// How much deeper the reliefs of surfaces are than found.
+    deeper: f32,
+    unused: u32,
 }
 
 /// Where in `State` the number of things that glow is.
@@ -1092,6 +1095,8 @@ impl Renderer {
                 grey: eye::grey(exposure),
                 contrast: self.options.contrast,
                 looked: self.looked.address,
+                deeper: self.options.depth,
+                unused: 0,
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);

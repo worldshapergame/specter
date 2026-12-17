@@ -272,7 +272,10 @@ mod tests {
         let start = Instant::now();
         assert_eq!(settings.set("SPECTER_SCALE", Some("0.5"), none, start), Ok(true));
         assert_eq!(settings.set("SPECTER_SCALE", Some("0.5"), none, start), Ok(false));
-        assert!(settings.set("SPECTER_SCALE", Some("5"), none, start).is_err());
+        // (a number past what makes a difference is the nearest that does; what is no number is refused)
+        assert_eq!(settings.set("SPECTER_SCALE", Some("5"), none, start), Ok(true));
+        assert_eq!(settings.get("SPECTER_SCALE"), Some("1"));
+        assert!(settings.set("SPECTER_SCALE", Some("five"), none, start).is_err());
         let locked = |name: &str| name == "SPECTER_MODEL";
         assert!(settings.set("SPECTER_MODEL", Some("f"), locked, start).is_err());
         // Not written while it may still change, then written

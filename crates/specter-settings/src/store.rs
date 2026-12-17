@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn forgiving() {
-        let text = "# a note\nSPECTER_SCALE=0.5\nSPECTER_SCALE 0.7\nlower=1\nSPECTER_SHARP=9\n\
+        let text = "# a note\nSPECTER_SCALE=0.5\nSPECTER_SCALE 0.7\nlower=1\nSPECTER_SHARP=nine\n\
                     SPECTER_FROM_LATER=whatever it is\n\nSPECTER_MODEL = f \n";
         let (values, left) = Values::parse(text);
         assert_eq!(values.0.get("SPECTER_SCALE").map(String::as_str), Some("0.5"));

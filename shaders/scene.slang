@@ -410,6 +410,8 @@ struct Frame
     float contrast; // and the power to which light is taken around that
     // For each texture, how often it was seen larger than it is, where drawing it finer shows: if FRAME_LOOKING says so
     uint* looked;
+    float deeper; // how much deeper the reliefs of surfaces are than found: 1 as found, 0 flat
+    uint unused;
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what

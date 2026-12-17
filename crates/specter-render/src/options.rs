@@ -28,6 +28,8 @@ pub struct Options {
     pub contrast: f32,
     /// How much of a texture counts as seen at once, as a share of a pixel that is shown: the less, the sharper it is.
     pub sharp: f32,
+    /// How much deeper the reliefs of surfaces are than found: 1 as found, 0 flat.
+    pub depth: f32,
     /// How fast the eye gets used to more light and to less.
     pub eye: Speeds,
 }
@@ -37,22 +39,25 @@ pub struct Options {
 const CONTRAST: f32 = 1.15;
 
 /// The cleaning puts many pictures together, each moved by a part of a pixel, and finds more in them than one shows. So
-/// textures can be sharper than for a picture that is shown as it is, and shimmer no more than they did. Not twice: then
-/// what repeats as finely as rows of bricks far away changes from one picture to the next, and the cleaning keeps
-/// none of them (a fifth of the light from pixel to pixel, where the plain game has 0.15%; at three quarters, 0.3%).
-const SHARP: f32 = 0.75;
+/// textures can be sharper than for a picture that is shown as it is. A quarter is the player's choice (2026-12-17),
+/// with every pixel traced: what repeats as finely as rows of bricks far away may change from one picture to the next
+/// (at a traced size of two thirds, twice as sharp as three quarters moved a fifth of the light from pixel to pixel,
+/// where the plain game has 0.15%; three quarters, 0.3%).
+const SHARP: f32 = 0.25;
 
 impl Default for Options {
     fn default() -> Self {
         Options {
             model: Some(Model::Usual),
-            scale: 2.0 / 3.0,
+            // (every pixel traced: the player's choice, 2026-12-17, as the frame rate allows it)
+            scale: 1.0,
             light: Light::Live,
             levels: Levels::Real,
             jitter: false,
             exposure: None,
             contrast: CONTRAST,
             sharp: SHARP,
+            depth: 1.0,
             eye: Speeds::default(),
         }
     }
@@ -82,8 +87,12 @@ impl Options {
             Some("f") => Some(Model::F),
             _ => usual.model,
         };
-        let scale = find("SPECTER_SCALE").and_then(|scale| scale.parse::<f32>().ok());
-        let scale = scale.filter(|scale| scale.is_finite());
+        // Each number as near to what was asked as makes a difference, as the menu has it
+        let number = |name: &str| {
+            let number = find(name).and_then(|number| number.trim().parse::<f32>().ok());
+            number.and_then(|number| specter_settings::knob(name)?.nearest(number))
+        };
+        let scale = number("SPECTER_SCALE");
         let light = match find("SPECTER_LIGHT").as_deref() {
             Some("truth") => Light::Truth,
             _ => usual.light,
@@ -95,13 +104,8 @@ impl Options {
         // (what is true already is neither cleaned nor made larger)
         let model = model.filter(|_| light == Light::Live);
         let jitter = find("SPECTER_JITTER").is_some_and(|jitter| jitter == "1");
-        let exposure = find("SPECTER_EXPOSURE").and_then(|exposure| exposure.parse::<f32>().ok());
-        let contrast = find("SPECTER_CONTRAST").and_then(|contrast| contrast.parse::<f32>().ok());
-        let sharp = find("SPECTER_SHARP").and_then(|sharp| sharp.parse::<f32>().ok());
-        let seconds = |name, usual| {
-            let seconds = find(name).and_then(|seconds| seconds.parse::<f32>().ok());
-            seconds.filter(|it| (0.01..=600.0).contains(it)).unwrap_or(usual)
-        };
+        let exposure = number("SPECTER_EXPOSURE");
+        let seconds = |name, usual| number(name).unwrap_or(usual);
         let Speeds { nerves, pupil } = usual.eye;
         let eye = Speeds {
             nerves: [
@@ -114,11 +118,12 @@ impl Options {
             ],
         };
         Options {
-            sharp: sharp.filter(|it| (0.25..=2.0).contains(it)).unwrap_or(usual.sharp),
-            contrast: contrast.filter(|it| (0.5..=2.0).contains(it)).unwrap_or(usual.contrast),
-            exposure: exposure.filter(|exposure| exposure.is_normal() && *exposure > 0.0),
+            sharp: number("SPECTER_SHARP").unwrap_or(usual.sharp),
+            depth: number("SPECTER_DEPTH").unwrap_or(usual.depth),
+            contrast: number("SPECTER_CONTRAST").unwrap_or(usual.contrast),
+            exposure,
             model,
-            scale: scale.map_or(usual.scale, |scale| scale.clamp(0.33, 1.0)),
+            scale: scale.unwrap_or(usual.scale),
             light,
             levels,
             jitter,
@@ -139,8 +144,10 @@ mod tests {
     #[test]
     fn sizes() {
         let options = Options::default();
-        assert_eq!(options.traced([1366, 768]), [911, 512]);
-        assert_eq!(options.traced([1920, 1080]), [1280, 720]);
+        assert_eq!(options.traced([1366, 768]), [1366, 768]);
+        let two_thirds = Options { scale: 2.0 / 3.0, ..options };
+        assert_eq!(two_thirds.traced([1366, 768]), [911, 512]);
+        assert_eq!(two_thirds.traced([1920, 1080]), [1280, 720]);
         assert_eq!(options.traced([0, 1]), [1, 1]);
     }
 
@@ -166,18 +173,26 @@ mod tests {
         let shown = |name| specter_settings::knob(name).map(|knob| knob.usual);
         assert_eq!(shown("SPECTER_SCALE"), Some(usual.scale));
         assert_eq!(shown("SPECTER_SHARP"), Some(usual.sharp));
+        assert_eq!(shown("SPECTER_DEPTH"), Some(usual.depth));
         assert_eq!(shown("SPECTER_CONTRAST"), Some(usual.contrast));
         assert_eq!(shown("SPECTER_EYE_BRIGHTER"), Some(usual.eye.nerves[0]));
         assert_eq!(shown("SPECTER_EYE_DARKER"), Some(usual.eye.nerves[1]));
         assert_eq!(shown("SPECTER_PUPIL_CLOSES"), Some(usual.eye.pupil[0]));
         assert_eq!(shown("SPECTER_PUPIL_OPENS"), Some(usual.eye.pupil[1]));
-        // And what it lets be typed is what is taken here
+        // And what it lets be typed is what is taken here, and past that the nearest that is
         for knob in specter_settings::KNOBS {
             if let specter_settings::Kind::Number { limits, .. } = knob.kind {
-                for value in [limits.0, limits.1] {
+                for (value, past) in [(limits.0, limits.0 - 1.0), (limits.1, limits.1 * 2.0 + 1.0)]
+                {
                     let accepted = knob.accept(&value.to_string()).unwrap();
                     let read = Options::read(|name| (name == knob.name).then(|| accepted.clone()));
-                    assert_ne!(read, Options::default(), "{} {value} is not taken", knob.name);
+                    // (where the usual is a limit itself, nothing tells that it was taken)
+                    if value != knob.usual {
+                        assert_ne!(read, Options::default(), "{} {value} is not taken", knob.name);
+                    }
+                    let beyond =
+                        Options::read(|name| (name == knob.name).then(|| past.to_string()));
+                    assert_eq!(beyond, read, "{} {past} is not taken as {value}", knob.name);
                 }
             }
         }

@@ -5,6 +5,7 @@
 //! opposing ink at a coverage of a small fixed vocabulary, sections start folded and fold again when the menu opens
 //! again, a press springs back over 0.34 s, the caret breathes once a second, the help of what is pointed at shows
 //! after the pointer rests a third of a second, and a refusal is said in red for 2.5 s while the value stays as it was.
+//! Any number may be typed: one past what makes a difference is taken as the nearest that does, and that is said.
 
 use crate::canvas::{Canvas, Mark};
 use crate::input::Event;
@@ -53,8 +54,20 @@ pub enum Hit {
     /// Deletes the preset.
     Forget(String),
     /// Everything back as if never set.
-    Usual,
+    Default,
+    /// One knob back as if never set.
+    Unset(&'static str),
     SaveAs,
+}
+
+impl Hit {
+    /// The knob this is a part of.
+    fn knob(&self) -> Option<&'static str> {
+        match *self {
+            Hit::Knob(name) | Hit::Slider(name) | Hit::Value(name) | Hit::Unset(name) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 struct Spot {
@@ -235,19 +248,23 @@ impl Ui {
         self.dirty = true;
     }
 
-    /// Puts the pointer on a knob's row, a section's head or a preset, by name, as last drawn; `NAME value` and
-    /// `NAME slider` on those of a knob, `save as` and `usual` on those chips.
+    /// Puts the pointer on a knob's row, a section's head or a preset, by name, as last drawn; `NAME value`,
+    /// `NAME slider` and `NAME default` on those of a knob, `save as` and `default` on those chips.
     pub fn point_at(&mut self, name: &str, now: Instant) -> bool {
         let (name, part) = match name.rsplit_once(' ') {
-            Some((name, part)) if ["value", "slider", "as"].contains(&part) => (name, part),
+            Some((name, part)) if ["value", "slider", "default", "as"].contains(&part) => {
+                (name, part)
+            }
             _ => (name, ""),
         };
         let found = self.spots.iter().find(|spot| match (&spot.hit, part) {
             (Hit::Knob(knob) | Hit::Section(knob), "") => *knob == name,
-            (Hit::Value(knob), "value") | (Hit::Slider(knob), "slider") => *knob == name,
+            (Hit::Value(knob), "value")
+            | (Hit::Slider(knob), "slider")
+            | (Hit::Unset(knob), "default") => *knob == name,
             (Hit::Preset(preset), "") => preset == name,
             (Hit::SaveAs, "as") => name == "save",
-            (Hit::Usual, "") => name == "usual",
+            (Hit::Default, "") => name == "default",
             _ => false,
         });
         let Some(area) = found.map(|spot| spot.area) else { return false };
@@ -373,13 +390,8 @@ impl Ui {
             }
             Event::Button(1, true) => {
                 self.point();
-                if let Some(Hit::Knob(name) | Hit::Slider(name) | Hit::Value(name)) = self.hover
-                    && let Some(knob) = settings::knob(name).filter(|_| !settings::locked(name))
-                {
-                    self.editing = None;
-                    if self.set(knob, None, now) {
-                        self.say(format!("{} as usual", knob.label), false, now);
-                    }
+                if let Some(name) = self.hover.as_ref().and_then(Hit::knob) {
+                    self.unset(name, now);
                 }
             }
             Event::Button(..) => {}
@@ -427,6 +439,19 @@ impl Ui {
         let value = short(value_at(at, slider, log));
         if self.value(knob).as_deref() != Some(&value) {
             self.set(knob, Some(&value), now);
+        }
+    }
+
+    /// A knob back as if never set, and what that means said.
+    fn unset(&mut self, name: &'static str, now: Instant) {
+        let Some(knob) = settings::knob(name).filter(|_| !settings::locked(name)) else { return };
+        self.editing = None;
+        if self.set(knob, None, now) {
+            let said = match knob.kind {
+                Kind::Number { unset: Some(meaning), .. } => format!("{}: {meaning}", knob.label),
+                _ => format!("{} back to default", knob.label),
+            };
+            self.say(said, false, now);
         }
     }
 
@@ -478,11 +503,12 @@ impl Ui {
                 }
                 Err(error) => self.say(error, true, now),
             },
-            Hit::Usual => {
+            Hit::Unset(name) => self.unset(name, now),
+            Hit::Default => {
                 settings::usual();
                 self.values = settings::values();
                 self.preset = None;
-                self.say("Everything as usual", false, now);
+                self.say("Everything back to default", false, now);
             }
             Hit::SaveAs => {
                 self.editing =
@@ -500,7 +526,7 @@ impl Ui {
         self.dirty = true;
     }
 
-    /// What was typed is taken, or refused and the value stays as it was.
+    /// What was typed is taken, or refused and the value stays as it was; a number is always taken.
     fn commit(&mut self, now: Instant) {
         let Some(edit) = self.editing.take() else { return };
         self.dirty = true;
@@ -508,9 +534,14 @@ impl Ui {
             Typed::Knob(name) => {
                 let Some(knob) = settings::knob(name) else { return };
                 let text = edit.text.trim();
-                let value = (!text.is_empty()).then_some(text);
-                if value != self.value(knob).as_deref() {
-                    self.set(knob, value, now);
+                // Any number is taken: past what makes a difference, as the nearest that does, and the player is told
+                let fitted = knob.fit(text).ok().filter(|_| !text.is_empty());
+                let (text, said) =
+                    fitted.map_or((text.to_owned(), None), |(kept, said)| (kept, said));
+                let value = (!text.is_empty()).then_some(text.as_str());
+                let set = value == self.value(knob).as_deref() || self.set(knob, value, now);
+                if let Some(said) = said.filter(|_| set) {
+                    self.say(said, true, now);
                 }
             }
             Typed::Preset => match settings::save_preset(&edit.text) {
@@ -727,7 +758,7 @@ impl Ui {
         };
         let (text, refused) = help.unwrap_or_else(|| {
             (
-                "Double-click a value to type it. Right-click: back to usual. Esc closes.".into(),
+                "Double-click a value to type it. Right-click: back to default. Esc closes.".into(),
                 false,
             )
         });
@@ -754,7 +785,20 @@ impl Ui {
                 return Some(format!("Loads preset {name}: its values replace all set now."));
             }
             Hit::Forget(name) => return Some(format!("Deletes preset {name}.")),
-            Hit::Usual => {
+            Hit::Unset(name) => {
+                let knob = settings::knob(name)?;
+                return Some(match knob.kind {
+                    Kind::Number { unset: Some(meaning), .. } => {
+                        format!("Back to the default: {meaning}.")
+                    }
+                    Kind::Number { unit, .. } => {
+                        let usual = format!("{} {unit}", short(knob.usual));
+                        format!("Back to the default, {}.", usual.trim_end())
+                    }
+                    _ => "Back to the default.".into(),
+                });
+            }
+            Hit::Default => {
                 return Some("Unsets everything: Specter as it is without the menu.".into());
             }
             Hit::SaveAs => return Some("Keeps what is set now under a name you type.".into()),
@@ -789,7 +833,7 @@ impl Ui {
         } else {
             self.write("Counting frames…", (x, y), small, QUIET);
         }
-        // The last frames, a column each, against the budget of 6.7 ms
+        // The last frames, a column each, against the budget of 10 ms (100 fps; the slowest 1% within 12.5)
         let (top, bottom) = (61.0 * s, 92.0 * s);
         let (left, right) = (pad, width - pad);
         let most = 20.0;
@@ -799,10 +843,10 @@ impl Ui {
         let start = right - column * recent.len() as f32;
         for (at, ms) in recent.iter().enumerate() {
             let x = start + column * at as f32;
-            let amount = if *ms > 8.3 { QUIET } else { FILL };
+            let amount = if *ms > 12.5 { QUIET } else { FILL };
             self.canvas.rect([x, height(*ms), x + column, bottom], Mark::Ink, amount);
         }
-        for budget in [6.7, 16.7] {
+        for budget in [10.0, 16.7] {
             let y = height(budget).round();
             self.canvas.rect([left, y, right, y + 1.0], Mark::Ink, DIVIDER);
         }
@@ -840,7 +884,7 @@ impl Ui {
         let tall = 24.0 * s;
         let gap = 6.0 * s;
         let mut x = pad;
-        let mut chips: Vec<(String, Hit, bool)> = vec![("Usual".into(), Hit::Usual, false)];
+        let mut chips: Vec<(String, Hit, bool)> = vec![("Default".into(), Hit::Default, false)];
         for name in self.presets.clone() {
             chips.push((name.clone(), Hit::Preset(name), true));
         }
@@ -863,7 +907,7 @@ impl Ui {
             let area = [x, y, x + wide, y + tall];
             let chosen = match &hit {
                 Hit::Preset(name) => self.preset.as_ref() == Some(name),
-                Hit::Usual => self.preset.is_none() && self.values.0.is_empty(),
+                Hit::Default => self.preset.is_none() && self.values.0.is_empty(),
                 _ => false,
             };
             if chosen {
@@ -1054,6 +1098,10 @@ impl Ui {
                         (None, Some(meaning)) => meaning.to_owned(),
                         (None, None) => format!("{} {unit}", short(knob.usual)),
                     };
+                    let back = set && !locked;
+                    let chip =
+                        if back { self.fonts.width("Default", small) + 12.0 * s } else { 0.0 };
+                    let room = if back { (room - chip - 8.0 * s).max(0.0) } else { room };
                     let shown = self.fonts.fit(&shown, body, room);
                     let amount = if set { amount } else { QUIET * amount };
                     let wide = self.write_right(&shown, right, baseline, body, amount);
@@ -1061,6 +1109,16 @@ impl Ui {
                         [right - wide - 4.0 * s, y, right + 4.0 * s, y + 26.0 * s],
                         Hit::Value(knob.name),
                     );
+                    if back {
+                        let hit = Hit::Unset(knob.name);
+                        let end = right - wide - 8.0 * s;
+                        let area = [end - chip, y + 6.0 * s, end, y + 24.0 * s];
+                        self.wash(area, &hit);
+                        self.canvas.cut_edge(area, 3.0 * s, 1.0, Mark::Ink, TOGGLE_EDGE);
+                        let lit = if self.hover.as_ref() == Some(&hit) { 1.0 } else { QUIET };
+                        self.write("Default", (area[0] + 6.0 * s, y + 19.0 * s), small, lit);
+                        self.spot(area, hit);
+                    }
                 }
                 // The track, filled up to the value, and its handle
                 let inset = 6.0 * s;

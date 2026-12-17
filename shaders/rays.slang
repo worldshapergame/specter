@@ -146,8 +146,10 @@ struct Hit
             return true;
         float3 entry = from + along * distance;
         Corners corners = Corners.of(uint3(instance, part, triangle), toWorld, entry);
-        float deep = min(depth.deep / surface.texelSpread, DEEPEST * frame->unitsPerMeter);
-        deep = min(deep, OF_TRIANGLES * corners.wide);
+        // (the player may have them deeper or less deep, limits and all)
+        float by = frame->deeper;
+        float deep = min(depth.deep / surface.texelSpread, DEEPEST * frame->unitsPerMeter) * by;
+        deep = min(deep, OF_TRIANGLES * corners.wide * by);
         deep *= smoothstep(TOO_FINE, PLAIN_TO_SEE, deep / max(distance * spread, 1e-9));
         if (deep <= 0)
             return true;

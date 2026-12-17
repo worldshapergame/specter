@@ -69,8 +69,8 @@ slow reference, which keeps and guesses nothing; `tools/testbed/same_light.py` c
 
 `tools/testbed/tour.py <name>` runs a separate copy of Garry's Mod in `testbed/` through the same places, and keeps
 pictures and frame times in `runs/<name>`. With `SPECTER_GAME=none` Specter plays the stranger there: it uses nothing it
-knows of Garry's Mod, which is how other games will look to it. The goal is 150 frames a second at 1366x768 on a GeForce
-RTX 5060 Ti, without frame generation.
+knows of Garry's Mod, which is how other games will look to it. The goal is 100 frames a second at 1366x768 traced at
+full size, with the slowest 1% of frames within 12.5 ms, on a GeForce RTX 5060 Ti without frame generation.
 
 `tools/live/game.py start` keeps one such game running while Specter changes: `tools/live/shaders.py` compiles each
 shader you save and the game makes it into a new kernel before its next frame, `tools/live/set.py NAME=value` retunes

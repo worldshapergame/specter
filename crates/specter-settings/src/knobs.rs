@@ -54,40 +54,58 @@ pub struct Refusal(pub String);
 impl Knob {
     /// The value as it is to be kept, or why it cannot be.
     pub fn accept(&self, value: &str) -> Result<String, Refusal> {
+        self.fit(value).map(|(kept, _)| kept)
+    }
+
+    /// As `accept`, but any number is taken: one past what makes a difference comes to the nearest that does, with a
+    /// word on that for the player.
+    pub fn fit(&self, value: &str) -> Result<(String, Option<String>), Refusal> {
         let value = value.trim();
-        match self.kind {
+        let kept = match self.kind {
             Kind::Toggle { on, off } => {
                 let known = [on, off].into_iter().flatten().any(|word| word == value);
                 if known {
-                    Ok(value.to_owned())
+                    value.to_owned()
                 } else {
-                    Err(Refusal(format!("{} takes on or off", self.label)))
+                    return Err(Refusal(format!("{} takes on or off", self.label)));
                 }
             }
             Kind::Number { limits: (least, most), .. } => {
                 let number = value.parse::<f32>().ok().filter(|number| number.is_finite());
-                match number {
-                    Some(number) if (least..=most).contains(&number) => Ok(number.to_string()),
-                    _ => Err(Refusal(format!(
-                        "{} takes {} to {}",
-                        self.label,
-                        short(least),
-                        short(most)
-                    ))),
-                }
+                let Some(number) = number else {
+                    return Err(Refusal(format!("{} takes a number", self.label)));
+                };
+                let (end, limit) = match number {
+                    _ if number < least => ("minimum", least),
+                    _ if number > most => ("maximum", most),
+                    _ => return Ok((number.to_string(), None)),
+                };
+                let said = format!("This value doesn't do anything, the {end} is {}", short(limit));
+                return Ok((limit.to_string(), Some(said)));
             }
             Kind::Choice(choices) => {
                 if choices.iter().any(|(word, _)| *word == Some(value)) {
-                    Ok(value.to_owned())
+                    value.to_owned()
                 } else {
                     let words: Vec<_> = choices.iter().map(|(_, label)| *label).collect();
-                    Err(Refusal(format!("{} takes {}", self.label, words.join(", "))))
+                    return Err(Refusal(format!("{} takes {}", self.label, words.join(", "))));
                 }
             }
             Kind::Text if value.contains(['\n', '\r']) => {
-                Err(Refusal(format!("{} takes one line", self.label)))
+                return Err(Refusal(format!("{} takes one line", self.label)));
             }
-            Kind::Text => Ok(value.to_owned()),
+            Kind::Text => value.to_owned(),
+        };
+        Ok((kept, None))
+    }
+
+    /// The nearest number to this that makes a difference; `None` for what is no number, or no knob that has one.
+    pub fn nearest(&self, number: f32) -> Option<f32> {
+        match self.kind {
+            Kind::Number { limits: (least, most), .. } if number.is_finite() => {
+                Some(number.clamp(least, most))
+            }
+            _ => None,
         }
     }
 
@@ -125,6 +143,10 @@ pub fn short(number: f32) -> String {
 }
 
 const OFF: Option<&str> = Some("off");
+
+/// Seconds the eye takes: in less, all of it is done within the frame; and no game lasts longer.
+const SOONEST: f32 = 0.001;
+const LONGEST: f32 = 86_400.0;
 
 /// The knobs, section by section, in the order the menu shows them.
 pub static KNOBS: &[Knob] = &[
@@ -164,7 +186,7 @@ pub static KNOBS: &[Knob] = &[
             unit: "of the screen",
             unset: None,
         },
-        usual: 2.0 / 3.0,
+        usual: 1.0,
         effect: Effect::Now,
         help: "How many pixels are traced across and down for each one shown; only a cleaned picture can be smaller.",
     },
@@ -173,13 +195,14 @@ pub static KNOBS: &[Knob] = &[
         label: "Texture sharpness",
         section: "Picture",
         kind: Kind::Number {
-            slider: (0.25, 2.0),
-            limits: (0.25, 2.0),
+            slider: (0.1, 2.0),
+            // (from nothing at all: then only the finest of a texture is seen)
+            limits: (0.0, 100.0),
             log: true,
             unit: "pixel",
             unset: None,
         },
-        usual: 0.75,
+        usual: 0.25,
         effect: Effect::Now,
         help: "How much of a pixel sees a texture at once: the less, the sharper, and the more it shimmers.",
     },
@@ -189,7 +212,8 @@ pub static KNOBS: &[Knob] = &[
         section: "Picture",
         kind: Kind::Number {
             slider: (0.5, 2.0),
-            limits: (0.5, 2.0),
+            // (0 shows all as bright as grey; from 8 on all but the brightest is black)
+            limits: (0.0, 8.0),
             log: false,
             unit: "power",
             unset: None,
@@ -248,7 +272,7 @@ pub static KNOBS: &[Knob] = &[
         section: "Eye",
         kind: Kind::Number {
             slider: (0.1, 10.0),
-            limits: (0.01, 600.0),
+            limits: (SOONEST, LONGEST),
             log: true,
             unit: "s",
             unset: None,
@@ -263,7 +287,7 @@ pub static KNOBS: &[Knob] = &[
         section: "Eye",
         kind: Kind::Number {
             slider: (0.1, 30.0),
-            limits: (0.01, 600.0),
+            limits: (SOONEST, LONGEST),
             log: true,
             unit: "s",
             unset: None,
@@ -278,7 +302,7 @@ pub static KNOBS: &[Knob] = &[
         section: "Eye",
         kind: Kind::Number {
             slider: (0.1, 10.0),
-            limits: (0.01, 600.0),
+            limits: (SOONEST, LONGEST),
             log: true,
             unit: "s",
             unset: None,
@@ -293,7 +317,7 @@ pub static KNOBS: &[Knob] = &[
         section: "Eye",
         kind: Kind::Number {
             slider: (0.1, 30.0),
-            limits: (0.01, 600.0),
+            limits: (SOONEST, LONGEST),
             log: true,
             unit: "s",
             unset: None,
@@ -320,6 +344,22 @@ pub static KNOBS: &[Knob] = &[
         usual: 1.0,
         effect: Effect::Restart,
         help: "The network that draws textures finer than the game has them.",
+    },
+    Knob {
+        name: "SPECTER_DEPTH",
+        label: "Surface depth",
+        section: "Surfaces",
+        kind: Kind::Number {
+            slider: (0.0, 4.0),
+            // (past that a relief would be deeper than its triangles are wide)
+            limits: (0.0, 20.0),
+            log: false,
+            unit: "times",
+            unset: None,
+        },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "How much deeper than found the dents and reliefs of surfaces are; 0 makes them flat.",
     },
     Knob {
         name: "SPECTER_GRAIN",
@@ -415,7 +455,14 @@ mod tests {
     fn accepting() {
         let scale = knob("SPECTER_SCALE").unwrap();
         assert_eq!(scale.accept(" 0.5 "), Ok("0.5".into()));
-        assert!(scale.accept("2").is_err());
+        // (any number is taken: past what makes a difference as the nearest that does, and the player is told)
+        let past = |end: &str, limit: &str| {
+            Some(format!("This value doesn't do anything, the {end} is {limit}"))
+        };
+        assert_eq!(scale.fit("2"), Ok(("1".into(), past("maximum", "1"))));
+        assert_eq!(scale.fit("0.1"), Ok(("0.33".into(), past("minimum", "0.33"))));
+        assert_eq!(scale.fit("0.75"), Ok(("0.75".into(), None)));
+        assert_eq!(scale.accept("-3"), Ok("0.33".into()));
         assert!(scale.accept("NaN").is_err());
         assert!(scale.accept("half").is_err());
         let model = knob("SPECTER_MODEL").unwrap();
