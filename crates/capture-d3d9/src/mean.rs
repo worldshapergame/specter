@@ -12,6 +12,11 @@ const GET_LEVEL_DESC: usize = 17;
 const LOCK_RECT: usize = 19;
 const UNLOCK_RECT: usize = 20;
 
+// And of `IDirect3DSurface9`
+const SURFACE_GET_DESC: usize = 12;
+const SURFACE_LOCK_RECT: usize = 13;
+const SURFACE_UNLOCK_RECT: usize = 14;
+
 /// `D3DRTYPE_TEXTURE`: a flat one.
 const FLAT: u32 = 3;
 /// `D3DPOOL_DEFAULT`: on the card only.
@@ -40,6 +45,23 @@ pub struct Means {
     frame: u64,
     /// The colours of strips read in this frame, by address.
     strips: HashMap<usize, Option<[[f32; 3]; 4]>>,
+    /// What was read of textures on the card only as the game handed their pictures over: by address and [`shape`].
+    handed: HashMap<(usize, [u32; 5]), Handed>,
+    /// Whether the game was seen to hand over whole textures, and single levels of them.
+    seen_handing: [bool; 2],
+    /// How many whole textures were handed over, and of how many of them what they have was read; the same of levels.
+    counts: [u64; 4],
+}
+
+/// Of a picture handed over to a surface: the area of it, and where on the surface that goes. `None`: all of it, and
+/// to its corner.
+pub type Part = (Option<[i32; 4]>, Option<[i32; 2]>);
+
+/// What a texture on the card only has, read from where the game handed it over from.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Handed {
+    mean: Option<[f32; 4]>,
+    strip: Option<[[f32; 3]; 4]>,
 }
 
 /// What was read of a texture, and when.
@@ -86,9 +108,6 @@ impl Means {
     /// # Safety
     /// As [`of`](Means::of), and not 0.
     unsafe fn read(&mut self, texture: usize) -> Option<[f32; 4]> {
-        type Lock =
-            unsafe extern "system" fn(*mut c_void, u32, *mut Locked, *const c_void, u32) -> i32;
-        type Unlock = unsafe extern "system" fn(*mut c_void, u32) -> i32;
         const MOST: usize = 1 << 16;
         let texture_com = Com(texture as *mut c_void);
         // SAFETY: a live texture, and these are the signatures of the functions in those slots.
@@ -112,27 +131,161 @@ impl Means {
             if self.kept.len() >= MOST {
                 self.kept.clear();
             }
-            let mut mean = None;
-            let mut locked = Locked { pitch: 0, bits: std::ptr::null() };
-            if pool != ON_THE_CARD
-                && texture_com.function::<Lock>(LOCK_RECT)(
-                    texture_com.0,
-                    level,
-                    &mut locked,
-                    std::ptr::null(),
-                    ONLY_READ,
-                ) >= 0
-            {
-                let rows = if block(format).is_some() { height.div_ceil(4) } else { height };
-                if !locked.bits.is_null() && locked.pitch > 0 {
-                    let length = locked.pitch as usize * rows as usize;
-                    let bytes = std::slice::from_raw_parts(locked.bits, length);
-                    mean = average(format, width, height, locked.pitch as usize, bytes);
-                }
-                texture_com.function::<Unlock>(UNLOCK_RECT)(texture_com.0, level);
-            }
+            // (one on the card only cannot be read there, but what the game handed over to it was)
+            let mean = if pool == ON_THE_CARD {
+                shape(texture_com)
+                    .and_then(|shape| self.handed.get(&(texture, shape)))
+                    .and_then(|handed| handed.mean)
+            } else {
+                Level::Of(texture_com, level).read(format, height, |pitch, bytes| {
+                    average(format, width, height, pitch, bytes)
+                })
+            };
             self.kept.insert(key, Kept { mean, read: frame, seen: frame });
             mean
+        }
+    }
+
+    /// The game hands the pictures of a texture in its own memory, `from`, over to one on the card, `to`
+    /// (`UpdateTexture`): what that has on the whole, and along it if it is a strip, is read on the way.
+    ///
+    /// # Safety
+    /// Both are 0 or the addresses of live textures of Direct3D 9's, as the game hands them over.
+    pub unsafe fn handed(&mut self, from: usize, to: usize) {
+        if from == 0 || to == 0 {
+            return;
+        }
+        let (from_com, to_com) = (Com(from as *mut c_void), Com(to as *mut c_void));
+        // SAFETY: live textures, by the caller's word.
+        let (Some(shape), Some(from_shape)) =
+            (unsafe { shape(to_com) }, unsafe { shape(from_com) })
+        else {
+            return;
+        };
+        self.saw_handing(0, "whole textures");
+        let [format, _, width, height, levels] = from_shape;
+        let last = levels.saturating_sub(1);
+        let mut desc = [0_u32; 8];
+        // SAFETY: as above; a level it has.
+        let mean = unsafe {
+            (from_com.function::<Desc>(GET_LEVEL_DESC)(from_com.0, last, &mut desc) >= 0)
+                .then(|| {
+                    let [_, _, _, _, _, _, across, down] = desc;
+                    Level::Of(from_com, last).read(format, down, |pitch, bytes| {
+                        average(format, across, down, pitch, bytes)
+                    })
+                })
+                .flatten()
+        };
+        // SAFETY: as above.
+        let strip = is_strip((width, height))
+            .then(|| unsafe {
+                Level::Of(from_com, 0)
+                    .read(format, height, |pitch, bytes| along(format, width, height, pitch, bytes))
+            })
+            .flatten();
+        self.counts[0] += 1;
+        self.counts[1] += u64::from(mean.is_some());
+        self.keep_handed((to, shape), Handed { mean, strip });
+    }
+
+    /// The game hands a picture in its own memory, `from`, over to a surface on the card, `to`, all of it
+    /// (`UpdateSurface`): where that is the smallest level of a texture, what the texture has on the whole is read on the
+    /// way, and where it is the largest of a strip, its colours along it.
+    ///
+    /// # Safety
+    /// Both are 0 or the addresses of live surfaces of Direct3D 9's, as the game hands them over.
+    pub unsafe fn handed_level(&mut self, from: usize, to: usize, part: Part) {
+        if from == 0 || to == 0 {
+            return;
+        }
+        // SAFETY: a live surface, by the caller's word.
+        let whole = unsafe { crate::com::whole_of(to) };
+        let (from_com, to_com, whole_com) =
+            (Com(from as *mut c_void), Com(to as *mut c_void), Com(whole as *mut c_void));
+        let (mut desc, mut last) = ([0_u32; 8], [0_u32; 8]);
+        // SAFETY: live surfaces and, where it is no surface itself, a live texture, with these functions in those slots.
+        let shape = unsafe {
+            if whole == to
+                || to_com.function::<SurfaceDesc>(SURFACE_GET_DESC)(to_com.0, &mut desc) < 0
+            {
+                return;
+            }
+            let Some(found) = shape(whole_com) else { return };
+            let level = found[4].saturating_sub(1);
+            if whole_com.function::<Desc>(GET_LEVEL_DESC)(whole_com.0, level, &mut last) < 0 {
+                return;
+            }
+            found
+        };
+        self.saw_handing(1, "single levels of textures");
+        self.counts[2] += 1;
+        let [format, _, width, height, _] = shape;
+        let size = (desc[6], desc[7]);
+        let mut from_desc = [0_u32; 8];
+        // SAFETY: a live surface, by the caller's word.
+        let from_size = unsafe {
+            from_com.function::<SurfaceDesc>(SURFACE_GET_DESC)(from_com.0, &mut from_desc) >= 0
+        }
+        .then_some((from_desc[6], from_desc[7]));
+        // (all of it, from all of what it is handed over from)
+        let (area, at) = part;
+        let all = [0, 0, size.0 as i32, size.1 as i32];
+        let whole_area = area.is_none_or(|area| area == all) && at.is_none_or(|at| at == [0, 0]);
+        let smallest = size == (last[6], last[7]);
+        let strip = size == (width, height) && is_strip(size);
+        if !whole_area || from_size != Some(size) || !smallest && !strip {
+            return;
+        }
+        let mut found = self.handed.get(&(whole, shape)).copied().unwrap_or_default();
+        let level = Level::Surface(from_com);
+        let (across, down) = size;
+        // SAFETY: a live surface in the game's memory, as large as the one it goes to.
+        unsafe {
+            if smallest {
+                found.mean = level
+                    .read(format, down, |pitch, bytes| average(format, across, down, pitch, bytes));
+            }
+            if strip {
+                found.strip = level
+                    .read(format, down, |pitch, bytes| along(format, across, down, pitch, bytes));
+            }
+        }
+        self.counts[3] += u64::from(found.mean.is_some());
+        self.keep_handed((whole, shape), found);
+    }
+
+    /// What is known of a texture from where the game handed it over, and how often it did so, for telling why what a
+    /// texture has on the whole is not known.
+    ///
+    /// # Safety
+    /// `texture` is 0 or the address of a live texture of Direct3D 9's.
+    pub unsafe fn told(&self, texture: usize) -> String {
+        // SAFETY: by the caller's word.
+        let shape = (texture != 0).then(|| unsafe { shape(Com(texture as *mut c_void)) }).flatten();
+        let here: Vec<_> = self.handed.iter().filter(|((at, _), _)| *at == texture).collect();
+        let [whole, whole_read, levels, levels_read] = self.counts;
+        format!(
+            "handed over: {} at its address, {:?} as it is; whole textures {whole} ({whole_read} read), single levels \
+             {levels} ({levels_read} read)",
+            here.len(),
+            shape.and_then(|shape| self.handed.get(&(texture, shape))),
+        )
+    }
+
+    fn keep_handed(&mut self, key: (usize, [u32; 5]), handed: Handed) {
+        // (those let go of are not seen to be: so many there may be at most, of the textures made in a while)
+        if self.handed.len() >= 1 << 18 {
+            self.handed.clear();
+        }
+        self.handed.insert(key, handed);
+    }
+
+    fn saw_handing(&mut self, how: usize, what: &str) {
+        if !std::mem::replace(&mut self.seen_handing[how], true) {
+            specter_core::say!(
+                "the game hands {what} over to the card: what they have is read there"
+            );
         }
     }
 
@@ -149,7 +302,12 @@ impl Means {
             return *strip;
         }
         // SAFETY: by the caller's word.
-        let strip = unsafe { read_strip(texture) };
+        let strip = unsafe { read_strip(texture) }.or_else(|| {
+            // (one on the card only, from what the game handed over to it)
+            // SAFETY: as above.
+            let shape = unsafe { shape(Com(texture as *mut c_void)) }?;
+            self.handed.get(&(texture, shape))?.strip
+        });
         self.strips.insert(texture, strip);
         strip
     }
@@ -163,6 +321,91 @@ impl Means {
 }
 
 type Desc = unsafe extern "system" fn(*mut c_void, u32, *mut [u32; 8]) -> i32;
+type SurfaceDesc = unsafe extern "system" fn(*mut c_void, *mut [u32; 8]) -> i32;
+
+/// What a flat texture is: its largest level's format, usage, width and height, and how many levels it has. `None`: it
+/// is no flat one.
+///
+/// # Safety
+/// `texture` is the address of a live texture of Direct3D 9's.
+unsafe fn shape(texture: Com) -> Option<[u32; 5]> {
+    let mut desc = [0_u32; 8];
+    // SAFETY: by the caller's word, and these are the signatures of the functions in those slots.
+    unsafe {
+        if texture.function::<Unary<u32>>(GET_TYPE)(texture.0) != FLAT
+            || texture.function::<Desc>(GET_LEVEL_DESC)(texture.0, 0, &mut desc) < 0
+        {
+            return None;
+        }
+        let levels = texture.function::<Unary<u32>>(GET_LEVEL_COUNT)(texture.0);
+        let [format, _, usage, _, _, _, width, height] = desc;
+        Some([format, usage, width, height, levels])
+    }
+}
+
+/// A picture in memory that can be read: one level of a texture, or a surface.
+#[derive(Clone, Copy)]
+enum Level {
+    Of(Com, u32),
+    Surface(Com),
+}
+
+impl Level {
+    /// What `look` makes of its bytes, `height` rows of them (of blocks, for a packed `format`), given how many bytes
+    /// apart its rows are. `None`: it cannot be read, or `look` says so.
+    ///
+    /// # Safety
+    /// The texture or surface is live, and its level is one it has.
+    unsafe fn read<T>(
+        self,
+        format: u32,
+        height: u32,
+        look: impl FnOnce(usize, &[u8]) -> Option<T>,
+    ) -> Option<T> {
+        type LockLevel =
+            unsafe extern "system" fn(*mut c_void, u32, *mut Locked, *const c_void, u32) -> i32;
+        type UnlockLevel = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+        type Lock = unsafe extern "system" fn(*mut c_void, *mut Locked, *const c_void, u32) -> i32;
+        let mut locked = Locked { pitch: 0, bits: std::ptr::null() };
+        let none = std::ptr::null();
+        // SAFETY: by the caller's word, and these are the signatures of the functions in those slots.
+        unsafe {
+            let done = match self {
+                Level::Of(texture, level) => texture.function::<LockLevel>(LOCK_RECT)(
+                    texture.0,
+                    level,
+                    &mut locked,
+                    none,
+                    ONLY_READ,
+                ),
+                Level::Surface(surface) => surface.function::<Lock>(SURFACE_LOCK_RECT)(
+                    surface.0,
+                    &mut locked,
+                    none,
+                    ONLY_READ,
+                ),
+            };
+            if done < 0 {
+                return None;
+            }
+            let rows = if block(format).is_some() { height.div_ceil(4) } else { height };
+            let mut found = None;
+            if !locked.bits.is_null() && locked.pitch > 0 {
+                let pitch = locked.pitch as usize;
+                found = look(pitch, std::slice::from_raw_parts(locked.bits, pitch * rows as usize));
+            }
+            match self {
+                Level::Of(texture, level) => {
+                    texture.function::<UnlockLevel>(UNLOCK_RECT)(texture.0, level);
+                }
+                Level::Surface(surface) => {
+                    surface.function::<Unary<i32>>(SURFACE_UNLOCK_RECT)(surface.0);
+                }
+            }
+            found
+        }
+    }
+}
 
 /// How large a flat texture is at its largest, across and down. `None`: it is no flat one.
 ///
@@ -183,6 +426,31 @@ pub unsafe fn size(texture: usize) -> Option<(u32, u32)> {
         }
     }
     Some((desc[6], desc[7]))
+}
+
+/// What kind of texture it is (`D3DRESOURCETYPE`), and its largest level's format, usage, pool, width and height: for
+/// telling why what it has on the whole cannot be read.
+///
+/// # Safety
+/// As [`size`].
+pub unsafe fn about(texture: usize) -> Option<(u32, [u32; 5])> {
+    if texture == 0 {
+        return None;
+    }
+    let texture_com = Com(texture as *mut c_void);
+    let mut desc = [0_u32; 8];
+    // SAFETY: a live texture, and these are the signatures of the functions in those slots.
+    unsafe {
+        let kind = texture_com.function::<Unary<u32>>(GET_TYPE)(texture_com.0);
+        if kind != FLAT {
+            return Some((kind, [0; 5]));
+        }
+        if texture_com.function::<Desc>(GET_LEVEL_DESC)(texture_com.0, 0, &mut desc) < 0 {
+            return None;
+        }
+    }
+    let [format, _, usage, pool, _, _, width, height] = desc;
+    Some((FLAT, [format, usage, pool, width, height]))
 }
 
 /// So few texels across or down at most, and so many the other way at least, make a strip.

@@ -2,6 +2,7 @@
 
 use crate::catch::{CONSTANTS, Call, Catcher, Haul, PIXEL_CONSTANTS, Seen, Textures};
 use crate::com::{self, ADD_REF, Com, Guid, QUERY_INTERFACE, SURFACE_GET_DESC, Unary};
+use crate::mean::Part;
 use crate::scene::Scene;
 use crate::sky::Sky;
 use crate::{dxvk, trace};
@@ -535,6 +536,13 @@ impl Live {
         if let Some(bound) = self.textures.bound.get_mut(stage as usize) {
             *bound = texture as usize;
         }
+    }
+
+    /// The game hands a texture's pictures from its own memory over to one on the card, or with `part` one picture to a
+    /// surface on the card: the area of it, and where that goes, if not all of it.
+    pub fn handed(&mut self, from: *mut c_void, to: *mut c_void, part: Option<Part>) {
+        // SAFETY: textures, or surfaces, the game hands to Direct3D just now.
+        unsafe { self.catcher.handed(from as usize, to as usize, part) };
     }
 
     pub fn sampler_state(&mut self, sampler: u32, state: u32, value: u32) {

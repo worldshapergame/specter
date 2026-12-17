@@ -2,7 +2,7 @@
 
 use crate::camera::Cameras;
 use crate::com::{ADD_REF, Com, Unary};
-use crate::mean::Means;
+use crate::mean::{Means, Part};
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
     Alpha, Code, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike, layer, look,
@@ -27,6 +27,7 @@ use std::ops::Range;
 /// Direct3D 9's render states, by number.
 mod state {
     pub const Z_TEST: usize = 7;
+    pub const FILL: usize = 8;
     pub const Z_WRITE: usize = 14;
     pub const ALPHA_TEST: usize = 15;
     pub const SOURCE_BLEND: usize = 19;
@@ -435,6 +436,12 @@ impl Levels {
 /// does with others.
 type Looks = (Option<Look>, Option<Look>, Traits);
 
+/// Whether what is made of each pixel shader is written down, for finding out why something looks as it does.
+fn looks_told() -> bool {
+    static TOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TOLD.get_or_init(|| std::env::var_os("SPECTER_LOOKS").is_some())
+}
+
 /// What the game has set on its device, as far as it says what a draw is.
 pub struct Catcher {
     device: Com,
@@ -453,6 +460,9 @@ pub struct Catcher {
     /// What the textures bound have on the whole.
     means: Means,
     levels: Levels,
+    /// The pixel shaders whose looks were written down (with `SPECTER_LOOKS` set), by whether they mirror only, how
+    /// much, and whether what their texture has on the whole is known.
+    told: HashSet<(usize, bool, u32, bool)>,
     /// Whether a shader's colours are made of those of the texture at a stage.
     shown: HashMap<(usize, usize), bool>,
     /// The first of the four constants that take the world to the picture.
@@ -651,6 +661,7 @@ impl Catcher {
                 ..Levels::default()
             },
             shown: HashMap::new(),
+            told: HashSet::new(),
             traits: HashMap::new(),
             means: Means::default(),
             picture_at: game.map_or(0, |game| game.picture),
@@ -722,6 +733,20 @@ impl Catcher {
         self.pixel_constants[first..first + count].copy_from_slice(values);
         for (number, part) in &self.levels.found {
             self.pixel_constants[*number][*part] = 1.0;
+        }
+    }
+
+    /// The game hands a texture's pictures over to the card, or with `part` one of them, to a surface.
+    ///
+    /// # Safety
+    /// Both are 0 or live textures, or with `part` surfaces, of Direct3D 9's, as the game hands them over.
+    pub unsafe fn handed(&mut self, from: usize, to: usize, part: Option<Part>) {
+        // SAFETY: by the caller's word.
+        unsafe {
+            match part {
+                None => self.means.handed(from, to),
+                Some(part) => self.means.handed_level(from, to, part),
+            }
         }
     }
 
@@ -1146,6 +1171,11 @@ impl Catcher {
         const MOST: usize = 4096;
         const MOST_VERTICES: u32 = 1 << 18;
         let Some((shape, corners)) = call.shape() else { return Ok(false) };
+        // What is drawn as points or lines only, though its shape has sides, is no surface: as solid it would hide all
+        // that is behind its lines (D3DFILL_POINT, D3DFILL_WIREFRAME)
+        if matches!(self.states[state::FILL], 1 | 2) {
+            return Ok(false);
+        }
         let indexed = call.vertices > 0;
         let vertices = if indexed { call.vertices } else { corners };
         if self.haul.len() >= MOST || vertices > MOST_VERTICES {
@@ -1271,6 +1301,34 @@ impl Catcher {
         finish.clamped = clamped(stage);
         finish.second = mix.map(|mix| mix.part as u8);
         let shines = look.as_ref().map_or(0.0, |look| look.mirrored);
+        // What shows nothing of its own, only what is around it, is a mirror as the game means it: of metal, giving back
+        // as much as the game shows of its surroundings (a thing painted with nothing but the game's picture of them)
+        // (or only a texture that is black all over, as games bind where a material names none: lit or glowing, that
+        // shows nothing either)
+        let mean = (solid && shines > 0.0 && texture != 0)
+            // SAFETY: what the game has bound is live while it is bound.
+            .then(|| unsafe { self.means.of(texture) })
+            .flatten();
+        let black = mean.is_some_and(|mean| mean[..3].iter().all(|part| *part < 0.01));
+        let only_mirrors = solid && shines > 0.0 && (black || (!finish.lit() && !finish.glows()));
+        let told = (self.pixel_shader, only_mirrors, shines.to_bits(), mean.is_some());
+        if looks_told() && self.told.insert(told) {
+            // SAFETY: as above.
+            let (about, handed) =
+                unsafe { (crate::mean::about(texture), self.means.told(texture)) };
+            say!(
+                "pixel shader {:x}: {look:?}, {traits:?}; {blend:?}, lit {}, glows {}, mean {mean:?} of {about:?} ({handed}), mirrors only {only_mirrors}",
+                self.pixel_shader,
+                finish.lit(),
+                finish.glows()
+            );
+        }
+        if only_mirrors {
+            finish.tint = [shines; 3];
+            (finish.glow, finish.glow_by_alpha, finish.tint_by_alpha) =
+                ([0.0; 3], [0.0; 3], [0.0; 3]);
+            wanted.textures[0] = std::ptr::null_mut();
+        }
         finish.gloss = match blend {
             Blend::None | Blend::Cutout(_) if finish.lit() => {
                 // What the game paints anew all the time says nothing for long
@@ -1322,6 +1380,9 @@ impl Catcher {
             Blend::Alpha | Blend::Premultiplied if shines > 0.0 => Gloss::GLASS,
             _ => Gloss::default(),
         };
+        if only_mirrors {
+            finish.gloss.metal = 1.0;
+        }
         if let Some(shader) = self.shaders.get(&self.pixel_shader)
             && let Some((camera, _)) = self.haul.cameras.last()
         {

@@ -167,6 +167,11 @@ macro_rules! seen {
 }
 
 seen! {
+    30 update_surface(from: *mut c_void, area: *const [i32; 4], to: *mut c_void, at: *const [i32; 2])
+        // SAFETY: both are null or the game's.
+        |live| live.handed(from, to, unsafe { Some((area.as_ref().copied(), at.as_ref().copied())) });
+    31 update_texture(from: *mut c_void, to: *mut c_void)
+        |live| live.handed(from, to, None);
     32 get_render_target_data(from: *mut c_void, to: *mut c_void)
         |live| live.read(from);
     34 stretch_rect(from: *mut c_void, a: *const [i32; 4], to: *mut c_void, b: *const [i32; 4], filter: u32)
