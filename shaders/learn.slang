@@ -51,6 +51,8 @@ void main(uint3 id : SV_DispatchThreadID)
     // (and the water it lies in: cells.slang's putSpot)
     lit.far = (spot.far & 1) != 0;
     lit.medium = spot.far >> 1;
+    // (one that stands for water's depths learns what falls on its surface, as anything that lay there would)
+    lit.depths = false;
     lit.dent = Dent.none();
 
     // Is there a wall between this spot and the ones before? Then the patch speaks for the side it knew first.

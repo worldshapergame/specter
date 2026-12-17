@@ -48,6 +48,8 @@ void main(uint3 id : SV_DispatchThreadID)
     uint number = seen.layer >> 8;
     uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
     Random random = Random(pixel, frame->number, 7);
+    // (not yet what water it lies in, as primary tells bounce.slang, for the patch KnownGlints wants. Must be made
+    // universal)
     Lit lit = litAt(seen);
     uint dents = number + frame->size.x * frame->size.y;
     if ((seen.layer & SEEN_DENTED) != 0)
@@ -74,6 +76,9 @@ void main(uint3 id : SV_DispatchThreadID)
         later.flat = packDirection(there.flat);
         later.color = pack(even * (1 / PI), random.next());
         later.normal = packDirection(there.normal);
+        // (Not yet: what water it lies in, nor that it stands for water's depths, as bounce.slang tells its own: so
+        // that shaders/mirrored.slang looks at its patch, and not at one of what lies out of water there. Must be made
+        // universal)
         later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | number << 8;
         if (there.dent.any())
         {

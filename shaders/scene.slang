@@ -356,6 +356,11 @@ struct Seen
 static const uint LATER_MOVING = 8;
 // Then, from this bit on, in how many of 15 cases to look for what it mirrors.
 static const uint LATER_GLANCES = 4;
+// And: it lies in water, which its patch says (cells.slang's waterOf). (Its own bits are all taken)
+static const uint LATER_WET = 4;
+// For Seen, what the eye sees and what is kept for later, over the water it lies in or the pixel's number: it stands
+// for the depths of water (rays.slang's Lit.depths). (Those take no more than 23 bits: not 8.4 million pixels)
+static const uint SEEN_DEPTHS = 1u << 31;
 // For Seen, in what mirrors: it is seen in a mirror itself
 static const uint SEEN_TURNED = 128;
 

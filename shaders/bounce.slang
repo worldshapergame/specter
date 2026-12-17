@@ -25,7 +25,8 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     Lit lit = litAt(seen);
     // (primary says over the layer what water it lies in; from here on, what patch it is in is said there)
-    lit.medium = seen.layer >> 8;
+    lit.medium = (seen.layer & ~SEEN_DEPTHS) >> 8;
+    lit.depths = (seen.layer & SEEN_DEPTHS) != 0;
     uint cell = wantCell(lit);
     frame->seen[number].layer = seen.layer & 0xff | (cell + 1) << 8;
     Random random = Random(pixel, frame->number, 1);
@@ -91,7 +92,8 @@ void main(uint3 id : SV_DispatchThreadID)
             later.flat = packDirection(there.flat);
             later.color = pack(even, random.next());
             later.normal = packDirection(there.normal);
-            later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | how | number << 8;
+            later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | how | (there.medium != 0 ? LATER_WET : 0)
+                | (there.depths ? SEEN_DEPTHS : 0) | number << 8;
             later.clear = pack(clear, random.next());
             later.view = packDirection(-way.along);
             later.gloss = gloss.pack();

@@ -35,7 +35,11 @@ uint2 nameOf(Lit lit)
     float3 steep = abs(lit.flat);
     uint axis = steep.x > steep.y && steep.x > steep.z ? 0 : steep.y > steep.z ? 1 : 2;
     uint side = axis * 2 + (lit.flat[axis] < 0 ? 1 : 0);
-    uint kind = side | uint(lit.far) << 3 | uint(firstbithigh(uint(size))) << 4;
+    // (what lies in water is another patch than what lies out of it in the same place, as where a wall goes into it:
+    // the light on the one is not that on the other. Nor are water's depths, seen at its surface, the floor that lies
+    // about as high beside it: that the lamp over a pool lights the one says nothing of the other)
+    uint kind = side | uint(lit.far) << 3 | uint(firstbithigh(uint(size))) << 4 | uint(lit.medium != 0) << 10
+        | uint(lit.depths) << 11;
     uint a = Random.mix(uint(at.x) + Random.mix(uint(at.y) + Random.mix(uint(at.z) + Random.mix(kind))));
     uint b = Random.mix(uint(at.z) + Random.mix(uint(at.x) + Random.mix(uint(at.y) + Random.mix(kind + 77))));
     return uint2(a % (CELLS / ROW) * ROW, max(b, 1));
@@ -104,6 +108,15 @@ uint wantCell(Lit lit)
     if (frame->cells.used[cell] != frame->number)
         frame->cells.used[cell] = frame->number;
     return cell;
+}
+
+// The water a place lies in that is known to lie in some, as its patch says, which only what lies in water meets: 0
+// where that patch is not kept.
+uint waterOf(Lit lit)
+{
+    lit.medium = 1;
+    uint cell = findCell(lit);
+    return cell == NONE ? 0 : frame->cells.spots[cell].far >> 1;
 }
 
 // For what light comes from to somewhere else: the first in a frame to meet a patch says where its light is looked at.

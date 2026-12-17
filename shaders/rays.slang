@@ -994,6 +994,9 @@ struct Lit
     uint3 which; // the triangle, if that is known
     // The water it lies in, if this is not 0: its material, 1 more. (Read only where it is known to be said: Way.within)
     uint medium;
+    // It stands for the depths of water, under the surface where it is: what they give back of the light that falls on
+    // that (Shore)
+    bool depths;
 
     float3 start()
     {
@@ -1017,6 +1020,7 @@ Lit litAt(float3 place, uint flat, uint normal, uint layer)
     lit.dent = Dent.none();
     lit.which = 0;
     lit.medium = 0;
+    lit.depths = false;
     return lit;
 }
 
@@ -1311,6 +1315,7 @@ struct Shore
     {
         Lit lit = litAt(place, flat, normal, far ? LAYER_FAR : 0);
         lit.which = which;
+        lit.depths = true;
         return lit;
     }
 };
@@ -1478,6 +1483,7 @@ struct Way
             here.dent = Dent.none();
             here.which = uint3(hit.instance, hit.part, hit.triangle);
             here.medium = inWater;
+            here.depths = false;
             bool face = hit.any && (m.flags & MATERIAL_MEDIUM) != 0;
             bool leaves = face && leavesMedium(m.flags, m.tintByAlpha, hit.triangle, s.flat, along);
             // (a ray that began under water where that was not said, and not straight from the eye, only knows it did

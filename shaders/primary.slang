@@ -239,7 +239,7 @@ struct Sight
                 water.place = reached(from, along, hit.distance);
                 water.flat = packDirection(s.flat * side);
                 water.normal = packDirection(s.normal * side);
-                water.layer = layer & ~LAYER_OPENING | (own != 0 ? SEEN_TURNED : 0);
+                water.layer = layer & ~LAYER_OPENING | (own != 0 ? SEEN_TURNED : 0) | SEEN_DEPTHS;
                 water.view = packDirection(-along);
                 water.gloss = 0;
             }
@@ -543,7 +543,7 @@ void main(uint3 id : SV_DispatchThreadID)
         sight.water.place = state->eyeAt;
         sight.water.flat = state->eyeOut;
         sight.water.normal = state->eyeOut;
-        sight.water.layer = LAYER_WORLD;
+        sight.water.layer = LAYER_WORLD | SEEN_DEPTHS;
         sight.water.view = packDirection(-along);
         // (and as an eye sees from within it: by what would be as bright in air, which is less by the square of how
         // many times slower light is in it. Way.follow does the same)
