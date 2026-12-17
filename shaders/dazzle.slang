@@ -55,7 +55,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Glare* glare = frame->glares;
     while (triangle - glare.first >= glare.triangles)
         glare = glare + 1;
-    uint* index = glare.indices + (triangle - glare.first) * 3;
+    uint* index = glare.indices + (triangle - glare.first) * ((glare.how & GLARE_TWICE) != 0 ? 2 : 1) * 3;
     uint3 v = uint3(index[0], index[1], index[2]);
     float3 middle = middleOf(glare.vertices, v);
     uint known = knownOf(glare, v, middle);

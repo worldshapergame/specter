@@ -54,7 +54,7 @@ void main(uint3 id : SV_DispatchThreadID)
         triangle = min(uint((at + random.next()) * each), shiner.triangles - 1);
     }
     float2 corner = middleOf(at % parts, steps);
-    uint* index = shiner.indices + triangle * 3;
+    uint* index = shiner.indices + triangle * max(shiner.every, 1) * 3;
     Vertex a = shiner.vertices[index[0]], b = shiner.vertices[index[1]], c = shiner.vertices[index[2]];
     Surface s = surfaceOn(a, b, c, corner, float3x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0));
     float area = length(cross(b.position - a.position, c.position - a.position)) / 2 * each / parts;

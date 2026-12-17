@@ -44,11 +44,86 @@ static const uint ROUND_EYE = 32;
 
 groupshared uint nearestFace;
 
-// What the eye is in. Of the faces of media that the eye sees first in any of so many ways evenly round it, the nearest
-// says: from the side such a face is met on, a ray goes out of its medium or into it, and so the eye is in it or not.
-// Found anew each frame from nothing kept, so the first frame of a map knows it as well as any. (An eye in water that
-// sees no face of it in any of those ways, as in a flooded tunnel under rock, is taken to be in air: must be made
-// universal)
+// How far the eye may go in a frame and still be followed through the faces it goes through, in meters. Further, what
+// it is in is looked for anew
+static const float JUMP = 2;
+
+// How far off a face a ray that leaves it begins: as outOf has it
+float leave(float3 place)
+{
+    return dot(outOf(place, float3(0, 0, 1)) - place, float3(0, 0, 1));
+}
+
+// The eye, moved as little as takes it as far off a face of a medium as rays leave one by, to the `side` of it that it
+// is found on, where it is nearer to the face than twice that: so no ray from the eye meets that face as if from the
+// other side, and the eye is in what all of them begin in
+float3 offFace(float3 eye, float3 at, float3 side)
+{
+    float off = leave(at);
+    float beyond = dot(eye - at, side);
+    return abs(beyond) < 2 * off ? eye + side * max(off - beyond, 0) : eye;
+}
+
+// Of the faces of media that the eye went through on its way from where it was, the last that it is further past than
+// rays leave a face by: nearer, it is as much on the one side as on the other, and stays in what it was in. What the
+// eye is in past that face (0 air, else the medium's material, 1 more), where it is, and its normal on the side the eye
+// is on now
+struct Crossing
+{
+    bool any;
+    uint into;
+    float3 at;
+    float3 side;
+};
+
+Crossing crossing(float3 was, float3 eye)
+{
+    Crossing last = {};
+    float3 way = eye - was;
+    float whole = length(way);
+    if (whole <= 0)
+        return last;
+    float3 along = way / whole;
+    RayDesc ray;
+    ray.Origin = was;
+    ray.Direction = along;
+    ray.TMin = 0;
+    ray.TMax = whole;
+    float latest = -1;
+    float past = whole - leave(eye);
+    RayQuery<RAY_FLAG_CULL_OPAQUE> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, LAYER_WORLD, ray);
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+            continue;
+        uint instance = query.CandidateInstanceID(), part = query.CandidateGeometryIndex();
+        uint material = materialOf(instance, part);
+        Material* m = frame->materials + material;
+        float at = query.CandidateTriangleRayT();
+        // (of a medium's face and its turned copy, the one that faces the way, as waterOn has it)
+        if ((m.flags & MATERIAL_MEDIUM) == 0 || !query.CandidateTriangleFrontFace() || at <= latest || at > past)
+            continue;
+        uint triangle = query.CandidatePrimitiveIndex();
+        float3 flat = surfaceAt(instance, part, triangle, query.CandidateTriangleBarycentrics(),
+            query.CandidateObjectToWorld3x4()).flat;
+        latest = at;
+        last.any = true;
+        last.into = leavesMedium(m.flags, m.tintByAlpha, triangle, flat, along) ? 0 : material + 1;
+        last.at = was + along * at;
+        last.side = dot(flat, along) > 0 ? flat : -flat;
+    }
+    return last;
+}
+
+// What the eye is in. It changes only where the eye goes through a face of a medium on its own way from where it was a
+// frame ago, by the side it goes through that face on. Where nothing is known of that (the first frame of a scene, or
+// the eye went further than JUMP), the faces of media that the eye sees first in any of so many ways evenly round it
+// say it: the nearest, by the side it is met on. Faces seen elsewhere, which may show a medium on the side it is not
+// on, do not make it change in a moment. The face it is decided by, or the one seen nearest, moves the eye's rays off
+// itself to the eye's side, so they cannot meet it as if from the other side, wherever on the face the eye is. (Not
+// yet: a face that moves through an eye that stays, as water rising; and an eye in water that is looked for anew and
+// sees no face of it, as in a flooded tunnel under rock, is taken to be in air. Must be made universal)
 void findEyeIn(uint lane)
 {
     if (lane == 0)
@@ -82,10 +157,55 @@ void findEyeIn(uint lane)
     if (nearest == 0xffffffff ? lane != 0 : (nearest & (ROUND_EYE - 1)) != lane)
         return;
     State* state = frame->state;
-    state->eyeIn = leaves ? material + 1 : 0;
-    state->eyeAt = eye + along * hit.distance;
-    // (the ray met the side that faces it)
-    state->eyeOut = packDirection(dot(flat, along) < 0 ? -flat : flat);
+    bool seen = nearest != 0xffffffff;
+    uint found = leaves ? material + 1 : 0;
+    float3 at = eye + along * hit.distance;
+    // (the ray met the side that faces it: the eye is on the other)
+    float3 away = dot(flat, along) < 0 ? -flat : flat;
+    // What the eye was in a frame ago, if that was of this scene and it has not gone far since
+    uint before = state->eyeIn;
+    bool follows = state->eyeKnown != 0 && (frame->flags & FRAME_AFRESH) == 0
+        && length(eye - state->eyeWas) <= JUMP * frame->unitsPerMeter
+        && (before == 0 || (frame->materials[max(before, 1) - 1].flags & MATERIAL_MEDIUM) != 0);
+    Crossing crossed = {};
+    if (follows)
+        crossed = crossing(state->eyeWas, eye);
+    float3 from = eye;
+    if (crossed.any)
+    {
+        state->eyeIn = crossed.into;
+        state->eyeAt = crossed.at;
+        state->eyeOut = packDirection(crossed.into != 0 ? -crossed.side : crossed.side);
+        from = offFace(eye, crossed.at, crossed.side);
+    }
+    else if (follows)
+    {
+        // In what it was in. The nearest face seen, if it says so too, is where that medium's surface is now; if it
+        // says otherwise, the eye is on it, as much on the one side as on the other, and is taken to its own
+        if (seen && found == before)
+        {
+            if (found != 0)
+            {
+                state->eyeAt = at;
+                state->eyeOut = packDirection(away);
+            }
+            from = offFace(eye, at, -away);
+        }
+        else if (seen)
+            from = offFace(eye, at, away);
+    }
+    else
+    {
+        state->eyeIn = found;
+        state->eyeAt = at;
+        state->eyeOut = packDirection(away);
+        if (seen)
+            from = offFace(eye, at, -away);
+    }
+    // (where the eye is taken to be, so a way back from there goes through what it was taken through)
+    state->eyeWas = from;
+    state->eyeKnown = 1;
+    state->eyeFrom = from;
 }
 
 [shader("compute")]

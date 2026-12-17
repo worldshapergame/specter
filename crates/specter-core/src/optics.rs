@@ -160,6 +160,26 @@ pub fn dissolved(half: f32, units_per_meter: f32) -> f32 {
     ((2.0 * left).max(1e-30).ln() / half).max(0.0)
 }
 
+/// Of what the particles in natural waters scatter, how much goes back the way it came: the mean of Petzold's measurements
+/// (1972), as Mobley gives it (Light and Water, 1994, table 3.10). The rest goes on nearly the way it went.
+pub const WATER_BACKSCATTERS: f32 = 0.0183;
+
+/// Of light falling evenly on deep water, how much comes back up out of its depths, at each wavelength. What is dissolved
+/// in it takes `more` of every wavelength over each unit of length (as [`dissolved`] says), and of that scatters as much
+/// as `deep` says: the colour the water fogs to, read as what is left of white light where only scattering is. Pure water
+/// only takes, as measured; of what is scattered, [`WATER_BACKSCATTERS`] goes back. Light going down and light going up,
+/// each taking from the other what goes back (Kubelka and Munk, 1931): where nothing is taken all comes back, and where
+/// far more is taken than goes back, about half of what goes back for what is taken.
+pub fn gives_back(more: f32, deep: [f32; 3], units_per_meter: f32) -> Bands {
+    let per = 1.0 / units_per_meter.max(1e-6);
+    let scatters = spectral::surface(deep);
+    std::array::from_fn(|band| {
+        let back = WATER_BACKSCATTERS * more * scatters[band];
+        let takes = WATER.takes[band] * per + more * (1.0 - scatters[band]).max(0.0);
+        back / (back + takes + (takes * (takes + 2.0 * back)).sqrt()).max(1e-30)
+    })
+}
+
 /// What a clear solid takes of light of each wavelength over each unit of length, where what the game shows of it is
 /// `through` (as light) and a straight line crossing it goes `chord` units inside it on the whole: enough that that is
 /// what gets through so far, and never less than window glass takes, which is what it is taken to be where nothing says
@@ -457,6 +477,41 @@ mod tests {
     }
 
     #[test]
+    fn deep_water_gives_back_what_its_particles_send_back() {
+        // Pure water only takes: nothing comes back. Nor where what is dissolved scatters nothing
+        let units = 40.0;
+        assert!(gives_back(0.0, [1.0; 3], units).iter().all(|back| *back == 0.0));
+        assert!(
+            gives_back(dissolved(80.0, units), [0.0; 3], units).iter().all(|back| *back == 0.0)
+        );
+        // What only scatters, with nothing taking light away, gives all of it back in the end
+        for back in gives_back(0.01, [1.0; 3], f32::INFINITY) {
+            assert!((back - 1.0).abs() < 1e-5, "{back}");
+        }
+        // Where far more is taken than goes back, about half of what goes back for what is taken; never more than that,
+        // and the more is taken, the closer
+        let more = dissolved(80.0, units);
+        let deep = [0.05, 0.35, 0.45];
+        let scatters = spectral::surface(deep);
+        let found = gives_back(more, deep, units);
+        for band in 0..8 {
+            let back = WATER_BACKSCATTERS * more * scatters[band];
+            let takes = WATER.takes[band] / units + more * (1.0 - scatters[band]);
+            let half = back / (2.0 * takes);
+            assert!(
+                found[band] <= half && found[band] >= 0.97 * half,
+                "{band}: {} {half}",
+                found[band]
+            );
+        }
+        // Water that fogs to the colour of a swimming pool's, half of daylight 2 m deep, gives back less than a hundredth,
+        // as clear water does that is measured (Morel and Prieur 1977), and of red least
+        let found = gives_back(more, deep, units);
+        assert!(found.iter().all(|back| *back < 0.01), "{found:?}");
+        assert!(found[7] < found[2] / 5.0, "{found:?}");
+    }
+
+    #[test]
     fn light_inside_water_is_held_beyond_48_6_degrees() {
         let degrees = critical(WATER.n[5]).to_degrees();
         assert!((degrees - 48.6).abs() < 0.05, "{degrees}");
@@ -610,6 +665,12 @@ mod tests {
         assert_eq!(eight("WINDOW_TAKES"), WINDOW.takes);
         assert_eq!(four("FIT_HOFFMAN"), FIT_HOFFMAN);
         assert_eq!(four("FIT_BESIDES"), FIT_BESIDES);
+        let one = |name: &str| -> f32 {
+            let at = file.find(&format!("float {name} = ")).unwrap_or_else(|| panic!("{name}"));
+            let rest = &file[at + name.len() + 9..];
+            rest[..rest.find(';').unwrap()].trim().parse().unwrap()
+        };
+        assert_eq!(one("WATER_BACKSCATTERS"), WATER_BACKSCATTERS);
     }
 
     #[test]

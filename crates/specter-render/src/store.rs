@@ -100,6 +100,11 @@ impl Maps {
         self.fine & 0xffff != Self::NO_MAP
     }
 
+    /// The same, but for which way it leans: nothing of what it is like, how high it is or its colours drawn finer.
+    fn leaning_only(self) -> Maps {
+        Maps { both: self.both & 0xffff | Self::NO_MAP << 16, ..Self::NONE }
+    }
+
     /// The same, with its colours drawn finer by another picture, as finely: this number in the list.
     pub(crate) fn finer_by(self, number: u32) -> Option<Maps> {
         let fine = (self.fine & !0xffff) | (number & 0xffff);
@@ -229,6 +234,8 @@ mod flag {
     pub const LEAVING: u32 = 8192;
     /// And it is a clear solid, which holds what it takes of light elsewhere ([`GpuMaterial::solid`]).
     pub const SOLID: u32 = 64;
+    /// A pane of clear matter: it shows nothing of its own, and its colours are what gets through it.
+    pub const CLEAR: u32 = 16;
     pub const FOUND: u32 = 16384;
     pub const DRIFTS: u32 = 32768;
     pub const SHAPE: u32 = 65536;
@@ -257,6 +264,19 @@ fn pack_gloss(gloss: &Gloss) -> u32 {
     u32::from_le_bytes([byte(gloss.rough), byte(gloss.reflects), byte(gloss.metal), 0])
 }
 
+/// How wide at most, as an angle, shaders/scene.slang's `frostOf` takes the top byte of a material's gloss for.
+const FROST_MOST: f32 = 0.5;
+
+/// How wide, as an angle, the game blurs what is seen through clear matter, as frosted glass does: in that top byte.
+/// (About: from how far apart it reads its copy of what is behind, in shares of the picture's width where w is 1, as
+/// seen from the middle of the picture)
+fn frost(draw: &Drawn) -> u32 {
+    let blurs = draw.finish.through.behind.filter(|behind| behind.taps > 1);
+    let Some(behind) = blurs else { return 0 };
+    let angle = behind.spread * 2.0 * draw.camera.tangent[0];
+    (angle / FROST_MOST * 255.0).round().clamp(0.0, 255.0) as u32
+}
+
 /// The number that goes with a way to blend.
 fn strength(blend: Blend) -> f32 {
     match blend {
@@ -277,6 +297,7 @@ impl GpuMaterial {
     ) -> Self {
         let Drawn { finish, blend, .. } = draw;
         let medium = draw.medium();
+        let clear = draw.clear();
         let mut flags = blend_flags(*blend);
         for (on, bit) in [
             (finish.even, flag::EVEN),
@@ -286,6 +307,8 @@ impl GpuMaterial {
             // (the face of a medium mirrors as such a face does)
             (finish.mirror && medium.is_none(), flag::MIRROR),
             (medium.is_some(), flag::MEDIUM),
+            // (clear matter is a pane that hides nothing, however the game blends it)
+            (clear, flag::ALPHA | flag::EVEN | flag::CLEAR),
             // (the surroundings are too far away, and too small, to bother)
             (draw.shines() && draw.layer != Layer::Far, flag::FOUND),
             (draw.shines() && *blend == Blend::Alpha, flag::DRIFTS),
@@ -298,11 +321,21 @@ impl GpuMaterial {
         let none = [0.0; 3];
         let (tint, glow, tint_by_alpha, glow_by_alpha) = match medium {
             Some(medium) => (none, medium.color, medium.inward, none),
+            // (clear matter has no light of its own)
+            None if clear => (finish.tint, none, finish.tint_by_alpha, none),
             None => (finish.tint, finish.glow, finish.tint_by_alpha, finish.glow_by_alpha),
         };
-        GpuMaterial {
+        // What it is made of is what the game says: the recogniser's maps would take the colours of what gets through
+        // for those of what it is made of. But which way its face leans, where the game has a picture of that (as where it
+        // bends what is behind by it), is kept: the way through it bends by that (shaders/optics.slang's `wedged`)
+        let (maps, maps_before) = match (clear, finish.told.leans) {
+            (false, _) => (worn.maps, worn.before),
+            (true, Some(_)) => (worn.maps.leaning_only(), worn.before.leaning_only()),
+            (true, None) => (Maps::NONE, Maps::NONE),
+        };
+        let made = GpuMaterial {
             tint,
-            alpha: finish.alpha,
+            alpha: if clear { 0.0 } else { finish.alpha },
             glow,
             cutout: strength(*blend),
             base: texture.map_or(-1, |number| number as i32),
@@ -310,20 +343,29 @@ impl GpuMaterial {
             flags,
             tint_by_alpha,
             glow_by_alpha,
-            gloss: pack_gloss(&finish.gloss),
-            maps: worn.maps,
+            gloss: pack_gloss(&finish.gloss) | if clear { frost(draw) << 24 } else { 0 },
+            maps,
             // (what is in the eye is as bright as the game has it on the screen)
             bright: if draw.glare { 0.0 } else { levels.glow(*blend) },
             maps2: Maps::NONE,
             mixed: -1,
-            maps_before: worn.before,
+            maps_before,
             maps2_before: Maps::NONE,
             since: worn.since,
             more: medium.map_or(0.0, |medium| optics::dissolved(medium.half, units_per_meter)),
             detail: -1,
             often: 0.0,
             detailed: 0.0,
-        }
+        };
+        // Where it closes round a solid, what the game shows through it is what is left over the mean chord, as for the
+        // still scene's solids (`clear_all_over`)
+        // must be made universal: the colour of its texture is not known here, only what the game tints that with
+        let Some(chord) = draw.solid else { return made };
+        let through = std::array::from_fn(|i| match clear {
+            true => finish.tint[i].clamp(0.0, 1.0),
+            false => (1.0 - finish.alpha + finish.alpha * finish.tint[i]).clamp(0.0, 1.0),
+        });
+        made.solid(optics::solid_takes(through, chord, units_per_meter))
     }
 }
 
@@ -334,7 +376,7 @@ impl GpuMaterial {
     /// `cutout` and the last four in `glow_by_alpha` and `more` (shaders/rays.slang's mediumTakes).
     fn solid(self, takes: Bands) -> Self {
         GpuMaterial {
-            flags: self.flags & !flag::ALPHA | flag::MEDIUM | flag::SOLID,
+            flags: self.flags & !(flag::ALPHA | flag::CLEAR) | flag::MEDIUM | flag::SOLID,
             tint: [takes[0], takes[1], takes[2]],
             cutout: takes[3],
             glow: [0.0; 3],

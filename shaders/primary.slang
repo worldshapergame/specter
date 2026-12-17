@@ -126,7 +126,9 @@ struct Sight
         weights += weight;
         if (weight > 0 && random.next() * weights < weight)
         {
+            // (and over its layer, the water it lies in, for shaders/bounce.slang)
             lit = here;
+            lit.layer |= medium << 8;
             if (dent.any())
                 frame->dents[number] = dent.pack();
             this.share = part * (1 / weight);
@@ -156,9 +158,9 @@ struct Sight
         clear = clear * (1 - mirrors);
     }
 
-    // Looks through so much of the water: what does not get through comes from its surface, as if it lay there. How much
-    // that is depends on the wavelength: pure water takes red far sooner than blue. (In a clear solid nothing comes
-    // instead: it has no glow)
+    // Looks through so much of the water: of what does not get through, what its depths give back comes from its surface,
+    // as if it lay there. How much that is depends on the wavelength: pure water takes red far sooner than blue, and
+    // gives none of it back. (In a clear solid nothing comes instead)
     [mutating]
     void fade(float length)
     {
@@ -170,7 +172,7 @@ struct Sight
             found = found + clear * lightBands(within) * gone;
         else
         {
-            Bands part = clear * surfaceBands(within) * gone;
+            Bands part = clear * mediumGivesBack(*m) * gone;
             float weight = part.brightness();
             weights += weight;
             if (weight > 0 && random.next() * weights < weight)
@@ -258,6 +260,12 @@ struct Sight
             if (face)
             {
                 float eta = mediumEta(m);
+                // (its waves, as Way.follow has them)
+                float3 smooth = s.normal;
+                hit.bend(m, along, hit.print(along, grown + hit.distance * spread));
+                s.normal = faceNormal(along, hit.surface.normal, smooth, s.flat, leaves ? 1 / eta : eta);
+                here.normal = packDirection(s.normal);
+                upright = max(dot(s.normal, -along), 0.002);
                 float3 at = from + along * hit.distance;
                 float3 was = along;
                 grown += hit.distance * spread;
@@ -281,6 +289,9 @@ struct Sight
                         from = outOf(at, -s.flat);
                         spread *= eta;
                         medium = 0;
+                        // (out of it, light opens out of a narrower cone: as Way.follow has it)
+                        if (frame->view == VIEW_COLOR)
+                            clear = clear * (eta * eta);
                     }
                 }
                 else
@@ -294,8 +305,12 @@ struct Sight
                         mirror(here, Dent.none(), mirrors, mirrors, Bands(1), gloss.rough);
                         here.gloss = 0;
                     }
-                    // What gets in goes on bent towards the normal, and spreads less
+                    // What gets in goes on bent towards the normal, and spreads less; and light from there is
+                    // squeezed into a narrower cone in it, so less bright out of it, by the square of how many times
+                    // slower it is there (as Way.follow has it)
                     bent(was, s.normal, eta, along);
+                    if (frame->view == VIEW_COLOR)
+                        clear = clear * (1 / (eta * eta));
                     turn.bend(was, along);
                     from = outOf(at, -s.flat);
                     spread /= eta;
@@ -330,6 +345,7 @@ struct Sight
             Finer finer = finerAt(m, s, wide.even(), gloss.rough);
             shown.color *= exp(finer.bright);
             gloss.rough = roughWith(finer, gloss.rough);
+            float3 smooth = s.normal;
             hit.bend(m, along, wide, finer.lean);
             s.normal = hit.surface.normal;
             here.normal = packDirection(s.normal);
@@ -377,9 +393,22 @@ struct Sight
             float a = (m.flags & MATERIAL_ALPHA) != 0 ? saturate(shown.alpha) : 1;
             float amount = (m.flags & MATERIAL_PREMULTIPLIED) != 0 ? 1 : a;
             bool pane = (m.flags & MATERIAL_ALPHA) != 0;
+            // (clear matter shows nothing of its own: what its colours say is what gets through it)
+            Bands goesThrough = Bands(1);
+            if ((m.flags & MATERIAL_CLEAR) != 0)
+            {
+                goesThrough = surfaceBands(saturate(shown.color));
+                shown.color = 0;
+            }
             if (any(shown.glow > 0))
             {
                 float through = amount * letsOut(gloss, pane, upright);
+                // (in water as many times brighter as light from air is in there: as Way.follow has it)
+                if (medium != 0 && frame->view == VIEW_COLOR)
+                {
+                    float eta = mediumEta(frame->materials[medium - 1]);
+                    through *= eta * eta;
+                }
                 Bands glow = clear * lightBands(shown.glow) * through;
                 if (flames(m) && frame->view == VIEW_COLOR)
                 {
@@ -420,9 +449,24 @@ struct Sight
                 continue;
             if (a >= 1)
                 return false;
-            clear = clear * kept * (1 - a);
+            clear = clear * kept * goesThrough * (1 - a);
             if (hidden())
                 return false;
+            // Where the game bends what is behind a clear sheet by its bumps, or blurs it as frosted glass, its near face is
+            // wavy or rough and its far face is not: the way goes on through it as through a thin wedge there
+            float3 was = along;
+            float eta = indexOf(gloss.reflects);
+            bool clearly = (m.flags & MATERIAL_CLEAR) != 0;
+            if (clearly && wedged(was, nearFace(m, s.normal, was, eta, random.both()), smooth, eta, along))
+            {
+                turn.bend(was, along);
+                from = outOf(here.place, dot(s.flat, was) < 0 ? -s.flat : s.flat);
+                grown += hit.distance * spread;
+                gone += hit.distance;
+                nearest = 0;
+                plane = {};
+                since = 0;
+            }
         }
         return false;
     }
@@ -459,7 +503,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
     Sight sight = {};
     sight.number = pixel.y * frame->size.x + pixel.x;
-    sight.from = eye.position;
+    // (as far off a face of water that the eye is on as rays leave one by, on its side: shaders/hand.slang)
+    sight.from = frame->state->eyeFrom;
     sight.along = along;
     sight.spread = frame->spread;
     sight.clear = Bands(1);
@@ -475,6 +520,11 @@ void main(uint3 id : SV_DispatchThreadID)
         sight.water.normal = state->eyeOut;
         sight.water.layer = LAYER_WORLD;
         sight.water.view = packDirection(-along);
+        // (and as an eye sees from within it: by what would be as bright in air, which is less by the square of how
+        // many times slower light is in it. Way.follow does the same)
+        float eta = mediumEta(frame->materials[state->eyeIn - 1]);
+        if (frame->view == VIEW_COLOR)
+            sight.clear = Bands(1 / (eta * eta));
     }
     if (sight.look(LAYER_HELD) && sight.look(LAYER_WORLD | LAYER_OPENING) && sight.look(LAYER_FAR))
     {

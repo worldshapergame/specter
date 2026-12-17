@@ -82,7 +82,8 @@ void putSpot(uint cell, Lit lit)
     spot.place = lit.place;
     spot.flat = packDirection(lit.flat);
     spot.normal = packDirection(lit.normal);
-    spot.far = uint(lit.far);
+    // (and over that, the water it lies in, where Lit.medium says that: shaders/learn.slang)
+    spot.far = uint(lit.far) | lit.medium << 1;
     frame->cells.spots[cell] = spot;
 }
 
@@ -393,6 +394,7 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
         float share = 0;
         Way way = Way.on(lit, glance ? glanced(skin, lit.flat, random.both(), share)
             : above(leaving(lit.normal, random.both()), lit.flat));
+        way.within = lit.medium;
         Bands both = glance ? clear * (share / often) : matt * (PI / (1 - often));
         Lit next;
         bool on = way.next(NoGlints(), random, next, even, clear, gloss);

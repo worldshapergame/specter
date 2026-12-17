@@ -3,6 +3,7 @@
 mod cells;
 mod clean;
 mod clock;
+mod closed;
 mod dat;
 mod geometry;
 mod glow;

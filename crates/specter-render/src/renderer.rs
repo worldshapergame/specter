@@ -3,6 +3,7 @@
 use crate::cells::{self, Cells};
 use crate::clean::{Cleaner, resource};
 use crate::clock::{Clock, Times};
+use crate::closed::Closed;
 use crate::geometry::{Placed, Top};
 use crate::glow::{self, Glows};
 use crate::gpu::{self, Buffer, Gpu, Held, Image, Work};
@@ -145,6 +146,8 @@ const LATELY: f32 = 0.1;
 /// For `Frame::flags`.
 const CLOSED: u32 = 1;
 const LOOKING: u32 = 2;
+/// Nothing of a frame before is of this scene: what the card keeps for itself of the scene is not to be read.
+const AFRESH: u32 = 4;
 /// Every so many frames, what is seen from near is counted.
 const LOOK_EVERY: u32 = 8;
 /// What that is counted in: a number for each texture.
@@ -416,6 +419,8 @@ pub struct Renderer {
     lasting: Moving,
     lasting_placed: Vec<Placed>,
     resting: Resting,
+    /// Which of the game's draws of clear matter close round a solid.
+    closed: Closed,
     /// What the textures of things that are drawn say of them besides their colours.
     maps: matter::Cache,
     /// The last frame was to show something that is not kept here.
@@ -437,6 +442,8 @@ pub struct Renderer {
     leaving: Held,
     /// Which code each kernel was made from, for kernels that change while the game runs.
     live: reload::Seen,
+    /// The numbers of kept things that are to be caught anew, as what was found of them changes how they are made.
+    again: Vec<u32>,
 }
 
 impl Renderer {
@@ -605,6 +612,7 @@ impl Renderer {
                 lasting: Moving::default(),
                 lasting_placed: Vec::new(),
                 resting: Resting::default(),
+                closed: Closed::default(),
                 maps: matter::Cache::default(),
                 lost: false,
                 turn: 0,
@@ -618,6 +626,7 @@ impl Renderer {
                 picture: None,
                 leaving: Held::default(),
                 live: reload::Seen::built(KERNELS.map(|(name, _)| name)),
+                again: Vec::new(),
                 store,
             })
         }
@@ -641,6 +650,7 @@ impl Renderer {
         self.lasting.retire(&mut self.leaving);
         self.lasting_placed.clear();
         self.resting.retire(&mut self.leaving);
+        self.closed.forget();
     }
 
     /// Whether something was to be shown that is not kept here: then nothing that is said to be kept can be relied on.
@@ -730,6 +740,11 @@ impl Renderer {
         self.cleaner.choose(&self.store.gpu, options.model);
         self.eye.speeds = options.eye;
         self.options = options;
+    }
+
+    /// The kept things to be let go and caught anew, as the game draws them next (each said once).
+    pub fn again(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.again)
     }
 
     /// The card has done nothing in so many microseconds since it began, as whoever hands it its work counts that: said
@@ -959,19 +974,32 @@ impl Renderer {
             let looking = shot.view == View::Color && number.is_multiple_of(LOOK_EVERY);
             maps.begin(number, time, looking);
             let part = (&*store, at as u32, &mut *maps);
+            // (what the card was asked in this slot's last frame, which it has finished)
+            self.closed.read(at)?;
+            let drawn = (game.drawn, &mut self.closed);
             let mut moving =
-                slot.moving.make(&mut work, &self.makers, part, game.drawn, &around, trail)?;
+                slot.moving.make(&mut work, &self.makers, part, drawn, &around, trail)?;
             if let Some(drawn) = game.lasting {
                 self.lasting.retire(work.held);
                 self.lasting_placed.clear();
                 let part = (&*store, SLOTS as u32 + self.turn, &mut *maps);
                 self.turn = (self.turn + 1) % TURNS;
                 let trail = &mut Trail::default();
+                let drawn = (drawn, &mut self.closed);
                 self.lasting_placed =
                     self.lasting.make(&mut work, &self.makers, part, drawn, &around, trail)?;
             }
             self.resting.let_go(game.gone, work.held);
-            self.resting.make(&mut work, &self.makers, &store, maps, game.keep, units_per_meter)?;
+            let asking = (&mut *maps, &mut self.closed, at);
+            self.resting.make(
+                &mut work,
+                &self.makers,
+                &store,
+                asking,
+                game.keep,
+                units_per_meter,
+            )?;
+            self.again.extend(self.resting.again(&self.closed));
             let mut resting = Vec::new();
             let both = (&*store, &mut *maps);
             let all =
@@ -1064,7 +1092,8 @@ impl Renderer {
                 sum: images.sum.as_ref().map_or(0, |sum| sum.address),
                 summed: self.summed.0,
                 flags: if lights.is_some_and(|lights| lights.closed) { CLOSED } else { 0 }
-                    | if looking { LOOKING } else { 0 },
+                    | if looking { LOOKING } else { 0 }
+                    | if self.before.is_none() { AFRESH } else { 0 },
                 lamps,
                 lamp_count,
                 sky_strength: brightness(outside.sky),
@@ -1460,6 +1489,7 @@ impl Drop for Renderer {
         self.show(None);
         self.maps.retire(&mut self.leaving);
         self.glows.retire(&mut self.leaving);
+        self.closed.retire(&mut self.leaving);
         self.leaving.images.extend(self.picture.take());
         if let Some(traced) = self.traced.take() {
             traced.retire(&mut self.leaving);

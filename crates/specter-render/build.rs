@@ -1,7 +1,7 @@
 //! Compiles shaders/*.slang that have an entry point (`[shader("compute")]`) to SPIR-V with slangc, found through
 //! SLANGC, the Vulkan SDK or the path.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn slangc() -> PathBuf {
@@ -16,7 +16,10 @@ fn slangc() -> PathBuf {
 }
 
 fn main() {
-    let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+    // (where cargo runs this, read now: `env!` would keep where this program was built, and cargo runs the same one for
+    // every checkout of the workspace that shares a target folder)
+    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let shaders = here.join("../../shaders");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-env-changed=SLANGC");

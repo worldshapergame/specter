@@ -81,11 +81,15 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(v >= moved->vertices))
         v = 0;
     uint first = moved->firstVertex;
+    // (each triangle's turned copy right after it, as in the still scene: so a kernel tells the copy by its odd number,
+    // rays.slang's turnedCopy)
+    bool twice = (moved->flags & MOVED_TWO_SIDED) != 0;
+    uint put = twice ? triangle * 2 : triangle;
     for (uint i = 0; i < 3; i++)
-        moved->toIndices[triangle * 3 + i] = first + v[i];
-    if ((moved->flags & MOVED_TWO_SIDED) != 0)
+        moved->toIndices[put * 3 + i] = first + v[i];
+    if (twice)
         for (uint i = 0; i < 3; i++)
-            moved->toIndices[(moved->triangles + triangle) * 3 + i] = first + v[(3 - i) % 3];
+            moved->toIndices[(put + 1) * 3 + i] = first + v[(3 - i) % 3];
 
     bool outwards = moved->nearer > 0 && (moved->flags & MOVED_TWO_SIDED) == 0;
     // (not from where a neighbour may have moved them to)

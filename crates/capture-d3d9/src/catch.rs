@@ -5,8 +5,8 @@ use crate::com::{ADD_REF, Com, Unary};
 use crate::mean::{Means, Part};
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
-    Alpha, Code, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike, layer, look,
-    scales,
+    Alpha, Code, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike, bends_by,
+    layer, look, scales,
 };
 use crate::sun::{self, Suns};
 use crate::through::{self, CLIP_PLANES, Painting};
@@ -225,6 +225,7 @@ impl Haul {
                     clockwise: caught.clockwise,
                     on_top: caught.on_top,
                     glare: caught.glare,
+                    solid: None,
                 };
                 match caught.drawing {
                     Drawing::Lasting => lasting.push(drawn),
@@ -440,6 +441,20 @@ type Looks = (Option<Look>, Option<Look>, Traits);
 fn looks_told() -> bool {
     static TOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TOLD.get_or_init(|| std::env::var_os("SPECTER_LOOKS").is_some())
+}
+
+/// Whether what shows a copy of the game's picture as what lies behind it, as clear matter does, is caught: unless
+/// `SPECTER_CLEAR=0`, to compare.
+fn clear_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| specter_settings::var("SPECTER_CLEAR").as_deref() != Some("0"))
+}
+
+/// Whether the face of a medium the game draws so is caught (`SPECTER_THROUGH=1`): until such faces are told from those
+/// a game's adapter sends, the same water would be there twice.
+fn through_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| specter_settings::var("SPECTER_THROUGH").as_deref() == Some("1"))
 }
 
 /// What the game has set on its device, as far as it says what a draw is.
@@ -1228,9 +1243,13 @@ impl Catcher {
         // Where that cannot be told, the first bound texture that the shader lays on the surface where the vertices
         // say, and that is no picture of which way it leans. Others stay bound for draws that never read them, or are
         // read where the pixel is in the picture: a noise, or the depth there. With no shader of its own, the first.
+        // What it shows of a copy of the picture is what lies behind it, seen through it, never a colour of its own:
+        // the colour it shows that with is what gets through ([`Through::behind`]), and the texture it is laid with.
+        let copy = |stage: Option<usize>| stage.is_some_and(|at| textures.copied >> at & 1 != 0);
         let laid = self.shaders.get(&self.pixel_shader).map(|it| it.code.laid());
         let colours = laid.clone().unwrap_or_else(|| (0..textures.bound.len()).collect());
-        let mut colours = colours.into_iter().filter(|at| Some(*at) != traits.bumps);
+        let mut colours =
+            colours.into_iter().filter(|at| Some(*at) != traits.bumps && !copy(Some(*at)));
         let colour = colours.find(|at| bound(Some(*at)) != 0);
         // A see-through draw like that which lays no texture shows what the game works out from what is there already,
         // as a shade by the depth: as a surface it would come out as something else
@@ -1238,10 +1257,11 @@ impl Catcher {
         if look.is_none() && laid.is_some() && colour.is_none() && !solid {
             return Ok(false);
         }
-        let stage = look.as_ref().map_or(colour, |look| look.texture);
+        let own = look.as_ref().filter(|look| !copy(look.texture));
+        let stage = own.map_or(colour, |look| look.texture);
         let texture = bound(stage);
         wanted.textures[0] = texture as *mut c_void;
-        wanted.place = number(look.as_ref().and_then(|look| look.place).unwrap_or(PLACE));
+        wanted.place = number(own.and_then(|look| look.place).unwrap_or(PLACE));
         let (paint, paint_alpha) = match &look {
             Some(look) => (look.paint, look.paint_alpha),
             None => {
@@ -1271,6 +1291,21 @@ impl Catcher {
             let Some(camera) = view::camera(&matrix) else { return Ok(false) };
             self.haul.cameras.push((camera, view::in_eye(&matrix)));
             self.matrix = matrix;
+        }
+        // What shows a copy of the picture is caught only where that is what lies behind it, seen through it: anything
+        // else would show Specter's own picture, which is not in the copy. Of that, clear matter is caught unless
+        // `SPECTER_CLEAR=0`, and the face of a medium only with `SPECTER_THROUGH=1`. (Many only ask a copy how far away
+        // things are there, to end softly before them: they show none of it)
+        let (mirror, through, bent_by) = self.light_through(textures);
+        let shows_copy = (0..textures.bound.len())
+            .any(|stage| textures.copied >> stage & 1 != 0 && self.shows(stage));
+        let wanted_through = match (through.behind, through.medium()) {
+            (None, _) => false,
+            (Some(_), None) => clear_wanted(),
+            (Some(_), Some(_)) => through_wanted(),
+        };
+        if shows_copy && !wanted_through {
+            return Ok(false);
         }
         // Once more over the same triangles is the game's way of adding light
         let key = (
@@ -1310,7 +1345,10 @@ impl Catcher {
             .then(|| unsafe { self.means.of(texture) })
             .flatten();
         let black = mean.is_some_and(|mean| mean[..3].iter().all(|part| *part < 0.01));
-        let only_mirrors = solid && shines > 0.0 && (black || (!finish.lit() && !finish.glows()));
+        let only_mirrors = solid
+            && shines > 0.0
+            && (black || (!finish.lit() && !finish.glows()))
+            && through.behind.is_none();
         let told = (self.pixel_shader, only_mirrors, shines.to_bits(), mean.is_some());
         if looks_told() && self.told.insert(told) {
             // SAFETY: as above.
@@ -1383,22 +1421,24 @@ impl Catcher {
         if only_mirrors {
             finish.gloss.metal = 1.0;
         }
-        if let Some(shader) = self.shaders.get(&self.pixel_shader)
-            && let Some((camera, _)) = self.haul.cameras.last()
-        {
-            let mut shown = shader.code.textures().iter().filter_map(|at| textures.bound.get(*at));
-            finish.mirror = shown.any(|texture| textures.mirror(*texture, camera));
-            let constants = &self.pixel_constants[..];
-            let (code, readings) = (&shader.code, &shader.readings[..]);
-            let ways =
-                self.shaders.get(&self.vertex_shader).map_or(&[][..], |vertex| &vertex.apart);
-            let vertex = (ways, &self.constants[..]);
-            let means = &mut self.means;
-            finish.through =
-                through::through(code, readings, constants, vertex, camera, textures, means);
+        // Clear matter gives back light as glass does, whether the game draws that or not
+        if through.behind.is_some() && through.medium().is_none() {
+            finish.gloss = Gloss::GLASS;
         }
-        let model = self.shaders.get(&self.pixel_shader).map(|shader| shader.code.model());
-        finish.through.fog_eye = through::fog(&self.states, model);
+        (finish.mirror, finish.through) = (mirror, through);
+        // What bends what is seen through it by a picture of which way it leans has that for its bumps, as a lit surface
+        // does: light through it bends by them
+        if finish.told.leans.is_none() && through.behind.is_some_and(|behind| behind.bent) {
+            let found = bent_by.filter(|(_, by_alpha)| !by_alpha);
+            let texture = found.and_then(|(at, _)| textures.bound.get(at).copied());
+            if let Some(texture) =
+                texture.filter(|texture| *texture != 0 && !textures.painted.contains(texture))
+            {
+                finish.told.leans = Some(Leans::Down);
+                finish.told.clues.is(Clue::Bumps, true);
+                wanted.textures[BASES] = texture as *mut c_void;
+            }
+        }
         if finish.through != Through::default() {
             trace::note(|| format!("through {:?}", finish.through));
         }
@@ -1407,7 +1447,8 @@ impl Catcher {
         let caught = Caught {
             camera: self.haul.cameras.len() - 1,
             in_front,
-            behind: blend == Blend::None && !writes_depth,
+            // (what is seen through is not behind it all, however the game keeps how far it is)
+            behind: blend == Blend::None && !writes_depth && through.behind.is_none(),
             shape,
             blend,
             finish,
@@ -1598,6 +1639,34 @@ impl Catcher {
         Ok(())
     }
 
+    /// What the bound shaders say of light that goes through what is drawn now; whether it shows a picture the game
+    /// drew with a mirrored camera; and where it bends what is seen through it, which texture says by how much
+    /// (`shader::bends_by`).
+    fn light_through(&mut self, textures: &Textures) -> (bool, Through, Option<(usize, bool)>) {
+        let (mut mirror, mut found, mut bent_by) = (false, Through::default(), None);
+        if let Some(shader) = self.shaders.get(&self.pixel_shader)
+            && let Some((camera, _)) = self.haul.cameras.last()
+        {
+            let mut shown = shader.code.textures().iter().filter_map(|at| textures.bound.get(*at));
+            mirror = shown.any(|texture| textures.mirror(*texture, camera));
+            let constants = &self.pixel_constants[..];
+            let (code, readings) = (&shader.code, &shader.readings[..]);
+            let ways =
+                self.shaders.get(&self.vertex_shader).map_or(&[][..], |vertex| &vertex.apart);
+            let vertex = (ways, &self.constants[..]);
+            let means = &mut self.means;
+            found = through::through(code, readings, constants, vertex, camera, textures, means);
+            if found.behind.is_some_and(|behind| behind.bent) {
+                let on_screen = readings.iter().filter(|reading| reading.on_screen);
+                let movers = on_screen.fold(0, |bits, reading| bits | reading.moved_by);
+                bent_by = bends_by(code, constants, movers);
+            }
+        }
+        let model = self.shaders.get(&self.pixel_shader).map(|shader| shader.code.model());
+        found.fog_eye = through::fog(&self.states, model);
+        (mirror, found, bent_by)
+    }
+
     /// What a surface does with light, from what its shader does.
     fn finish(&self, look: Option<&Look>) -> Finish {
         // What a shader gives out is put on the screen's curve afterwards, or is on it already
@@ -1658,6 +1727,11 @@ impl Catcher {
         self.haul.gone = self.resting.gone();
         self.haul.sun = self.suns.sun();
         std::mem::take(&mut self.haul)
+    }
+
+    /// Lets go of these kept things, so that the game's next draws of them are caught anew.
+    pub fn again(&mut self, numbers: &[u32]) {
+        self.resting.undo(numbers);
     }
 
     /// Lets go of what was caught, here and in DXVK.

@@ -739,7 +739,9 @@ impl Wish {
             ..Sources::new(sizes, &gloss, near(told.polished))
         };
         let solid = matches!(draw.blend, Blend::None | Blend::Cutout(_));
-        let looked_at = told.lasts && solid && finish.lit() && !finish.shape && fine(0);
+        // (what clear matter's colours say is what gets through it, not what it is made of)
+        let looked_at =
+            told.lasts && solid && finish.lit() && !finish.shape && fine(0) && !draw.clear();
         let from = match there(0).filter(|_| looked_at) {
             // (its first two textures are read as light: what catches them asks for that)
             Some(color) => {

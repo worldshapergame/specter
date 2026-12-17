@@ -13,10 +13,13 @@
 //!   `SPECTER_PICTURES=folder` keeps the pictures).
 //! - Rooms that shine, mirror and have panes in them: as the slow way shows them.
 //! - A clear pane in the white room: all comes back or through but what window glass takes on the way.
-//! - Water: white water in the white room stays white, from above and from under it; pure water over a white light takes
-//!   red sooner than blue, as measured; and from under its surface the sky is seen only within a cone, beyond which the
-//!   surface gives back all (Snell's window), as exact Fresnel and the measured index say. An eye under water that sees
-//!   no surface of it knows from the first frame that it is in water.
+//! - Water: white water in the white room, from above and from under it, as the slow way shows it; pure water over a
+//!   white light takes red sooner than blue, as measured; and from under its surface the sky is seen only within a cone,
+//!   beyond which the surface gives back all (Snell's window), as exact Fresnel and the measured index say. An eye under
+//!   water that sees no surface of it knows from the first frame that it is in water. Deep water over black, under white
+//!   light all round: what its surface gives back, and what its depths do of what gets in (two streams of light, by what
+//!   water's particles were measured to send back). A room whose lamp shines on its pool only, so that all else in it is
+//!   lit by what comes back out of the pool, drained and filled: its colours as the slow way shows them.
 //! - Glass that closes round a solid, clear and grey, looked down through over a white light: what its faces give back and
 //!   let through by exact Fresnel, and what it takes on the way, as its gloss and colour say.
 
@@ -29,6 +32,13 @@ use std::sync::Arc;
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 270;
 const FRAMES: u32 = 600;
+/// So many frames for what the eye sees of light that goes round a room many times before it gets there. What patches
+/// remember of the light that comes over others settles slowly there: where of what comes over them a share `a` is what
+/// others remember, what they are off by on the whole gets less by about 1 - (1 - a) / 512 a frame, once they count 512
+/// frames (shaders/learn.slang's STEADY). Measured in the white room 26/255 of it shining (a about 0.86): a first frame
+/// off by up to 2.5% either way, still 1.5% at frame 600, 0.9% at 2400. Here that is under 1%. (The slow way needs none
+/// of that: it remembers nothing)
+const SETTLED: u32 = 8 * FRAMES;
 /// Half as wide as the room.
 const HALF: f32 = 100.0;
 
@@ -399,10 +409,15 @@ const FINE: usize = 3;
 const TOP: f32 = -90.0;
 
 /// A level sheet as wide as `half` both ways at `height`, facing up or down, of a material of its own and maybe a texture.
-fn sheet(
+fn sheet(scene: &mut Scene, height: f32, half: f32, up: bool, made: (Option<Texture>, Material)) {
+    sheet_over(scene, height, [half; 2], up, made);
+}
+
+/// The same, as wide as `half` says along each way.
+fn sheet_over(
     scene: &mut Scene,
     height: f32,
-    half: f32,
+    [across, along]: [f32; 2],
     up: bool,
     (texture, mut material): (Option<Texture>, Material),
 ) {
@@ -414,7 +429,7 @@ fn sheet(
     let normal = [0.0, 0.0, if up { 1.0 } else { -1.0 }];
     let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
     let vertices = corners.map(|(a, b)| Vertex {
-        position: [a * half, b * half, height],
+        position: [a * across, b * along, height],
         normal,
         uv: [0.5; 2],
         second: 0.0,
@@ -435,6 +450,11 @@ fn sheet(
 /// Water with its surface at `height`, as wide as `half` both ways: seen from above, and from under it. What is seen where
 /// nothing gets through any more, and how deep half of daylight gets (pure water where that is far).
 fn water(scene: &mut Scene, height: f32, half: f32, color: [f32; 3], deep: f32) {
+    water_over(scene, height, [half; 2], color, deep);
+}
+
+/// The same, as wide as `half` says along each way.
+fn water_over(scene: &mut Scene, height: f32, half: [f32; 2], color: [f32; 3], deep: f32) {
     for leaving in [false, true] {
         let material = Material {
             name: "water".into(),
@@ -442,8 +462,100 @@ fn water(scene: &mut Scene, height: f32, half: f32, color: [f32; 3], deep: f32) 
             gloss: if leaving { Gloss::MATT } else { Gloss::WATER },
             ..Material::default()
         };
-        sheet(scene, height, half, !leaving, (None, material));
+        sheet_over(scene, height, half, !leaving, (None, material));
     }
+}
+
+/// Faces of one colour, added to a scene as a mesh of their own: each its four corners going round, and the way it faces.
+fn faces(scene: &mut Scene, all: &[([[f32; 3]; 4], [f32; 3])], color: [u8; 3]) {
+    let number = scene.meshes.len() as u32;
+    let (texture, mut material) = material(color, 0);
+    material.base = Some(scene.textures.len() as u32);
+    let mut mesh = Mesh { name: "faces".into(), ..Mesh::default() };
+    for &(corners, normal) in all {
+        let base = mesh.vertices.len() as u32;
+        for position in corners {
+            mesh.vertices.push(Vertex { position, normal, uv: [0.5; 2], second: 0.0 });
+        }
+        // (seen from where it faces, its corners go round the other way from the clock)
+        let [a, b, c] = [corners[0], corners[1], corners[2]];
+        let (u, v) = ([0, 1, 2].map(|i| b[i] - a[i]), [0, 1, 2].map(|i| c[i] - a[i]));
+        let across =
+            [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let turned: [u32; 6] =
+            if dot(across, normal) > 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+        mesh.indices.extend(turned.map(|corner| base + corner));
+    }
+    let material_number = scene.materials.len() as u32;
+    let indices = mesh.indices.len() as u32;
+    mesh.parts = vec![Part { material: material_number, first_index: 0, indices }];
+    scene.meshes.push(mesh);
+    scene.instances.push(Instance { mesh: number, transform: IN_PLACE, layer: Layer::World });
+    scene.textures.push(texture);
+    scene.materials.push(material);
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Four corners going round a level rectangle at `z`, from `low` to `high` across and along.
+fn level([x0, y0]: [f32; 2], [x1, y1]: [f32; 2], z: f32) -> [[f32; 3]; 4] {
+    [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+}
+
+/// How wide (x), long (y) and high a [`pool_room`] is, each half of that; and its pool's, and how deep that is.
+const ROOM: [f32; 3] = [200.0, 160.0, 160.0];
+const POOL: [f32; 3] = [80.0, 60.0, 60.0];
+
+/// A room 10 by 8 m and 4 m high, grey all round, with a pool 4 by 3 m and 1.5 m deep let into its floor, white within,
+/// and a lamp under its ceiling over the pool's middle that shines down onto the pool only, as the sun may fall through a
+/// roof onto a pool and nowhere else: all else in the room is lit by what comes back out of the pool. `filled` with water
+/// that fogs to the colour of a swimming pool's, half of daylight 2 m deep, its surface a hair under the floor's.
+fn pool_room(filled: bool) -> Scene {
+    let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
+    let [x, y, top] = ROOM;
+    let [px, py, deep] = POOL;
+    let wall = |a: [f32; 2], b: [f32; 2], normal: [f32; 3]| {
+        ([[a[0], a[1], 0.0], [b[0], b[1], 0.0], [b[0], b[1], top], [a[0], a[1], top]], normal)
+    };
+    faces(
+        &mut scene,
+        &[
+            (level([-x, -y], [x, y], top), [0.0, 0.0, -1.0]),
+            wall([-x, -y], [-x, y], [1.0, 0.0, 0.0]),
+            wall([x, -y], [x, y], [-1.0, 0.0, 0.0]),
+            wall([-x, -y], [x, -y], [0.0, 1.0, 0.0]),
+            wall([-x, y], [x, y], [0.0, -1.0, 0.0]),
+            // (the floor round the pool)
+            (level([-x, -y], [-px, y], 0.0), [0.0, 0.0, 1.0]),
+            (level([px, -y], [x, y], 0.0), [0.0, 0.0, 1.0]),
+            (level([-px, -y], [px, -py], 0.0), [0.0, 0.0, 1.0]),
+            (level([-px, py], [px, y], 0.0), [0.0, 0.0, 1.0]),
+        ],
+        [188; 3],
+    );
+    let side = |a: [f32; 2], b: [f32; 2], normal: [f32; 3]| {
+        ([[a[0], a[1], -deep], [b[0], b[1], -deep], [b[0], b[1], 0.0], [a[0], a[1], 0.0]], normal)
+    };
+    faces(
+        &mut scene,
+        &[
+            (level([-px, -py], [px, py], -deep), [0.0, 0.0, 1.0]),
+            side([-px, -py], [-px, py], [1.0, 0.0, 0.0]),
+            side([px, -py], [px, py], [-1.0, 0.0, 0.0]),
+            side([-px, -py], [px, -py], [0.0, 1.0, 0.0]),
+            side([-px, py], [px, py], [0.0, -1.0, 0.0]),
+        ],
+        [231; 3],
+    );
+    if filled {
+        water_over(&mut scene, -2.0, [px, py], [0.25, 0.63, 0.7], 80.0);
+    }
+    // (its outer cone meets the water 1.4 m from the middle, within the pool's 1.5 m to its long sides)
+    let beam = Beam::Cone { along: [0.0, 0.0, -1.0], inner: 0.95, outer: 0.93, power: 1.0 };
+    scene.lamps = vec![Lamp { radius: 4.0, beam, ..lamp(top - 20.0, 240_000.0) }];
+    scene
 }
 
 /// A closed box around `middle`, as wide as `half` each way and its faces turned out, each face with corners of its own as
@@ -820,8 +932,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // With white all that comes back is what went in, so nothing is lost but to what shines: a part of 1 over the same
     // (the less shines, the more often all the rest goes round, and with it what the table of surfaces is off by)
-    for (shines, within) in [(128, 0.01), (26, 0.02)] {
-        let furnace = light(&mut renderer, &room([255; 3], shines, 6), ahead)?;
+    for (shines, within, frames) in [(128, 0.01, FRAMES), (26, 0.02, SETTLED)] {
+        let furnace = light_over(&mut renderer, &room([255; 3], shines, 6), ahead, frames)?;
         let mean = mean(furnace.iter().copied());
         say(&format!("white room, {shines}/255 of it shining"), mean, [1.0; 3], within);
     }
@@ -860,8 +972,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let right = spectral::color(&std::array::from_fn(|band| back[band] + through[band]));
         say(&format!("a clear pane in it, looked at by {upright}"), found, right, within);
     }
-    // White water in the white room stays white, looked at from above it and from under it: what its surface gives back,
-    // what gets through bent, what it takes and what it gives instead all add up to what there was
+    // White water in the white room, looked at from above it and from under it: what its surface gives back, what gets
+    // through bent, what it takes and what its depths give back, as the slow way shows them. (It does not stay white:
+    // pure water takes red, and gives none of it back)
     let slant = std::f32::consts::FRAC_1_SQRT_2;
     for (name, from, forward) in [
         ("above", [-50.0, 10.0, 0.0], [slant, 0.0, -slant]),
@@ -870,11 +983,98 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut white = room([255; 3], 128, 6);
         water(&mut white, -40.0, HALF, [1.0; 3], 120.0);
         let camera = facing(from, forward, [0.0, -1.0, 0.0], [16.0 / 9.0, 1.0]);
-        let mean = mean(light(&mut renderer, &white, camera)?.iter().copied());
-        say(&format!("white water in the white room, from {name} it"), mean, [1.0; 3], 0.02);
+        let found = mean(light(&mut renderer, &white, camera)?.iter().copied());
+        let right = mean(light(&mut slow, &white, camera)?.iter().copied());
+        say(
+            &format!("white water in the white room, from {name} it, beside the slow way"),
+            found,
+            right,
+            0.02,
+        );
+    }
+    // Looking straight down into deep water over a black floor, under a white light that fills all above it: its surface
+    // gives back what Fresnel says, and of what gets in, its depths give back what two streams of light say of what is
+    // dissolved in it (optics::gives_back), before the light gets down to the floor; as the eye sees it and the slow way
+    {
+        let mut pool = Scene { units_per_meter: 40.0, ..Scene::default() };
+        let (wide, deep, half) = (4000.0, 160.0, 20.0);
+        let (_, white) = material([255; 3], 0);
+        let shining = Material { base: None, glow: Glow::Whole, ..white };
+        sheet(&mut pool, 20.0, wide, false, (None, shining));
+        sheet(&mut pool, -deep, wide, true, {
+            let (texture, material) = material([0; 3], 0);
+            (Some(texture), material)
+        });
+        let fogs = [0.45, 0.8, 0.95];
+        water(&mut pool, 0.0, wide, fogs, half);
+        let camera =
+            facing([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [16.0 / 90.0, 0.1]);
+        let units = pool.units_per_meter;
+        let more = optics::dissolved(half, units);
+        // (the colour it fogs to is on the screen's curve, as the still scene takes it)
+        let light_of = |value: f32| match value <= 0.04045 {
+            true => value / 12.92,
+            false => ((value + 0.055) / 1.055).powf(2.4),
+        };
+        let back = optics::gives_back(more, fogs.map(light_of), units);
+        let surface = optics::dielectric(1.0, optics::WATER.n[4]);
+        // (what comes up out of the water opens out of a narrower cone: less bright by n squared)
+        let opens = optics::WATER.n[4] * optics::WATER.n[4];
+        let right = spectral::color(&std::array::from_fn(|band| {
+            let takes = optics::WATER.takes[band] / units + more;
+            surface + (1.0 - surface) * back[band] * (1.0 - (-takes * deep).exp()) / opens
+        }));
+        for (renderer, how) in [(&mut renderer, "as the eye sees it"), (&mut slow, "the slow way")]
+        {
+            let found = mean(light(renderer, &pool, camera)?.iter().copied());
+            say(&format!("deep water over black under white light, {how}"), found, right, 0.02);
+        }
+    }
+    // A room lit by what comes back out of its pool, drained and filled: its colours as the slow way shows them, looking
+    // at the pool as one does standing at its edge, at what of it is in the middle of the picture, and level at a wall
+    // across it (the drained room first: what is off in it is not the water's)
+    {
+        let [x, _, _] = ROOM;
+        let at_pool = facing(
+            [40.0 - x * 0.9, 0.0, 68.0],
+            [slant, 0.0, -slant],
+            [0.0, -1.0, 0.0],
+            [16.0 / 9.0, 1.0],
+        );
+        let at_wall =
+            facing([0.0, 120.0, 68.0], [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [16.0 / 90.0, 0.1]);
+        let tint = |pixels: &[[f32; 3]]| {
+            let [r, g, b] = mean(pixels.iter().copied());
+            [1.0, g / r.max(1e-9), b / r.max(1e-9)]
+        };
+        let middle = |pixels: &[[f32; 3]]| -> Vec<[f32; 3]> {
+            let (wide, high) = (WIDTH / 3, HEIGHT / 3);
+            let spots = (high..2 * high).flat_map(|y| (wide..2 * wide).map(move |x| (x, y)));
+            spots.map(|(x, y)| pixels[(y * WIDTH + x) as usize]).collect()
+        };
+        for (what, filled) in [("drained", false), ("filled", true)] {
+            let scene = pool_room(filled);
+            for (view, camera) in [("the pool", at_pool), ("a wall", at_wall)] {
+                let found = light_over(&mut renderer, &scene, camera, SETTLED)?;
+                let right = light(&mut slow, &scene, camera)?;
+                let name =
+                    format!("lit pool room {what}, looking at {view}: green and blue for red");
+                say(&name, tint(&found), tint(&right), 0.02);
+                if view == "the pool" {
+                    let name = format!(
+                        "lit pool room {what}, the middle of the pool: green and blue for red"
+                    );
+                    say(&name, tint(&middle(&found)), tint(&middle(&right)), 0.02);
+                }
+                let bright =
+                    mean(found.iter().copied())[1] / mean(right.iter().copied())[1].max(1e-9);
+                println!("      as bright as the slow way has it, by {bright:.3}");
+            }
+        }
     }
     // Looking straight down through 1.5 m of pure water at what only shines, white: its surface gives back the white above,
-    // and of what gets in, pure water takes what was measured of each wavelength
+    // and of what gets in, pure water takes what was measured of each wavelength. (What shines keeps how bright it is for
+    // an eye: in water it is n squared brighter, in a narrower cone, and out of it as bright as in air again)
     {
         let mut lit = room([255; 3], 255, 6);
         water(&mut lit, -40.0, HALF, [0.0; 3], 1e9);
@@ -929,7 +1129,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // From under pure water, looking level at a wall that only shines, with no surface in view: the eye knows it is in
     // water before its rays meet anything, in the first frame after the scene is loaded as in all others, and pure water
-    // takes what was measured of each wavelength on the way to the wall
+    // takes what was measured of each wavelength on the way to the wall. (An eye in water sees all n squared less bright
+    // than it is there; what shines is so much brighter in water, so it looks as bright as in air)
     {
         let mut lit = room([255; 3], 255, 6);
         water(&mut lit, 0.0, HALF, [0.0; 3], 1e9);

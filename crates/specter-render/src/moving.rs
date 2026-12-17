@@ -1,6 +1,7 @@
 //! What is not in the still scene: the game's draws of one frame, taken as its own vertex shaders placed them. They are
 //! turned back from the picture into the world, and made into one structure for each layer, anew for each frame.
 
+use crate::closed::Closed;
 use crate::geometry::{GLARE, GpuPart, GpuVertex, NOT_SEEN, Placed, Sizes, Structure, mask};
 use crate::glow::Shiner;
 use crate::gpu::{Buffer, Held, Work, full_barrier};
@@ -88,14 +89,26 @@ pub struct Drawn {
     pub on_top: bool,
     /// It is seen through everything: light that is strewn in the eye, and no thing in the world.
     pub glare: bool,
+    /// The mean length of a line through the solid of clear matter it closes round, in the world's units, where that is
+    /// known ([`crate::closed::Closed`]). The capture leaves it `None`.
+    pub solid: Option<f32>,
 }
 
 impl Drawn {
-    /// Whether it has light of its own. (The face of a medium has none: what is dissolved in it is lit)
+    /// Whether it has light of its own. (The face of a medium has none: what is dissolved in it is lit; nor has clear
+    /// matter)
     pub fn shines(&self) -> bool {
         let Finish { glow, glow_by_alpha, .. } = &self.finish;
         let some = glow.iter().zip(glow_by_alpha).any(|(a, b)| *a > 0.0 || a + b > 0.0);
-        some && !matches!(self.blend, Blend::Multiply(_)) && self.medium().is_none()
+        some && !matches!(self.blend, Blend::Multiply(_))
+            && self.medium().is_none()
+            && !self.clear()
+    }
+
+    /// Whether it is clear matter, as glass is: the game draws what lies behind it there ([`crate::Behind`]), and it is
+    /// no face of a medium. It shows nothing of its own, and its colours are what gets through it.
+    pub(crate) fn clear(&self) -> bool {
+        self.finish.through.behind.is_some() && self.medium().is_none()
     }
 
     /// The medium it is the face of, as the way it is drawn says ([`crate::Through::medium`]): only in the world.
@@ -105,9 +118,9 @@ impl Drawn {
     }
 
     /// Whether its triangles are written twice, once each way round: where it has no outside, and where it is the face
-    /// of a medium, for light goes in and out of that.
+    /// of a medium or of a solid, for light goes in and out of that.
     pub(crate) fn two_sided(&self) -> bool {
-        self.clockwise.is_none() || self.medium().is_some()
+        self.clockwise.is_none() || self.medium().is_some() || self.solid.is_some()
     }
 
     /// How many triangles there are to it; none where it could not be captured.
@@ -231,9 +244,9 @@ pub fn geometry(
     vk::AccelerationStructureGeometryKHR::default()
         .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
         .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
-        // (light goes through the face of a medium, however the game blends it)
+        // (light goes through the face of a medium, and through clear matter, however the game blends it)
         .flags(match draw.blend {
-            Blend::None if draw.medium().is_none() => vk::GeometryFlagsKHR::OPAQUE,
+            Blend::None if draw.medium().is_none() && !draw.clear() => vk::GeometryFlagsKHR::OPAQUE,
             _ => vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION,
         })
 }
@@ -277,6 +290,9 @@ pub struct Moved {
     /// Where how large it is gets added up.
     size: u64,
 }
+
+/// For `Glare::how`: each of its triangles is followed by its turned copy (`GLARE_TWICE`).
+const GLARE_TWICE: u32 = 4;
 
 /// A draw that shows how something dazzles the eye: `Glare` in shaders/scene.slang.
 #[repr(C)]
@@ -498,11 +514,13 @@ impl Moving {
         work: &mut Work,
         makers: &Makers,
         (store, slot, cache): (&Store, u32, &mut Cache),
-        drawn: &[Drawn],
+        (drawn, closed): (&[Drawn], &mut Closed),
         around: &Around,
         trail: &mut Trail,
     ) -> Result<Vec<Placed>> {
         let gpu = work.gpu;
+        let drawn: Vec<Drawn> =
+            drawn.iter().map(|draw| Drawn { solid: closed.chord(draw), ..*draw }).collect();
         self.shiners.clear();
         self.glares.clear();
         self.worn.clear();
@@ -519,8 +537,10 @@ impl Moving {
         }
         let all_vertices: u32 = draws.iter().map(|draw| draw.captured.vertices).sum();
         let all_triangles: u32 = draws.iter().map(|draw| draw.triangles() * sides(draw)).sum();
+        // (and copied from, to see whether they close round a solid)
         let read = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            | vk::BufferUsageFlags::TRANSFER_SRC;
         let vertex_size = size_of::<GpuVertex>() as u64;
         let size = u64::from(all_vertices) * vertex_size;
         room(work, &mut self.vertices, "moving vertices", size, read, MemoryLocation::GpuOnly)?;
@@ -538,7 +558,7 @@ impl Moving {
 
         let (mut records, mut parts) = (Vec::new(), Vec::new());
         let (mut textures, mut numbers) = (Vec::new(), HashMap::new());
-        let mut materials = Vec::new();
+        let (mut materials, mut asks) = (Vec::new(), Vec::new());
         let (mut first_vertex, mut first_triangle) = (0, 0);
         for (number, draw) in draws.iter().enumerate() {
             let Drawn { captured, camera, .. } = draw;
@@ -587,7 +607,8 @@ impl Moving {
             if shines && matches!(draw.layer, Layer::World | Layer::Held) {
                 let lists =
                     (self.indices.address + u64::from(first_triangle) * 12, self.vertices.address);
-                self.shiners.push(Shiner::new(lists, material, count, draw.layer == Layer::Held));
+                let held = draw.layer == Layer::Held;
+                self.shiners.push(Shiner::new(lists, material, (count, sides(draw)), held));
             }
             let (shift, thing) = match before.find(draw) {
                 Some((first, thing)) => (first as i32 - first_vertex as i32, thing),
@@ -615,10 +636,12 @@ impl Moving {
                         Layer::Held => 1,
                         Layer::Far => 2,
                         _ => 0,
-                    },
+                    } | if sides(draw) == 2 { GLARE_TWICE } else { 0 },
                 });
             }
             trail.leave(draw, first_vertex, thing);
+            let at = u64::from(first_vertex) * vertex_size;
+            asks.push((*draw, at, first_vertex, u64::from(first_triangle) * 12));
             first_vertex += captured.vertices;
             first_triangle += count * sides(draw);
         }
@@ -635,6 +658,10 @@ impl Moving {
             gpu.device.cmd_fill_buffer(work.commands, self.sizes.raw, 0, size, 0);
         }
         dispatch(work, makers, self.lists.address, &records);
+        // (what stays once and for all is no thing that stands about)
+        if (slot as usize) < SLOTS {
+            closed.ask(work, slot as usize, &asks, (&self.vertices, &self.indices))?;
+        }
         self.build(work, &draws, &records, (all_vertices, before.vertices), parts_at as u64)
     }
 

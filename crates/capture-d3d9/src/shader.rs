@@ -1415,6 +1415,16 @@ fn says_where(
 /// Finds a texture that says which way the surface leans: its red and green go from -1 to 1 in place of from 0 to 1, and
 /// then are turned into a way in the world, or are put together with one. And whether its red is in its alpha.
 fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<(usize, bool)> {
+    leaning(code, constants, None)
+}
+
+/// The same of a surface that moves where it reads the picture behind it by such a texture, among those of `movers`
+/// (a bit for each sampler): what is seen through it bends by how it leans, though that is turned into no way.
+pub fn bends_by(code: &Code, constants: &[[f32; 4]], movers: u32) -> Option<(usize, bool)> {
+    leaning(code, constants, Some(movers))
+}
+
+fn leaning(code: &Code, constants: &[[f32; 4]], movers: Option<u32>) -> Option<(usize, bool)> {
     /// So many times a part of a texture, and so much more.
     type Line = Option<(usize, usize, f32, f32)>;
     let mut lines: HashMap<(u32, usize), [Line; 4]> = HashMap::new();
@@ -1523,7 +1533,11 @@ fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<(usize, bool)> {
             (line[i], hold[i]) = (made[i], holding[i]);
         }
     }
-    let found = whole.into_iter().filter(|(at, both)| *both == [true; 2] && turned.contains(at));
+    let used = |at: &usize| match movers {
+        Some(bits) => bits >> (at & 31) & 1 != 0,
+        None => turned.contains(at),
+    };
+    let found = whole.into_iter().filter(|(at, both)| *both == [true; 2] && used(at));
     // Only one laid on the surface, best as the vertices say: one read somewhere worked out otherwise, as a noise by
     // where in the picture it is, says nothing of the surface
     let on_it = code.laid();
@@ -2179,6 +2193,43 @@ pub(crate) mod tests {
         // The noise alone is no bumps of the surface's
         let without = shader(PIXEL, &[&start[..], &rest[..]].concat());
         assert_eq!(Traits::of(&without, &constants).bumps, None);
+    }
+
+    /// A surface that moves where it reads the picture behind it by a texture taken to -1 to 1: that is its bumps when
+    /// asked of what moves the copy, though they are turned into no way of the world.
+    #[test]
+    fn bumps_that_bend_what_is_behind() {
+        use register::*;
+        let [declare, sample] = texture();
+        let sampler = |number| step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, number, ALL)]);
+        let own = |number, [a, b, c, d]: [f32; 4]| {
+            let parts = [a, b, c, d].map(f32::to_bits);
+            step(op::DEF, &[&[to(CONSTANT, number, ALL)], &parts[..]].concat())
+        };
+        let r = |n: u32| from(TEMPORARY, n, PLAIN);
+        let (x, y) = (0x00, 0x55);
+        let steps = [
+            declare,
+            sample,
+            sampler(1),
+            sampler(2),
+            own(9, [-1.0, 2.0, 0.0, 0.0]),
+            // The bumps where the surface says, from 0 and 1 to -1 and 1
+            step(
+                op::TEX,
+                &[to(TEMPORARY, 2, ALL), from(ADDRESS, 0, PLAIN), from(SAMPLER, 2, PLAIN)],
+            ),
+            step(op::MAD, &[to(TEMPORARY, 3, 3), r(2), from(CONSTANT, 9, y), from(CONSTANT, 9, x)]),
+            // moving where the copy behind is read, at the place in the picture
+            step(op::ADD, &[to(TEMPORARY, 4, 3), r(3), from(ADDRESS, 1, PLAIN)]),
+            step(op::TEX, &[to(TEMPORARY, 5, ALL), r(4), from(SAMPLER, 1, PLAIN)]),
+            step(op::MOV, &[to(PIXEL_OUT, 0, ALL), r(5)]),
+        ];
+        let code = shader(PIXEL, &steps);
+        let constants = [[0.0; 4]; 10];
+        assert_eq!(Traits::of(&code, &constants).bumps, None);
+        assert_eq!(bends_by(&code, &constants, 1 << 2), Some((2, false)));
+        assert_eq!(bends_by(&code, &constants, 1 << 1), None);
     }
 
     /// A texture's colours under light, and light of another kind where its alpha says, added to them: the surface is

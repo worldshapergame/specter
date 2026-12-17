@@ -122,6 +122,25 @@ bool bent(float3 along, float3 normal, float eta, out float3 on)
     return true;
 }
 
+// The way light goes on through a thin sheet of clear matter whose near face leans as `wavy` says and whose far face as
+// `smooth` does, both on the side the sheet is drawn to: in through the one and out through the other, as through a thin
+// wedge, where light is `eta` times slower inside. (How far aside it goes inside a sheet so thin is left out.) False
+// where the way stays as it was: where the two faces lie the same way, where the near one is seen from behind, or where
+// none gets out at the far one; then `on` is `along`.
+bool wedged(float3 along, float3 wavy, float3 smooth, float eta, out float3 on)
+{
+    on = along;
+    float side = dot(smooth, along) < 0 ? 1 : -1;
+    float3 near = wavy * side, far = smooth * side;
+    if (dot(near, far) > 1 - 1e-6 || dot(near, along) >= 0)
+        return false;
+    float3 inside;
+    if (bent(along, near, eta, inside) && bent(inside, far, 1 / eta, on))
+        return true;
+    on = along;
+    return false;
+}
+
 // Pure water at 20 C (optics.rs's WATER): how many times slower light is in it (Daimon and Masumura 2007), and what it
 // takes over a metre (Hale and Querry 1973), as e to the power of minus this, at each wavelength.
 static const float4 WATER_N_LOW = float4(1.34201, 1.34050, 1.33876, 1.33677);
@@ -138,6 +157,28 @@ Bands waterTakes(float more, float unitsPerMeter)
 {
     float per = 1 / max(unitsPerMeter, 1e-6);
     return Bands(WATER_TAKES_LOW * per + more, WATER_TAKES_HIGH * per + more);
+}
+
+// Of what natural water's particles scatter, how much goes back the way it came (optics.rs's WATER_BACKSCATTERS).
+static const float WATER_BACKSCATTERS = 0.0183;
+
+// How much of light falling evenly on deep water comes back up out of its depths, at four of the wavelengths: as
+// optics.rs's gives_back. `pure`: what pure water takes of them over each unit of length; `more`: what is dissolved in it
+// takes of all; `scatters`: how much of that it scatters of each.
+float4 givenBackFrom(float4 pure, float more, float4 scatters)
+{
+    float4 back = WATER_BACKSCATTERS * more * scatters;
+    float4 takes = pure + more * max(1 - scatters, 0);
+    return back / max(back + takes + sqrt(takes * (takes + 2 * back)), 1e-30);
+}
+
+// The same at all eight, where what is dissolved scatters as much of each as `deep`, the colour the water fogs to, says.
+Bands waterGivesBack(float more, float3 deep, float unitsPerMeter)
+{
+    float per = 1 / max(unitsPerMeter, 1e-6);
+    Bands scatters = surfaceBands(deep);
+    return Bands(givenBackFrom(WATER_TAKES_LOW * per, more, scatters.low),
+        givenBackFrom(WATER_TAKES_HIGH * per, more, scatters.high));
 }
 
 // How much of light falling straight on water from air it gives back.

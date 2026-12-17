@@ -49,6 +49,17 @@ static const uint MATERIAL_LEAVING = 8192;      // and here that ends
 // The medium is a clear solid that the surface closes round, with no glow: what it takes of each wavelength over each
 // unit of length is in `tint`, `cutout`, `glowByAlpha` and `more` (rays.slang's mediumTakes, store.rs's GpuMaterial::solid)
 static const uint MATERIAL_SOLID = 64;
+// A pane of clear matter, which the game draws as what is behind it (through.rs's Behind): it shows nothing of its own,
+// its alpha is 0, and its colours are what gets through it, over what its faces give back (store.rs's
+// GpuMaterial::moving)
+static const uint MATERIAL_CLEAR = 16;
+// How wide at most, as an angle, it blurs what is seen through it, as frosted glass does: in steps of this over 255 in the
+// top byte of its gloss (store.rs's `frost`)
+static const float FROST_MOST = 0.5;
+float frostOf(Material m)
+{
+    return float(m.gloss >> 24) * (FROST_MOST / 255);
+}
 static const uint MATERIAL_FOUND = 16384;       // where its own light falls is found otherwise than by rays that meet it
 static const uint MATERIAL_SHAPE = 65536;       // the texture's colours say nothing
 static const uint MATERIAL_DRIFTS = 32768;      // where it is turned straight to the eye, it is no light but takes it
@@ -157,7 +168,7 @@ struct Shiner
     uint first; // the number of its first ember
     uint count; // how many it has
     uint how;   // into 4 to the power of how many parts each triangle is cut; and 16: the viewer holds it
-    uint spare;
+    uint every; // where each of its triangles is followed by its turned copy: 2; else 1 (or 0)
 };
 
 // A place on one of them.
@@ -184,6 +195,7 @@ struct Glare
 
 static const uint GLARE_HELD = 1; // what dazzles is what the viewer holds
 static const uint GLARE_FAR = 2;  // or in the surroundings
+static const uint GLARE_TWICE = 4; // each of its triangles is followed by its turned copy
 
 // What shines is one light with what is near it, where it is of the same kind: so many are told apart at once, of which
 // each odd one is held by the viewer, and each second pair of them flames.
@@ -340,12 +352,16 @@ struct State
     uint2 used;    // how many patches were asked for, in frames of even and of odd number
     float held[HANDS]; // how far from the eye the lamps are that the viewer holds
     uint glows;    // how many of them there are now
-    // What the eye is in, as shaders/hand.slang finds it anew each frame before anything looks from there: 0 air, else
-    // the material of the medium's nearest face, 1 more; where that face is, and its packed normal on the side away from
-    // the medium
+    // What the eye is in, as shaders/hand.slang follows it each frame before anything looks from there: 0 air, else
+    // the material of the medium, 1 more; where a face of it is, and its packed normal on the side away from the medium
     uint eyeIn;
     float3 eyeAt;
     uint eyeOut;
+    // Where the eye was then, and whether that is known
+    float3 eyeWas;
+    uint eyeKnown;
+    // Where rays from the eye begin: the eye, but off a face of a medium that it is on, on the side it is found on
+    float3 eyeFrom;
 };
 
 static const uint HANDS = 8;
@@ -426,6 +442,8 @@ struct Frame
 static const uint FRAME_CLOSED = 1;
 // Some pixels of this frame count what they see of each texture in `looked`.
 static const uint FRAME_LOOKING = 2;
+// Nothing of a frame before is of this scene: what State keeps of it is not to be read.
+static const uint FRAME_AFRESH = 4;
 
 static const uint VIEW_COLOR = 0;
 static const uint VIEW_NORMAL = 1;
@@ -734,9 +752,15 @@ float secondAt<P : Print>(uint flags, int base2, int mixed, float2 uv, float sec
     return smoothstep(saturate(says.g - says.r), max(saturate(says.g + says.r), saturate(says.g - says.r) + 1e-3), second);
 }
 
+// Whether a surface lies across the eye's view as a card the game turns to it does: as the picture itself does.
+bool turnedToEye(float3 flat)
+{
+    return abs(dot(flat, frame->eye.forward)) > 0.99995;
+}
+
 bool drifts(uint flags, float3 flat)
 {
-    return (flags & MATERIAL_DRIFTS) != 0 && abs(dot(flat, frame->eye.forward)) > 0.99995;
+    return (flags & MATERIAL_DRIFTS) != 0 && turnedToEye(flat);
 }
 
 // The colours of one of a material's two textures there, as fine as they were drawn.
@@ -885,6 +909,10 @@ Gloss glossAt<P : Print>(Material m, Surface s, P footprint)
     gloss.reflects = float(m.gloss >> 8 & 0xff) / 255;
     gloss.metal = float(m.gloss >> 16 & 0xff) / 255;
     gloss.lifts = 1;
+    // A clear card turned to the eye is no surface, but how the game draws air that bends light, as over a fire
+    // must be made universal: a pane seen exactly face on is taken for such a card then, and gives nothing back
+    if ((m.flags & MATERIAL_CLEAR) != 0 && turnedToEye(s.flat))
+        gloss.reflects = 0;
     if ((m.maps.both & m.maps2.both) == 0xffffffff)
         return gloss;
     float4 even = float4((gloss.metal + 0.125) / 1.25, 1.0 / 3, 0, gloss.rough);
@@ -969,6 +997,13 @@ void bend<P : Print>(Material m, uint instance, uint part, uint triangle, float3
     float turns = u.x * v.y - u.y * v.x;
     if (turns == 0)
         return;
+    // The pictures lean the normal the corners have. Seen from the other side (the turned copy of a triangle that is
+    // met from both, or one whose normals go against its corners) the same surface leans the other way round: its
+    // normal is turned, but not the ways its texture runs. (The normals go by toWorld itself, not its inverse turned
+    // over: as in surfaceOn, only a scale far from even could tell the two apart, and only in the sign there)
+    float3 given = unpackDirection(a.normal) + unpackDirection(b.normal) + unpackDirection(c.normal);
+    if (dot(mul((float3x3)toWorld, given), s.flat) < 0)
+        lean = -lean;
     float3 ab = b.position - a.position, ac = c.position - a.position;
     float3 right = mul((float3x3)toWorld, ab * v.y - ac * u.y) * sign(turns);
     float3 down = mul((float3x3)toWorld, ac * u.x - ab * v.x) * sign(turns);

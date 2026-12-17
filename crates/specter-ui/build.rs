@@ -1,7 +1,7 @@
 //! Compiles the menu's own shaders (this crate's shaders/*.slang) to SPIR-V with slangc, as specter-render does its own:
 //! Specter's shaders folder is on the include path, to be read, never changed.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn slangc() -> PathBuf {
@@ -16,7 +16,9 @@ fn slangc() -> PathBuf {
 }
 
 fn main() {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // (where cargo runs this, read now: `env!` would keep where this program was built, and cargo runs the same one for
+    // every checkout of the workspace that shares a target folder)
+    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let (own, specter) = (here.join("shaders"), here.join("../../shaders"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed={}", own.display());

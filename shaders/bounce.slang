@@ -24,8 +24,10 @@ void main(uint3 id : SV_DispatchThreadID)
     if (all(seen.color == 0) && all(seen.clear == 0))
         return;
     Lit lit = litAt(seen);
+    // (primary says over the layer what water it lies in; from here on, what patch it is in is said there)
+    lit.medium = seen.layer >> 8;
     uint cell = wantCell(lit);
-    frame->seen[number].layer = seen.layer | (cell + 1) << 8;
+    frame->seen[number].layer = seen.layer & 0xff | (cell + 1) << 8;
     Random random = Random(pixel, frame->number, 1);
     // Now and then as if from a mirror, as often as that matters
     Bands even = unpackBands(seen.color) * (1 / PI);
@@ -41,6 +43,7 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     float likely = (1 - glance) * upright / PI + (glance > 0 ? glance * skin.chance(along) : 0);
     Way way = Way.on(lit, above(along, lit.flat));
+    way.within = lit.medium;
     way.carried = (even + clear * skin.mirrors(along, 0)) * (upright / max(likely, 1e-9));
     if ((seen.layer & SEEN_DENTED) != 0
         && random.next() >= Dent.unpack(frame->dents[number]).lets(along, lit.flat))

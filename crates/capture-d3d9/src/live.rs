@@ -624,17 +624,9 @@ impl Live {
         if self.down || self.back == 0 {
             return;
         }
-        if from as usize == self.back {
+        // (or a copy of it, made before Specter's picture was in it)
+        if from as usize == self.back || self.straight.iter().any(|(to, _)| *to == from as usize) {
             self.put_down();
-        } else if let Some((to, how)) =
-            self.straight.iter().find(|(to, _)| *to == from as usize).copied()
-        {
-            // It copied the picture there before Specter's was in it
-            self.put_down();
-            if self.down {
-                // SAFETY: the same copy the game made this frame, between the same live surfaces.
-                unsafe { self.stretch(self.back, to, how) };
-            }
         }
     }
 
@@ -668,12 +660,6 @@ impl Live {
             return;
         }
         self.put_down();
-        if self.down && self.on {
-            for (to, how) in &self.straight {
-                // SAFETY: the same copies the game made this frame, between the same live surfaces.
-                unsafe { self.stretch(self.back, *to, *how) };
-            }
-        }
     }
 
     /// # Safety
@@ -773,13 +759,13 @@ impl Live {
         {
             self.world = Some((matrix, known));
         }
-        // (many only ask a copy how far away things are there, to end softly before them)
         if let Some(call) = call
-            && !(from_copy && self.shows_copy() && !through_wanted())
             && self.on
         {
-            // (what is drawn behind it all may mix with what is there, as clouds with the sky)
-            if (self.catcher.behind() || self.at_back) && !self.in_front {
+            // (what is drawn behind it all may mix with what is there, as clouds with the sky; what shows a copy of the
+            // picture shows what lies behind it instead, and is caught as that or left out)
+            let shows_copy = from_copy && self.shows_copy();
+            if (self.catcher.behind() || self.at_back) && !self.in_front && !shows_copy {
                 self.draw_sky(&call, &matrix);
                 return self.on;
             }
@@ -933,12 +919,23 @@ impl Live {
                 Err(what) => say!("{what}"),
             }
         }
+        // (kept things the renderer has since found to be made otherwise: they go with this haul, and come anew)
+        if let Some(again) = self.shared.with(|renderer| renderer.again()) {
+            self.catcher.again(&again);
+        }
         let haul = self.catcher.haul();
         self.drew = (haul.len(), haul.resting());
         trace::note(|| format!("Specter's picture, with {} caught, from {camera:?}", haul.len()));
         if let Err(what) = self.draw_over(shot, haul) {
             say!("Specter's picture cannot be put into the game's: {what}");
             self.broken = true;
+            return;
+        }
+        // The copies the game made of its picture before Specter's was in it are made again: what reads them later, as
+        // its panels do that show what is behind them, sees Specter's picture, not what was there before it
+        for (to, how) in &self.straight {
+            // SAFETY: the same copies the game made this frame, between the same live surfaces.
+            unsafe { self.stretch(self.back, *to, *how) };
         }
     }
 
@@ -1223,13 +1220,6 @@ impl std::fmt::Display for Counted {
         }
         Ok(())
     }
-}
-
-/// Whether what shows a copy of the game's picture is caught (`SPECTER_THROUGH=1`), for what light through it does.
-/// Until the renderer reads [`specter_render::Through`] it is left out, as it was.
-fn through_wanted() -> bool {
-    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WANTED.get_or_init(|| specter_settings::var("SPECTER_THROUGH").as_deref() == Some("1"))
 }
 
 /// Whether Specter's picture is wanted rather than the game's own (`SPECTER_ON=off`).

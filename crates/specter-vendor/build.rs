@@ -1,7 +1,7 @@
 //! NVIDIA's part is built in only where `SPECTER_DLSS_SDK` names a copy of the DLSS SDK (github.com/NVIDIA/DLSS). None of
 //! its files are in this repository.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SPECTER_DLSS_SDK");
@@ -10,8 +10,10 @@ fn main() {
         return;
     };
     let sdk = PathBuf::from(sdk);
-    let vulkan =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/dxvk/include/vulkan/include");
+    // (where cargo runs this, read now: `env!` would keep where this program was built, and cargo runs the same one for
+    // every checkout of the workspace that shares a target folder)
+    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let vulkan = here.join("../../third_party/dxvk/include/vulkan/include");
     cc::Build::new()
         .cpp(true)
         .std("c++17")

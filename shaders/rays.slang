@@ -233,7 +233,8 @@ struct StopsByChance : Passing
 
     static bool only(Material* m, float3 flat)
     {
-        const uint BESIDES = MATERIAL_ADD | MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_MIRROR | MATERIAL_OPENING;
+        const uint BESIDES = MATERIAL_ADD | MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_MIRROR | MATERIAL_OPENING
+            | MATERIAL_CLEAR;
         uint flags = m.flags;
         if ((flags & (MATERIAL_ALPHA | BESIDES)) != MATERIAL_ALPHA || (m.gloss >> 8 & 0xff) != 0)
             return false;
@@ -526,10 +527,10 @@ bool laid(float3 along, float distance, float3 flat)
     return distance * abs(dot(along, flat)) < 0.25;
 }
 
-// Whether a triangle of a medium in the still scene is the turned copy the renderer makes of each of its triangles, for
-// the side the game does not draw: store.rs makes every medium two-sided, and geometry.rs puts each copy right after its
-// triangle. (shaders/moving_triangles.slang lays the copies of a drawing the capture moves after all its triangles; where
-// that is a medium, its material says which way is into it instead)
+// Whether a triangle of a medium is the turned copy the renderer makes of each of its triangles, for the side the game
+// does not draw: store.rs makes every medium two-sided, and geometry.rs puts each copy right after its triangle, as
+// shaders/moving_triangles.slang does for what the capture moves. (Where the face of water the capture moves says which
+// way is into it, its material says so instead)
 bool turnedCopy(uint triangle)
 {
     return (triangle & 1) != 0;
@@ -547,6 +548,18 @@ bool leavesMedium(uint flags, float3 inward, uint triangle, float3 flat, float3 
     return drawnSide == ((flags & MATERIAL_LEAVING) != 0);
 }
 
+// The normal a face of a medium has where a ray going `along` meets it: its waves (`wavy`, as its pictures of its bumps
+// have them) where both the way given back and the way bent through by `eta` go to their own side of the face (`flat`,
+// towards the ray); else the smooth one. (A wave's slope that turns a way back into the face hands it to a neighbouring
+// wave, smaller than anything a ray can tell apart: that is left out)
+float3 faceNormal(float3 along, float3 wavy, float3 smooth, float3 flat, float eta)
+{
+    float3 through;
+    bool crosses = bent(along, wavy, eta, through);
+    bool fits = dot(reflect(along, wavy), flat) > 0 && (!crosses || dot(through, flat) < 0);
+    return fits ? wavy : smooth;
+}
+
 // How a face of a medium gives back light: as much as water does, or a clear solid by its own gloss, and as smooth as the
 // game draws it where it draws it mirroring at all.
 Gloss faceOfMedium(Material m, Surface s)
@@ -557,6 +570,21 @@ Gloss faceOfMedium(Material m, Surface s)
         gloss.reflects = WATER_BACK;
     gloss.metal = 0;
     return gloss;
+}
+
+// Which way the near face of a clear sheet leans where a way going `along` meets it, where light is `eta` times slower
+// inside: as its bumps have it (`wavy`); and where the game blurs what is behind it as frosted glass does, by one of the
+// tiny faces it is rough with, as often as each is met. (About: as if all of the blur came from one such face of a thin
+// sheet, whose tilts are spread as evenly as the game's reads are. A wedge of tilt t turns the way by about (eta - 1) t,
+// and reads spread evenly over a width w are as far apart as tilts of alpha / sqrt 2 each way)
+float3 nearFace(Material m, float3 wavy, float3 along, float eta, float2 random)
+{
+    float frost = frostOf(m);
+    if (frost <= 0 || eta <= 1)
+        return wavy;
+    float lean = min(frost / (sqrt(6.0) * (eta - 1)), 1);
+    float side = dot(wavy, along) < 0 ? 1 : -1;
+    return seenFacet(wavy * side, -along, lean, random) * side;
 }
 
 // How many times slower light is in a medium than in air: in water, or in a clear solid by as much as its faces give back
@@ -573,6 +601,16 @@ Bands mediumTakes(Material m)
     if ((m.flags & MATERIAL_SOLID) == 0)
         return waterTakes(m.more, frame->unitsPerMeter);
     return Bands(float4(m.tint, m.cutout), float4(m.glowByAlpha, m.more));
+}
+
+// Of light falling evenly on a medium, how much its depths give back the way it came, at each wavelength: in water, as
+// much as what is dissolved in it sends back of what it scatters, against all that water and that take (waterGivesBack);
+// in a clear solid, nothing.
+Bands mediumGivesBack(Material m)
+{
+    if ((m.flags & MATERIAL_SOLID) != 0)
+        return Bands(0);
+    return waterGivesBack(m.more, m.glow, frame->unitsPerMeter);
 }
 
 // The water or clear solid a shadow ray goes through: up to where it first goes out of it, and from where it last goes
@@ -622,7 +660,7 @@ float lets(uint instance, uint part, uint triangle, bool front, float2 corner, f
     if ((flags & (MATERIAL_ADD | MATERIAL_MEDIUM)) == MATERIAL_ADD)
         return 1;
     bool cutout = (flags & (MATERIAL_CUTOUT | MATERIAL_MEDIUM)) == MATERIAL_CUTOUT;
-    const uint BESIDES = MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_PREMULTIPLIED;
+    const uint BESIDES = MATERIAL_MULTIPLY | MATERIAL_MEDIUM | MATERIAL_PREMULTIPLIED | MATERIAL_CLEAR;
     if (cutout || ((flags & (MATERIAL_ALPHA | BESIDES)) == MATERIAL_ALPHA && (m.gloss >> 8 & 0xff) == 0))
     {
         Veil veil = Veil.at(instance, part, triangle, corner, toWorld);
@@ -668,6 +706,9 @@ float lets(Surface s, Material m, float3 along)
     Shown shown = shownAt(m, s, 0.05 * s.texelSpread);
     if ((m.flags & MATERIAL_MULTIPLY) != 0)
         return dot(darkens(m, shown), float3(0.2126, 0.7152, 0.0722));
+    // (clear matter lets through what its colours say)
+    if ((m.flags & MATERIAL_CLEAR) != 0)
+        return by * dot(saturate(shown.color), float3(0.2126, 0.7152, 0.0722));
     if ((m.flags & MATERIAL_ALPHA) != 0)
     {
         // Flames are clear, however much of what is behind them they outshine: only what hides more of it than it shines,
@@ -761,6 +802,42 @@ float passageOfSky(float3 from, float3 along, uint layers, out Wet wet)
     return opens ? through : 0;
 }
 
+// The water on a way, whatever else stands on it: the way through it of the light that gets by all that. (Where it is
+// remembered how often light gets somewhere apart from what of it water takes, as on a patch: a ray that something
+// stops before it is out of the water does not find that.)
+Wet waterOn(float3 from, float3 along, float distance, uint layers)
+{
+    Wet wet = Wet.dry();
+    RayDesc ray;
+    ray.Origin = from;
+    ray.Direction = along;
+    ray.TMin = 0;
+    ray.TMax = distance;
+    RayQuery<RAY_FLAG_CULL_OPAQUE> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+            continue;
+        uint instance = query.CandidateInstanceID(), part = query.CandidateGeometryIndex();
+        uint material = materialOf(instance, part);
+        Material* m = frame->materials + material;
+        // (of a medium's face and its turned copy, as `lets` has it, the one that faces the ray)
+        if ((m.flags & MATERIAL_MEDIUM) == 0 || !query.CandidateTriangleFrontFace())
+            continue;
+        uint triangle = query.CandidatePrimitiveIndex();
+        Surface s = surfaceAt(instance, part, triangle, query.CandidateTriangleBarycentrics(),
+            query.CandidateObjectToWorld3x4());
+        float at = query.CandidateTriangleRayT();
+        if (leavesMedium(m.flags, m.tintByAlpha, triangle, s.flat, along))
+            wet.leaves = min(wet.leaves, at);
+        else
+            wet.enters = max(wet.enters, at);
+        wet.medium = material + 1;
+    }
+    return wet;
+}
+
 // What the renderer says of an instance that is an end of the world.
 static const uint OPENS = 1;
 
@@ -788,6 +865,8 @@ struct Lit
     bool far; // in the surroundings
     Dent dent; // where under that place it is in truth
     uint3 which; // the triangle, if that is known
+    // The water it lies in, if this is not 0: its material, 1 more. (Read only where it is known to be said: Way.within)
+    uint medium;
 
     float3 start()
     {
@@ -810,6 +889,7 @@ Lit litAt(float3 place, uint flat, uint normal, uint layer)
     lit.far = (layer & LAYER_FAR) != 0;
     lit.dent = Dent.none();
     lit.which = 0;
+    lit.medium = 0;
     return lit;
 }
 
@@ -1053,6 +1133,9 @@ struct Way
     bool follows;  // it is kept where the first thing it met is, and was
     bool met;
     Places places;
+    // The water it begins in, if this is not 0: its material, 1 more, as Lit.medium of where it begins says. Ways from
+    // what is kept for later, and from patches, are not told: they only learn they were under water where they go out
+    uint within;
 
     // Along a way that light came from to a surface, against it.
     static Way on(Lit lit, float3 along)
@@ -1069,6 +1152,7 @@ struct Way
         way.follows = false;
         way.met = false;
         way.places = {};
+        way.within = 0;
         return way;
     }
 
@@ -1136,12 +1220,17 @@ struct Way
         float nearest = 0;
         // The water it is in, if `inWater` is not 0: its surface, and its material, 1 more. Where the ray gets stuck in it
         // is picked by what all wavelengths take on the whole, and each counts for as much more or less as it takes less
-        // or more: so far along the ray that is (below 0 until it is picked), and so far it is counted yet
+        // or more: so far along the ray that is (below 0 until it is picked), and so far it is counted yet. What its
+        // depths give back of that comes from its surface, as if it lay there: `surfaced` once that is known
         Lit water = {};
         uint inWater = 0;
+        bool surfaced = false;
         float stuck = -1;
         float since = 0;
-        // (straight from the eye, it begins in what the eye is in)
+        // (looking on in the world from the same place, the water is counted on from where it was)
+        bool onward = false;
+        // (straight from the eye, it begins in what the eye is in: its surface is where the eye found that, and lies in
+        // the air)
         if (own == 0 && frame->state->eyeIn != 0)
         {
             inWater = frame->state->eyeIn;
@@ -1149,7 +1238,15 @@ struct Way
             water.flat = unpackDirection(frame->state->eyeOut);
             water.normal = water.flat;
             water.dent = Dent.none();
+            surfaced = true;
+            // (and as an eye sees from within it: by what would be as bright in air, which is less by the square of
+            // how many times slower light is in it)
+            float eta = mediumEta(frame->materials[inWater - 1]);
+            carried = carried * (1 / (eta * eta));
         }
+        // (from a place in water, in that; but of where its surface is it knows nothing until it meets that)
+        else if (within != 0)
+            inWater = within;
         Plane plane = {};
         Hit hit = {};
         while (true)
@@ -1157,8 +1254,12 @@ struct Way
             if (nearest == 0)
             {
                 plane = {};
-                since = 0;
-                stuck = -1;
+                if (!onward)
+                {
+                    since = 0;
+                    stuck = -1;
+                }
+                onward = false;
             }
             StopsByChance passing = { random };
             uint met = layers | (layers == LAYER_FAR ? 0 : own);
@@ -1178,39 +1279,57 @@ struct Way
             here.far = layers == LAYER_FAR;
             here.dent = Dent.none();
             here.which = uint3(hit.instance, hit.part, hit.triangle);
+            here.medium = inWater;
             bool face = hit.any && (m.flags & MATERIAL_MEDIUM) != 0;
             bool leaves = face && leavesMedium(m.flags, m.tintByAlpha, hit.triangle, s.flat, along);
-            // (a ray that began under water, and not straight from the eye, only knows it did where it goes out)
-            if (leaves && inWater == 0)
+            // (a ray that began under water where that was not said, and not straight from the eye, only knows it did
+            // where it goes out; and one that was told so learns there where its surface is)
+            if (leaves && (inWater == 0 || !surfaced))
             {
                 water = here;
                 water.flat = -s.flat;
                 water.normal = -s.normal;
+                water.medium = 0;
                 inWater = hit.surface.material + 1;
+                surfaced = true;
             }
-            if (inWater != 0)
+            // (where nothing held is met, that says nothing of how far the water goes: the world is looked for from the
+            // same place)
+            if (inWater != 0 && (hit.any || layers != LAYER_HELD))
             {
                 Material* w = frame->materials + (inWater - 1);
                 Bands takes = mediumTakes(*w);
-                float mean = takes.brightness();
-                if (stuck < 0)
-                    stuck = since - log(max(1 - random.next(), 1e-7)) / mean;
-                bool stops = !hit.any || hit.distance > stuck;
-                float upto = stops ? stuck : hit.distance;
-                carried = carried * keptOver(takes, upto - since) * exp(mean * (upto - since));
-                since = upto;
-                if (stops)
+                if (surfaced)
                 {
-                    lit = water;
-                    even = carried * takes * (1 / mean) * surfaceBands(w.glow);
-                    return true;
+                    float mean = takes.brightness();
+                    if (stuck < 0)
+                        stuck = since - log(max(1 - random.next(), 1e-7)) / mean;
+                    bool stops = !hit.any || hit.distance > stuck;
+                    float upto = stops ? stuck : max(hit.distance, since);
+                    carried = carried * keptOver(takes, upto - since) * exp(mean * (upto - since));
+                    since = upto;
+                    if (stops)
+                    {
+                        lit = water;
+                        even = carried * takes * (1 / mean) * mediumGivesBack(*w);
+                        return true;
+                    }
+                }
+                // (not knowing where its surface is, it only takes: what the depths would give back is left out)
+                else if (hit.any)
+                {
+                    carried = carried * keptOver(takes, max(hit.distance - since, 0));
+                    since = max(hit.distance, since);
                 }
             }
             if (!hit.any || (m.flags & MATERIAL_OPENING) != 0)
             {
                 bool through = hit.any || (frame->flags & FRAME_CLOSED) == 0;
                 if (layers == LAYER_HELD)
+                {
                     layers = LAYER_WORLD | LAYER_OPENING;
+                    onward = true;
+                }
                 else if (layers != LAYER_FAR && through)
                     layers = LAYER_FAR;
                 else
@@ -1228,6 +1347,12 @@ struct Way
                 // (into the water it is in: another face of it in the same place)
                 if (!leaves && inWater != 0)
                     continue;
+                // Its waves: the way given back and the way bent through it go as they lean it
+                float eta = mediumEta(m);
+                float3 smooth = s.normal;
+                hit.bend(m, along, footprint(s, along, hit.distance, spread));
+                s.normal = faceNormal(along, hit.surface.normal, smooth, s.flat, leaves ? 1 / eta : eta);
+                here.normal = s.normal;
                 bool ends = false;
                 if (!leaves && mirrors(here, faceOfMedium(m, s), false, false, Bands(1), glints, random, ends))
                 {
@@ -1241,13 +1366,14 @@ struct Way
                 if (!leaves)
                 {
                     water = here;
+                    water.medium = 0;
                     inWater = hit.surface.material + 1;
+                    surfaced = true;
                 }
                 // Into it the way bends towards the normal; out of it away from that, and beyond a cone round the normal
                 // nothing gets out: from within, by chance the face gives the ray back, as much of the time as it does
                 float on;
                 float upright = max(dot(s.normal, -along), 0.002);
-                float eta = mediumEta(m);
                 if (leaves && random.next() < dielectric(upright, 1 / eta, on))
                 {
                     from = outOf(here.place, s.flat);
@@ -1258,6 +1384,9 @@ struct Way
                     float3 was = along;
                     bent(was, s.normal, leaves ? 1 / eta : eta, along);
                     from = outOf(at, -s.flat);
+                    // Light that crosses the face is squeezed into a narrower cone on its slower side, and opens out
+                    // on the other: so many times brighter or less, by the square of how many times slower it is
+                    carried = carried * (leaves ? eta * eta : 1 / (eta * eta));
                     if (leaves)
                         inWater = 0;
                 }
@@ -1320,6 +1449,14 @@ struct Way
             if (any(shown.glow > 0) && (glows || (m.flags & MATERIAL_FOUND) == 0))
             {
                 float through = letsOut(polish, (m.flags & MATERIAL_ALPHA) != 0, upright);
+                // (in water it is as many times brighter as light from air is in there: what gives light keeps how
+                // bright it is for an eye, as a lamp behind glass does or what glows with heat. Not so a bare chip
+                // that gives out as much into water as into air: must be made universal, where a game shows one)
+                if (inWater != 0)
+                {
+                    float eta = mediumEta(frame->materials[inWater - 1]);
+                    through *= eta * eta;
+                }
                 Bands glow = carried * lightBands(shown.glow) * (share * through);
                 if (flames(m))
                 {
@@ -1352,12 +1489,26 @@ struct Way
             // (some it would not have met if it did not stop there)
             if (alpha < 1 && !StopsByChance.only(frame->materials + s.material, s.flat) && random.next() >= alpha)
             {
-                // (through a pane, but for what its glass takes)
+                // (through a pane, but for what its glass takes; and through clear matter, for what it does)
                 if ((m.flags & MATERIAL_ALPHA) != 0 && polish.reflects > 0)
                 {
                     Bands kept;
                     givenBackByPane(polish, upright, kept);
                     carried = carried * kept;
+                }
+                // (clear matter has no maps that lift its colours, nor metal: they are still what gets through. Where
+                // its bumps lean its near face, the way goes on as through a thin wedge, as Sight.look has it)
+                float3 was = along;
+                if ((m.flags & MATERIAL_CLEAR) != 0)
+                {
+                    carried = carried * surfaceBands(saturate(shown.color));
+                    float eta = indexOf(polish.reflects);
+                    float3 near = G.sharp() ? nearFace(m, here.normal, was, eta, random.both()) : here.normal;
+                    if (wedged(was, near, s.normal, eta, along))
+                    {
+                        from = outOf(here.place, dot(s.flat, was) < 0 ? -s.flat : s.flat);
+                        nearest = 0;
+                    }
                 }
                 continue;
             }

@@ -144,6 +144,20 @@ float letsOut(Gloss gloss, bool pane, float upright)
 }
 
 // A surface that is looked at from somewhere.
+// One of the tiny mirrors of a surface that lean `lean` about its `normal` (alpha in those papers), picked as often as it
+// is seen from `view` (Dupuy and Benyoub, 2023: those that can be seen from there are a part of a ball)
+float3 seenFacet(float3 normal, float3 view, float lean, float2 random)
+{
+    float3x3 axes = around(normal);
+    float3 from = mul(axes, view);
+    float3 stretched = normalize(float3(from.xy * lean, max(from.z, 0.002)));
+    float z = (1 - random.y) * (1 + stretched.z) - stretched.z;
+    float angle = 2 * PI * random.x;
+    float flat = sqrt(saturate(1 - z * z));
+    float3 middle = float3(flat * cos(angle), flat * sin(angle), z) + stretched;
+    return normalize(mul(normalize(float3(middle.xy * lean, max(middle.z, 1e-6))), axes));
+}
+
 struct Skin
 {
     float3 normal;
@@ -246,15 +260,7 @@ struct Skin
     // A way that light comes from to be given back as from a mirror, and how much of it is; 0: none.
     float3 glance(float2 random, out float share)
     {
-        float3x3 axes = around(normal);
-        // (Dupuy and Benyoub, 2023: those that can be seen from there are a part of a ball)
-        float3 from = mul(axes, view);
-        float3 stretched = normalize(float3(from.xy * lean, max(from.z, 0.002)));
-        float z = (1 - random.y) * (1 + stretched.z) - stretched.z;
-        float angle = 2 * PI * random.x;
-        float flat = sqrt(saturate(1 - z * z));
-        float3 middle = float3(flat * cos(angle), flat * sin(angle), z) + stretched;
-        middle = normalize(mul(normalize(float3(middle.xy * lean, max(middle.z, 1e-6))), axes));
+        float3 middle = seenFacet(normal, view, lean, random);
         float met = dot(middle, view);
         float3 along = normalize(2 * met * middle - view);
         float falls = dot(normal, along);

@@ -1,6 +1,7 @@
 //! Things the game draws that have stood still for a while: each is made once, into a structure of its own, and shown from
 //! that for as long as the game goes on drawing it the same.
 
+use crate::closed::{self, Closed, Key};
 use crate::geometry::{GpuPart, GpuVertex, Placed, Sizes, Structure, mask};
 use crate::glow::Shiner;
 use crate::gpu::{Buffer, Held, Work, full_barrier};
@@ -61,6 +62,8 @@ struct Thing {
     dress: Dress,
     /// Where it stood when it was seen last, and in which frame that was.
     stood: (u32, Transform),
+    /// It was made before it was known whether it closes round a solid of clear matter: what tells it from others there.
+    asked: Option<Key>,
 }
 
 /// What is known of each place on something.
@@ -114,11 +117,14 @@ impl Resting {
         work: &mut Work,
         makers: &Makers,
         store: &Store,
-        cache: &mut Cache,
+        (cache, closed, slot): (&mut Cache, &mut Closed, usize),
         keep: &[(u32, Drawn)],
         units_per_meter: f32,
     ) -> Result<()> {
         let gpu = work.gpu;
+        let keep: Vec<(u32, Drawn)> = (keep.iter())
+            .map(|(number, drawn)| (*number, Drawn { solid: closed.chord(drawn), ..*drawn }))
+            .collect();
         let some: Vec<&(u32, Drawn)> =
             keep.iter().filter(|(_, drawn)| drawn.triangles() > 0).collect();
         if some.is_empty() {
@@ -131,7 +137,8 @@ impl Resting {
         let sizes_at = indices_at + u64::from(all_triangles) * 12;
         let read = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-        let usage = read | vk::BufferUsageFlags::TRANSFER_DST;
+        // (and copied from, to see whether they close round a solid)
+        let usage = read | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
         let size = sizes_at + some.len() as u64 * 4;
         let data = gpu.buffer("kept things", size, usage, MemoryLocation::GpuOnly)?;
         let parts_at = (some.len() * size_of::<Moved>()) as u64;
@@ -144,7 +151,7 @@ impl Resting {
 
         let (mut records, mut parts) = (Vec::new(), Vec::new());
         let (mut textures, mut materials) = (HashMap::new(), Vec::new());
-        let (mut shiners, mut wardrobe) = (Vec::new(), Vec::new());
+        let (mut shiners, mut wardrobe, mut asks) = (Vec::new(), Vec::new(), Vec::new());
         let (mut first_vertex, mut first_triangle) = (0, 0);
         for (at, (number, drawn)) in some.iter().enumerate() {
             let indices = data.address + indices_at + u64::from(first_triangle) * 12;
@@ -184,14 +191,15 @@ impl Resting {
             wardrobe.push(dress);
             let material = store.name_material(material)?;
             materials.push(material);
-            shiners.push(
-                drawn.shines().then(|| {
-                    Shiner::new((indices, data.address), material, drawn.triangles(), false)
-                }),
-            );
+            shiners.push(drawn.shines().then(|| {
+                let count = (drawn.triangles(), sides(drawn));
+                Shiner::new((indices, data.address), material, count, false)
+            }));
             // (each lies a little otherwise than the next, so that of two in one place one and the same is always seen)
             let lies = 1.0 + 0.01 * (f64::from(*number) * 0.618_033_988_75).fract() as f32;
             parts.push(GpuPart { first_index: first_triangle * 3, material, shift: 0, lies });
+            let at = u64::from(first_vertex) * size_of::<GpuVertex>() as u64;
+            asks.push((drawn, at, first_vertex, indices - data.address));
             first_vertex += drawn.captured.vertices;
             first_triangle += drawn.triangles() * sides(drawn);
         }
@@ -206,6 +214,7 @@ impl Resting {
         }
         full_barrier(&gpu.device, work.commands);
         dispatch(work, makers, lists.address, &records);
+        closed.ask(work, slot, &asks, (&data, &data))?;
 
         let geometries: Vec<_> = some
             .iter()
@@ -248,7 +257,7 @@ impl Resting {
             materials,
         });
         let things = some.iter().zip(&structures).zip(shiners).zip(wardrobe).enumerate();
-        for (at, ((((number, _), structure), shiner), dress)) in things {
+        for (at, ((((number, drawn), structure), shiner), dress)) in things {
             let material = batch.materials[at];
             let at = at as u64;
             let own = (
@@ -259,9 +268,26 @@ impl Resting {
             let sizes = Sizes::Parts(batch.data.address + sizes_at + at * 4);
             let placed = Placed::at(structure.address, own, sizes, &IN_PLACE, mask(Layer::World));
             let (batch, stood) = (batch.clone(), (0, IN_PLACE));
-            self.things.insert(*number, Thing { batch, placed, shiner, material, dress, stood });
+            let asked =
+                (Closed::may_be(drawn) && drawn.solid.is_none()).then(|| closed::key(drawn));
+            let thing = Thing { batch, placed, shiner, material, dress, stood, asked };
+            self.things.insert(*number, thing);
         }
         Ok(())
+    }
+
+    /// The numbers of those things that were made before it was known that they close round a solid, now that it is:
+    /// for the capture to let go of them, and to catch the game's next draws of them anew.
+    pub fn again(&mut self, closed: &Closed) -> Vec<u32> {
+        let mut again = Vec::new();
+        for (number, thing) in &mut self.things {
+            let Some(key) = thing.asked else { continue };
+            if closed.solid(&key).is_some() {
+                again.push(*number);
+                thing.asked = None;
+            }
+        }
+        again
     }
 
     /// What to put into the scene of frame `frame`, and whether all of `kept` is there.

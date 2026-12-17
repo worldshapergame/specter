@@ -84,7 +84,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Eye eye = frame->eye;
     float2 at = (pixel + random.both()) / float2(frame->size) * 2 - 1;
     Way way = {};
-    way.from = eye.position;
+    way.from = frame->state->eyeFrom;
     way.along = normalize(eye.forward + at.x * eye.right - at.y * eye.up);
     way.spread = frame->spread;
     way.layers = LAYER_HELD;
@@ -137,6 +137,7 @@ void main(uint3 id : SV_DispatchThreadID)
         way.layers = lit.far ? LAYER_FAR : LAYER_WORLD | LAYER_OPENING;
         way.own = LAYER_OWN;
         way.glows = false;
+        way.within = lit.medium;
     }
     float4* sum = frame->sum + pixel.y * frame->size.x + pixel.x;
     float4 all = float4(way.found.color(), 1);

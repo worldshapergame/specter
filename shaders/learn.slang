@@ -47,7 +47,9 @@ void main(uint3 id : SV_DispatchThreadID)
     lit.place = spot.place;
     lit.flat = unpackDirection(spot.flat);
     lit.normal = unpackDirection(spot.normal);
-    lit.far = spot.far != 0;
+    // (and the water it lies in: cells.slang's putSpot)
+    lit.far = (spot.far & 1) != 0;
+    lit.medium = spot.far >> 1;
     lit.dent = Dent.none();
 
     // Is there a wall between this spot and the ones before? Then the patch speaks for the side it knew first.
@@ -149,7 +151,16 @@ void main(uint3 id : SV_DispatchThreadID)
         float often = tally[i].y > 0 ? tally[i].x / tally[i].y : usual;
         Lamp lamp = frame->lamps[which[i] - 1];
         change += lamp.fading * reach(lit, skin, frame->lamps + (which[i] - 1)) * PI * often;
-        Bands light = arriving(lit, lamp, lamp.place).light;
+        Arriving a = arriving(lit, lamp, lamp.place);
+        Bands light = a.light;
+        // (and what the water it lies in takes of that on the way to it. Not yet: from a lamp in water to a patch that
+        // is not in it, nor through water in between, as through a tank's glass. Must be made universal: what water
+        // stands between the patch and each lamp, known as `often` is)
+        if (lit.medium != 0 && light.most() > 0)
+        {
+            float until = max(a.distance - lamp.holder, 0);
+            light = light * waterOn(lit.start(), a.along, until, lit.layers()).kept(until);
+        }
         direct = direct + light * often;
         float bright = light.brightness() * often;
         mixed += bright * (1 - often);
@@ -166,11 +177,17 @@ void main(uint3 id : SV_DispatchThreadID)
     if (upright > 0 && dot(frame->sunTowards, lit.flat) > 0 && frame->sun.most() > 0)
     {
         float3 from = lit.start();
-        float through = lit.far ? passage(from, frame->sunTowards, 1e7, LAYER_FAR)
-            : passageOfSky(from, frame->sunTowards, lit.layers());
+        Wet wet;
+        float through = lit.far ? passage(from, frame->sunTowards, 1e7, LAYER_FAR, wet)
+            : passageOfSky(from, frame->sunTowards, lit.layers(), wet);
+        // How often the sun gets there is remembered; what water on the way takes of it, by this ray, as one that gets
+        // there has it: so where this one stopped in the water, that way is looked for apart. (Not yet: for a patch out
+        // of water that the sun gets to through some, where this one stopped before that water. Must be made universal)
+        if (lit.medium != 0 && through <= 0)
+            wet = waterOn(from, frame->sunTowards, 1e7, lit.layers());
         known.suns = min(known.suns + 1, MEMORY);
         known.sun += (through - known.sun) / known.suns;
-        Bands light = frame->sun * upright;
+        Bands light = frame->sun * wet.kept(1e7) * upright;
         direct = direct + light * known.sun;
         float bright = light.brightness() * known.sun;
         change += bright * frame->sunFading;
@@ -193,6 +210,7 @@ void main(uint3 id : SV_DispatchThreadID)
             rest = lampOn(lit, other, random, through) * frame->lampsFixed;
     }
     Way way = Way.on(lit, above(leaving(lit.normal, random.both()), lit.flat));
+    way.within = lit.medium;
     way.follows = true;
     Lit there;
     Bands even, clear;
@@ -203,7 +221,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // before is to count for little soon)
         if (frame->instances[there.which.x].parts[there.which.y].shift == NOT_SEEN
             || (way.met && any(abs(way.places.now - way.places.before) > 0.01)))
-            known.count = min(known.count, MEMORY);
+            known.count = min(known.count, 2 * MEMORY);
         there.dent = Dent.none();
         given = giving(there, -way.along, gloss, even, clear * PI, distance(there.place, lit.place), false, false, 0,
             random);
@@ -211,14 +229,20 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     rest = rest + way.found * PI;
 
+    // Each look counts for as much as how many came before it, and one more: what came over other surfaces was found by
+    // what they knew then, and where light goes round many times they knew too little at first. (Weighed alike, the
+    // first looks hold the patch back for long: what it lacks falls only as the count to the power of what light loses
+    // going round once. So weighed, to twice that power, while what the looks' chance adds to it is a third more in its
+    // square. Once the count is twice STEADY, the newest counts for 1/STEADY of it, as when all counted alike; after a
+    // move, for 1/MEMORY)
+    known.count = min(known.count + 1, 2 * STEADY - 1);
     // Where a light just changed, what was found before soon counts for nothing. That news goes from patch to patch, and
     // gets old on the way
-    known.count = min(known.count + 1, STEADY);
     float trend = 0.98 * given.change / max(rest.brightness() + given.moving.brightness(), 1e-9);
     known.trend += (saturate(trend) - known.trend) * 0.5;
     if (known.trend < 0.001)
         known.trend = 0;
-    float share = max(1 / known.count, known.trend);
+    float share = max(2 / (known.count + 1), known.trend);
     known.rest = known.rest + (rest + known.rest * -1) * share;
     known.moving = known.moving + (given.moving + known.moving * -1) * max(1 / known.count, 1 / SHORT);
     // (what nobody could see any more)

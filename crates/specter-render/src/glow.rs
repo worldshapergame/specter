@@ -19,16 +19,23 @@ pub struct Shiner {
     first: u32,
     count: u32,
     how: u32,
-    spare: u32,
+    /// Where each of its triangles is followed by its turned copy: 2; else 1.
+    every: u32,
 }
 
 /// For `how`: the viewer holds it.
 const HELD: u32 = 16;
 
 impl Shiner {
-    pub fn new((indices, vertices): (u64, u64), material: u32, triangles: u32, held: bool) -> Self {
+    /// Of so many `triangles`, each written so many times (`every`) in a row: once each way round where that is 2.
+    pub fn new(
+        (indices, vertices): (u64, u64),
+        material: u32,
+        (triangles, every): (u32, u32),
+        held: bool,
+    ) -> Self {
         let how = if held { HELD } else { 0 };
-        Shiner { indices, vertices, material, triangles, how, ..Shiner::zeroed() }
+        Shiner { indices, vertices, material, triangles, how, every, ..Shiner::zeroed() }
     }
 }
 
@@ -129,7 +136,7 @@ mod tests {
     use super::*;
 
     fn shared(triangles: &[u32]) -> (u32, Vec<(u32, u32)>) {
-        let of = |count: &u32| Shiner::new((0, 0), 0, *count, true);
+        let of = |count: &u32| Shiner::new((0, 0), 0, (*count, 1), true);
         let mut shiners: Vec<_> = triangles.iter().map(of).collect();
         let all = share(&mut shiners);
         assert!(shiners.iter().all(|shiner| shiner.how & HELD != 0));
