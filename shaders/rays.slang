@@ -878,8 +878,12 @@ Arriving arriving(Lit lit, Lamp lamp, float3 place)
     a.light = lamp.strength * strength;
     if (lamp.throws != 0 && strength > 0)
     {
-        float ahead = dot(-a.along, lamp.along);
-        float2 at = float2(dot(-a.along, lamp.right), -dot(-a.along, lamp.up)) / max(ahead, 1e-4);
+        // (where on the picture, from the middle of its lens: the light comes from all over the bulb, but the lens
+        // shows the picture as sharp as it is. From where on the bulb the light is looked for, the picture's fine lines
+        // would move about by the bulb's size each time, and come out as a blur)
+        float3 leaves = normalize(lit.place - lamp.place);
+        float ahead = dot(leaves, lamp.along);
+        float2 at = float2(dot(leaves, lamp.right), -dot(leaves, lamp.up)) / max(ahead, 1e-4);
         bool within = ahead > 0 && all(abs(at) < 1);
         a.light = within ? a.light * surfaceBands(textures[NonUniformResourceIndex(lamp.picture)]
             .SampleLevel(smooth, at * 0.5 + 0.5, 0).rgb) : Bands(0);
