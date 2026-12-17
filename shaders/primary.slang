@@ -293,7 +293,7 @@ struct Sight
                         // (its colours part where they go out unlike each other, the first time as evenly as can be
                         // from pixel to pixel; then the group that goes on may not get out there)
                         if (parts)
-                            back = parting.leave(m, was, s.normal, eta, spread,
+                            back = parting.leave(m, was, s.normal, eta, partsWide(spread),
                                 parting.bands == ALL_BANDS ? evenly() : -1, random, along, clear) == 2;
                     }
                     if (back)

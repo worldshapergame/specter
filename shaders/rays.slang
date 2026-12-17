@@ -607,6 +607,14 @@ float mediumIndex(Material m, uint band)
     return (m.flags & MATERIAL_SOLID) != 0 ? solidIndex(eta, band) : waterIndex(band);
 }
 
+// How wide a way from the eye is, in radians, where its colours part: as one shown pixel, or wider. How sharp textures
+// are made (`Frame.spread`, which may be 0) does not change what an eye can tell apart; and between faces that lie the
+// same way, the ways of the first and last wavelength differ only by what directions are kept to (packDirection)
+float partsWide(float spread)
+{
+    return max(spread, 2 * length(frame->eye.up) / max(float(frame->shown.y), 1));
+}
+
 // Which of the eight wavelengths a way carries, as they part where it goes out of a clear thing whose faces do not lie
 // the same way (a prism, cut glass, a ball of glass, waves): those from `lo` up to but not `hi` (`bands` is lo | hi << 4),
 // all going one way, that of the one at their middle. Inside such a thing, `face` is the normal of the face the way came
@@ -1568,7 +1576,8 @@ struct Way
                     // (its colours part where they go out unlike each other; then the group that goes on may not get
                     // out there)
                     if (parts && leaves)
-                        back = parting.leave(m, was, s.normal, eta, spread, -1, random, along, carried) == 2;
+                        back = parting.leave(m, was, s.normal, eta, partsWide(spread), -1, random, along, carried)
+                            == 2;
                     else if (parts)
                         parting.into(s.normal);
                 }
