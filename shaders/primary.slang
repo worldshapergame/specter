@@ -157,12 +157,13 @@ struct Sight
     }
 
     // Looks through so much of the water: what does not get through comes from its surface, as if it lay there. How much
-    // that is depends on the wavelength: pure water takes red far sooner than blue
+    // that is depends on the wavelength: pure water takes red far sooner than blue. (In a clear solid nothing comes
+    // instead: it has no glow)
     [mutating]
     void fade(float length)
     {
         Material* m = frame->materials + (medium - 1);
-        Bands through = keptOver(waterTakes(m.more, frame->unitsPerMeter), length);
+        Bands through = keptOver(mediumTakes(*m), length);
         Bands gone = Bands(1 - through.low, 1 - through.high);
         float3 within = m.glow;
         if (frame->view != VIEW_COLOR)
@@ -256,6 +257,7 @@ struct Sight
             float upright = max(dot(s.normal, -along), 0.002);
             if (face)
             {
+                float eta = mediumEta(m);
                 float3 at = from + along * hit.distance;
                 float3 was = along;
                 grown += hit.distance * spread;
@@ -265,7 +267,7 @@ struct Sight
                     // From within, the face gives back more the more aslant it is met, and beyond a cone round its
                     // normal all of it: by chance the ray is the one or the other, as much of the time as each is
                     float on;
-                    if (random.next() < dielectric(upright, 1 / WATER_ETA, on))
+                    if (random.next() < dielectric(upright, 1 / eta, on))
                     {
                         from = outOf(here.place, s.flat);
                         along = reflect(along, s.normal);
@@ -274,10 +276,10 @@ struct Sight
                     }
                     else
                     {
-                        bent(was, s.normal, 1 / WATER_ETA, along);
+                        bent(was, s.normal, 1 / eta, along);
                         turn.bend(was, along);
                         from = outOf(at, -s.flat);
-                        spread *= WATER_ETA;
+                        spread *= eta;
                         medium = 0;
                     }
                 }
@@ -293,10 +295,10 @@ struct Sight
                         here.gloss = 0;
                     }
                     // What gets in goes on bent towards the normal, and spreads less
-                    bent(was, s.normal, WATER_ETA, along);
+                    bent(was, s.normal, eta, along);
                     turn.bend(was, along);
                     from = outOf(at, -s.flat);
-                    spread /= WATER_ETA;
+                    spread /= eta;
                 }
                 nearest = 0;
                 plane = {};

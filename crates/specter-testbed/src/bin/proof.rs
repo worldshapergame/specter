@@ -17,6 +17,8 @@
 //!   red sooner than blue, as measured; and from under its surface the sky is seen only within a cone, beyond which the
 //!   surface gives back all (Snell's window), as exact Fresnel and the measured index say. An eye under water that sees
 //!   no surface of it knows from the first frame that it is in water.
+//! - Glass that closes round a solid, clear and grey, looked down through over a white light: what its faces give back and
+//!   let through by exact Fresnel, and what it takes on the way, as its gloss and colour say.
 
 use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
@@ -442,6 +444,37 @@ fn water(scene: &mut Scene, height: f32, half: f32, color: [f32; 3], deep: f32) 
         };
         sheet(scene, height, half, !leaving, (None, material));
     }
+}
+
+/// A closed box around `middle`, as wide as `half` each way and its faces turned out, each face with corners of its own as
+/// where a texture's seams part them: of glass whose texture is `color`, showing half of that over what is behind it.
+fn block(scene: &mut Scene, middle: [f32; 3], half: f32, color: [u8; 3]) {
+    let number = scene.meshes.len() as u32;
+    let (texture, mut material) = material(color, 255);
+    (material.base, material.glow) = (Some(scene.textures.len() as u32), Glow::None);
+    (material.blend, material.alpha, material.gloss) = (Blend::Alpha, 0.5, Gloss::GLASS);
+    let mut mesh = Mesh { name: "block".into(), ..Mesh::default() };
+    for (axis, side) in [(2, -1.0), (2, 1.0), (0, -1.0), (0, 1.0), (1, -1.0), (1, 1.0)] {
+        let base = mesh.vertices.len() as u32;
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let (mut position, mut normal) = (middle, [0.0; 3]);
+            position[axis] += side * half;
+            position[u] += a * half;
+            position[v] += b * half;
+            normal[axis] = side;
+            mesh.vertices.push(Vertex { position, normal, uv: [0.5; 2], second: 0.0 });
+        }
+        let turned: [u32; 6] = if side > 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+        mesh.indices.extend(turned.map(|corner| base + corner));
+    }
+    let material_number = scene.materials.len() as u32;
+    let indices = mesh.indices.len() as u32;
+    mesh.parts = vec![Part { material: material_number, first_index: 0, indices }];
+    scene.meshes.push(mesh);
+    scene.instances.push(Instance { mesh: number, transform: IN_PLACE, layer: Layer::World });
+    scene.textures.push(texture);
+    scene.materials.push(material);
 }
 
 /// A camera at `from` looking along `forward`, with `right` to its right.
@@ -926,6 +959,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 0.01,
             );
         }
+    }
+    // Looking straight down through a box of glass 20 cm high at what only shines, white: its faces give back and let through
+    // by exact Fresnel at the index its gloss says, light goes back and forth between them, and on the way the glass takes
+    // what the game's colour says gets through its mean thickness, or what window glass takes where that is more: glass
+    // that shows half of white, which is clear, and glass that shows half of black, which lets half through
+    for (color, lets, name) in [([255; 3], 1.0, "clear"), ([0; 3], 0.5, "grey")] {
+        let mut lit = room([255; 3], 255, 6);
+        let half = 4.0;
+        block(&mut lit, [0.0; 3], half, color);
+        let tangent = [16.0 / 90.0, 0.1];
+        let camera = facing([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0], tangent);
+        let found = mean(light(&mut renderer, &lit, camera)?.iter().copied());
+        let lets = spectral::surface([lets; 3]);
+        let chord = 4.0 * half / 3.0 / lit.units_per_meter;
+        let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
+        let takes =
+            |band: usize| (-lets[band].max(1e-4).ln() / chord).max(optics::WINDOW.takes[band]);
+        let glass = optics::Clear { n: [n; 8], takes: std::array::from_fn(takes) };
+        let (back, through) = glass.pane(1.0, 2.0 * half / lit.units_per_meter);
+        let right = spectral::color(&std::array::from_fn(|band| back[band] + through[band]));
+        say(
+            &format!("{name} glass 20 cm thick over white light, looked down through"),
+            found,
+            right,
+            0.01,
+        );
     }
 
     // Looking down from beside the lamp at the spot below it, which is 120 away

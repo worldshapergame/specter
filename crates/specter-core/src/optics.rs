@@ -3,7 +3,7 @@
 //! of them gives back (Fresnel). Nothing here is shaped to look nice; every number is a measurement, or follows from one.
 //! Air is taken to slow light not at all (it does by 3 parts in 10 000, which no eye sees).
 
-use crate::spectral::{Bands, brightness, color};
+use crate::spectral::{self, Bands, brightness, color};
 
 /// Something light goes through.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -158,6 +158,18 @@ pub fn dissolved(half: f32, units_per_meter: f32) -> f32 {
     let per = 1.0 / units_per_meter.max(1e-6);
     let left = brightness(color(&WATER.takes.map(|takes| (-takes * per * half).exp())));
     ((2.0 * left).max(1e-30).ln() / half).max(0.0)
+}
+
+/// What a clear solid takes of light of each wavelength over each unit of length, where what the game shows of it is
+/// `through` (as light) and a straight line crossing it goes `chord` units inside it on the whole: enough that that is
+/// what gets through so far, and never less than window glass takes, which is what it is taken to be where nothing says
+/// more.
+pub fn solid_takes(through: [f32; 3], chord: f32, units_per_meter: f32) -> Bands {
+    let kept = spectral::surface(through);
+    let per = 1.0 / units_per_meter.max(1e-6);
+    std::array::from_fn(|band| {
+        (-kept[band].max(1e-4).ln() / chord.max(1e-6)).max(WINDOW.takes[band] * per)
+    })
 }
 
 /// From how steep inside something light must leave it for none to be held back (as the angle from its face's normal):
@@ -632,5 +644,24 @@ mod tests {
             assert!(all >= was - 1e-6, "{straight}: {all} after {was}");
             was = all;
         }
+    }
+
+    #[test]
+    fn solids_take_what_their_colour_says_and_never_less_than_window_glass() {
+        // Clear glass is window glass; glass that lets half through 10 cm, at 40 units a metre, takes that where window
+        // glass would take less
+        let clear = solid_takes([1.0; 3], 4.0, 40.0);
+        let grey = solid_takes([0.5; 3], 4.0, 40.0);
+        let half = spectral::surface([0.5; 3]);
+        for band in 0..8 {
+            assert!((clear[band] - WINDOW.takes[band] / 40.0).abs() < 1e-7, "{band}");
+            let wanted = (-half[band].ln() / 4.0).max(WINDOW.takes[band] / 40.0);
+            assert!((grey[band] - wanted).abs() < 1e-6, "{band}");
+        }
+        assert!(
+            grey[3] > clear[3],
+            "half through 10 cm takes more of green than window glass does"
+        );
+        assert!(solid_takes([0.0; 3], 4.0, 40.0).iter().all(|takes| takes.is_finite()));
     }
 }

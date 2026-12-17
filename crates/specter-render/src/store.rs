@@ -16,11 +16,12 @@ use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::clues::{Clue, Clues, Shape};
 use specter_core::levels::Levels;
-use specter_core::optics;
 use specter_core::say;
 use specter_core::scene::{
     Blend, Gloss, Glow, Layer, Leans, Material, Polish, Says, Scene, Texture,
 };
+use specter_core::spectral::Bands;
+use specter_core::{glass, optics, solid};
 use std::collections::{HashMap, VecDeque};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -37,7 +38,7 @@ pub struct GpuMaterial {
     base2: i32,
     flags: u32,
     /// In what begins at this surface: how much more it takes of light over each unit of length than pure water does, of
-    /// every wavelength alike (`optics::dissolved`).
+    /// every wavelength alike (`optics::dissolved`). (Of a clear solid, see [`GpuMaterial::solid`])
     more: f32,
     /// What the two above have more where the texture's alpha is full. Of a medium, which has neither: the way into it, one
     /// long, where one way is it for all its triangles (a draw the capture found to be the face of one); else nothing,
@@ -226,6 +227,8 @@ mod flag {
     pub const MIRROR: u32 = 2048;
     pub const MEDIUM: u32 = 4096;
     pub const LEAVING: u32 = 8192;
+    /// And it is a clear solid, which holds what it takes of light elsewhere ([`GpuMaterial::solid`]).
+    pub const SOLID: u32 = 64;
     pub const FOUND: u32 = 16384;
     pub const DRIFTS: u32 = 32768;
     pub const SHAPE: u32 = 65536;
@@ -322,6 +325,47 @@ impl GpuMaterial {
             detailed: 0.0,
         }
     }
+}
+
+impl GpuMaterial {
+    /// The same, as the medium inside a solid of glass a part of a mesh closes round, which takes so much of light of each
+    /// wavelength over each unit of length (`optics::solid_takes`). Such a medium has no tint, cutout or light of its own
+    /// by alpha, nor more than pure water: those hold what it takes instead, the first four wavelengths in `tint` and
+    /// `cutout` and the last four in `glow_by_alpha` and `more` (shaders/rays.slang's mediumTakes).
+    fn solid(self, takes: Bands) -> Self {
+        GpuMaterial {
+            flags: self.flags & !flag::ALPHA | flag::MEDIUM | flag::SOLID,
+            tint: [takes[0], takes[1], takes[2]],
+            cutout: takes[3],
+            glow: [0.0; 3],
+            tint_by_alpha: [0.0; 3],
+            glow_by_alpha: [takes[4], takes[5], takes[6]],
+            more: takes[7],
+            ..self
+        }
+    }
+}
+
+/// Of a scene's material, glass that is the same all over: what gets through it, as light, as far as a line goes inside
+/// a thing of it on the whole. It is blended over what is behind it, gives back light as glass does (shows the same all
+/// over, `glass::all_over`) and gives none. What the game shows of it, it takes to be what is left of what is behind.
+fn clear_all_over(scene: &Scene, material: &Material) -> Option<[f32; 3]> {
+    let Material { blend, gloss, glow, .. } = *material;
+    let lets =
+        blend == Blend::Alpha && gloss.reflects > 0.0 && gloss.metal == 0.0 && glow == Glow::None;
+    if !lets || material.medium.is_some() || material.opening {
+        return None;
+    }
+    let texture = match material.base {
+        Some(number) => Some(scene.textures.get(number as usize)?),
+        None => None,
+    };
+    let seen = glass::all_over(texture, material.alpha)?;
+    let curve = texture.is_none_or(|texture| texture.color);
+    Some(std::array::from_fn(|i| {
+        let color = if curve { linear(seen.color[i]) } else { seen.color[i] };
+        1.0 - seen.alpha + seen.alpha * linear(material.tint[i]) * color
+    }))
 }
 
 fn flags(material: &Material) -> u32 {
@@ -423,6 +467,8 @@ pub struct Still {
     pub(crate) number: u64,
     textures: Vec<(u32, Image)>,
     materials: Vec<u32>,
+    /// Glass of a part that closes round a solid has a material of its own: which material it is of, and its number.
+    solids: Vec<(u32, u32)>,
     meshes: Vec<Geometry>,
     /// What each material wears on its two textures.
     maps: Vec<[Maps; 2]>,
@@ -610,6 +656,42 @@ impl Store {
         let number = made.as_ref().map(|(number, _)| *number);
         pictures.insert(picture.name.clone(), made);
         number
+    }
+
+    /// Which parts of a scene's meshes are solids of glass, each by its mesh's number and its own: those of glass that is
+    /// the same all over (`made` has each material of the scene as sent), that close round what they hold. Found once
+    /// for each mesh, as it is first sent, and kept with it as the material of those parts.
+    fn solids(&self, scene: &Scene, made: &[GpuMaterial]) -> Result<HashMap<(usize, usize), u32>> {
+        let started = std::time::Instant::now();
+        let clear: Vec<_> =
+            scene.materials.iter().map(|material| clear_all_over(scene, material)).collect();
+        let (mut solids, mut asked) = (HashMap::new(), 0);
+        for (number, mesh) in scene.meshes.iter().enumerate() {
+            let mut positions = None;
+            for (at, part) in mesh.parts.iter().enumerate() {
+                let Some(Some(through)) = clear.get(part.material as usize) else { continue };
+                let range = part.first_index as usize
+                    ..part.first_index.saturating_add(part.indices) as usize;
+                let Some(own) = mesh.indices.get(range) else { continue };
+                let positions = positions.get_or_insert_with(|| {
+                    mesh.vertices.iter().map(|vertex| vertex.position).collect::<Vec<_>>()
+                });
+                asked += 1;
+                let found = solid::of(positions, own);
+                let chord = found.chord();
+                if found.shape != solid::Shape::Solid || !(chord > 0.0 && chord.is_finite()) {
+                    continue;
+                }
+                let takes = optics::solid_takes(*through, chord, scene.units_per_meter);
+                let material = made[part.material as usize].solid(takes);
+                solids.insert((number, at), self.name_material(material)?);
+            }
+        }
+        if asked > 0 {
+            let took = started.elapsed();
+            say!("{} of {asked} parts of glass close round a solid ({took:.1?})", solids.len());
+        }
+        Ok(solids)
     }
 
     pub fn name_material(&self, material: GpuMaterial) -> Result<u32> {
@@ -821,6 +903,7 @@ impl Store {
             number: NUMBER.fetch_add(1, Relaxed),
             textures: Vec::new(),
             materials: Vec::new(),
+            solids: Vec::new(),
             meshes: Vec::new(),
             maps: Vec::new(),
             wants: VecDeque::new(),
@@ -858,6 +941,7 @@ impl Store {
             texture.and_then(|number| places.get(number as usize)).copied().unwrap_or(-1)
         };
         let maps = self.make_maps(scene, &places, &mut still)?;
+        let mut made = Vec::with_capacity(scene.materials.len());
         for (material, [maps, maps2]) in scene.materials.iter().zip(maps) {
             let (tint, none) = (material.tint.map(linear), [0.0; 3]);
             let (tint, glow, glow_by_alpha) = match (&material.medium, material.glow) {
@@ -869,7 +953,7 @@ impl Store {
             let more = material
                 .medium
                 .map_or(0.0, |medium| optics::dissolved(medium.half, scene.units_per_meter));
-            still.materials.push(self.name_material(GpuMaterial {
+            let made_one = GpuMaterial {
                 tint,
                 alpha: material.alpha,
                 glow,
@@ -892,11 +976,21 @@ impl Store {
                 detail: place(material.detail.map(|detail| detail.texture)),
                 often: material.detail.map_or(0.0, |detail| detail.often),
                 detailed: material.detail.map_or(0.0, |detail| detail.share),
-            })?);
+            };
+            made.push(made_one);
+            still.materials.push(self.name_material(made_one)?);
             still.maps.push([maps, maps2]);
         }
+        let solids = self.solids(scene, &made)?;
+        still.solids = (solids.iter())
+            .map(|(&(mesh, part), &number)| (scene.meshes[mesh].parts[part].material, number))
+            .collect();
         // (light goes into a medium and out of it again: its faces are met from both sides, and looked at where met)
-        let part_material = |number: u32| {
+        let part_material = |mesh: usize, part: usize| {
+            if let Some(&number) = solids.get(&(mesh, part)) {
+                return Some(PartMaterial { number, solid: false, two_sided: true });
+            }
+            let number = scene.meshes[mesh].parts[part].material;
             let gpu_number = *still.materials.get(number as usize)?;
             let material = &scene.materials[number as usize];
             Some(PartMaterial {
@@ -905,11 +999,13 @@ impl Store {
                 two_sided: material.two_sided || material.medium.is_some(),
             })
         };
-        for meshes in scene.meshes.chunks(256) {
+        for (chunk, meshes) in scene.meshes.chunks(256).enumerate() {
             still.meshes.extend(gpu.once(|work| {
-                let pending = meshes
-                    .iter()
-                    .map(|mesh| geometry::send(work, mesh, part_material))
+                let pending = (meshes.iter().enumerate())
+                    .map(|(at, mesh)| {
+                        let mesh_number = chunk * 256 + at;
+                        geometry::send(work, mesh, |part| part_material(mesh_number, part))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 geometry::build(work, pending)
             })?);
@@ -1296,10 +1392,13 @@ impl Still {
             let mut now = *wears;
             now[which] = maps;
             let before = std::mem::replace(wears, now);
-            let number = self.materials[material as usize];
-            match since {
-                Some(since) => store.wear(number, before, now, since)?,
-                None => store.wear(number, now, now, -1.0)?,
+            let own =
+                self.solids.iter().filter(|&&(of, _)| of == material).map(|&(_, number)| number);
+            for number in std::iter::once(self.materials[material as usize]).chain(own) {
+                match since {
+                    Some(since) => store.wear(number, before, now, since)?,
+                    None => store.wear(number, now, now, -1.0)?,
+                }
             }
         }
         let gone = |(number, _): &mut (u32, Image)| {
@@ -1325,6 +1424,7 @@ impl Still {
     pub(crate) fn retire(self, held: &mut Held) {
         held.textures.extend(self.textures.iter().map(|(number, _)| number));
         held.materials.extend(self.materials);
+        held.materials.extend(self.solids.into_iter().map(|(_, number)| number));
         self.meshes.into_iter().for_each(|mesh| mesh.retire(held));
         held.images.extend(self.textures.into_iter().map(|(_, image)| image));
         for (number, image) in self.coming.into_iter().flat_map(|answer| answer.images) {

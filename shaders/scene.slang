@@ -46,6 +46,9 @@ static const uint MATERIAL_CLAMPED_V = 1024;
 static const uint MATERIAL_MIRROR = 2048;
 static const uint MATERIAL_MEDIUM = 4096;       // clear itself; behind it begins what dims light, its glow the colour
 static const uint MATERIAL_LEAVING = 8192;      // and here that ends
+// The medium is a clear solid that the surface closes round, with no glow: what it takes of each wavelength over each
+// unit of length is in `tint`, `cutout`, `glowByAlpha` and `more` (rays.slang's mediumTakes, store.rs's GpuMaterial::solid)
+static const uint MATERIAL_SOLID = 64;
 static const uint MATERIAL_FOUND = 16384;       // where its own light falls is found otherwise than by rays that meet it
 static const uint MATERIAL_SHAPE = 65536;       // the texture's colours say nothing
 static const uint MATERIAL_DRIFTS = 32768;      // where it is turned straight to the eye, it is no light but takes it
@@ -76,7 +79,7 @@ struct Material
     int base2;
     uint flags;
     // In a medium: how much more it takes of light over each unit of length than pure water does, of every wavelength
-    // alike (optics.rs's dissolved)
+    // alike (optics.rs's dissolved). (In a clear solid, MATERIAL_SOLID, what it takes of the last wavelength)
     float more;
     // How much more of both there is where the texture's alpha is full. A medium has neither: there, the way into it, one
     // long, where that is one way for all its triangles (a draw the capture found to be the face of one, store.rs's

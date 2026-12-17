@@ -170,11 +170,11 @@ pub struct PartMaterial {
     pub two_sided: bool,
 }
 
-/// Sends a mesh's numbers to the card. `material` tells of a scene's material number.
+/// Sends a mesh's numbers to the card. `material` tells of each of its parts, by its number among them.
 pub fn send(
     work: &mut Work,
     mesh: &Mesh,
-    material: impl Fn(u32) -> Option<PartMaterial>,
+    material: impl Fn(usize) -> Option<PartMaterial>,
 ) -> Result<Pending> {
     let count = mesh.vertices.len() as u32;
     let inside = |part: &specter_core::scene::Part| {
@@ -182,8 +182,7 @@ pub fn send(
             part.first_index as usize..part.first_index.saturating_add(part.indices) as usize;
         mesh.indices.get(range).is_some_and(|all| all.iter().all(|index| *index < count))
     };
-    let materials: Option<Vec<PartMaterial>> =
-        mesh.parts.iter().map(|part| material(part.material)).collect();
+    let materials: Option<Vec<PartMaterial>> = (0..mesh.parts.len()).map(material).collect();
     let materials = match materials {
         Some(materials) if !materials.is_empty() && mesh.parts.iter().all(inside) => materials,
         _ => return Err(Error(format!("{}: a part outside the mesh", mesh.name))),

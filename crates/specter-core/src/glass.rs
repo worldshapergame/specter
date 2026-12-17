@@ -50,6 +50,91 @@ pub fn is(texture: Option<&Texture>, alpha: f32) -> bool {
     through >= 0.3 * alphas.len() as f32 && through >= 3.0 * holes
 }
 
+/// What a clear thing shows of itself where it shows the same all over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AllOver {
+    /// The mean of its texture's colours, on the curve they are kept on; white without a texture.
+    pub color: [f32; 3],
+    /// How much of what is behind it hides, on the whole.
+    pub alpha: f32,
+}
+
+/// Of glass (as [`is`] tells it) that shows what is behind it by as much as this texture's alpha lacks, and with `alpha`
+/// less than 1 by more: what it shows of itself, where at most a twentieth of it lets nothing through. Frames, paint and
+/// labels let nothing through, and are no part of the glass. `None` too where its colours cannot be read.
+pub fn all_over(texture: Option<&Texture>, alpha: f32) -> Option<AllOver> {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if !is(texture, alpha) {
+        return None;
+    }
+    let alphas = texture.and_then(alphas).filter(|alphas| !alphas.is_empty());
+    let alphas = alphas.unwrap_or_else(|| vec![255]);
+    let shown = |of: u8| f32::from(of) / 255.0 * alpha;
+    let none_through = alphas.iter().filter(|of| shown(**of) * 255.0 >= f32::from(ALL)).count();
+    if none_through as f32 > 0.05 * alphas.len() as f32 {
+        return None;
+    }
+    let hides = alphas.iter().map(|of| shown(*of)).sum::<f32>() / alphas.len() as f32;
+    let color = match texture {
+        Some(texture) => mean_color(texture)?,
+        None => [1.0; 3],
+    };
+    Some(AllOver { color, alpha: hides })
+}
+
+/// The mean of a texture's colours as they are kept, in its smallest level. Not of colours kept as halves of numbers.
+fn mean_color(texture: &Texture) -> Option<[f32; 3]> {
+    let at = texture.mips.len().checked_sub(1)?;
+    let level = &texture.mips[at];
+    let width = (texture.width >> at).max(1) as usize;
+    let height = (texture.height >> at).max(1) as usize;
+    let (mut sum, mut count) = ([0.0f64; 3], 0usize);
+    let mut add = |color: [f32; 3]| {
+        for (sum, part) in sum.iter_mut().zip(color) {
+            *sum += f64::from(part);
+        }
+        count += 1;
+    };
+    match texture.pixels {
+        Pixels::Rgba8 => {
+            for texel in level.as_chunks::<4>().0.iter().take(width * height) {
+                add([0, 1, 2].map(|i| f32::from(texel[i]) / 255.0));
+            }
+        }
+        Pixels::Bc1 | Pixels::Bc2 | Pixels::Bc3 => {
+            let size = if texture.pixels == Pixels::Bc1 { 8 } else { 16 };
+            let across = width.div_ceil(4);
+            for (number, block) in level.chunks_exact(size).enumerate() {
+                let colors = &block[size - 8..];
+                let ends = [0, 2].map(|i| u16::from_le_bytes([colors[i], colors[i + 1]]));
+                let [a, b] = ends.map(|end| {
+                    let part = |at: u16, bits: u16| f32::from(end >> at & bits) / f32::from(bits);
+                    [part(11, 31), part(5, 63), part(0, 31)]
+                });
+                // (four colours, but in Direct3D's first kind where the second end is the larger: three and a hole)
+                let four = size == 16 || ends[0] > ends[1];
+                let between =
+                    |by: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * by) };
+                let palette = if four {
+                    [a, b, between(1.0 / 3.0), between(2.0 / 3.0)]
+                } else {
+                    [a, b, between(0.5), a]
+                };
+                let bits = u32::from_le_bytes([colors[4], colors[5], colors[6], colors[7]]);
+                for place in 0..16 {
+                    let (x, y) = (number % across * 4 + place % 4, number / across * 4 + place / 4);
+                    let which = (bits >> (2 * place) & 3) as usize;
+                    if x < width && y < height && (four || which != 3) {
+                        add(palette[which]);
+                    }
+                }
+            }
+        }
+        Pixels::Rgba16F => return None,
+    }
+    (count > 0).then(|| sum.map(|sum| (sum / count as f64) as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +179,55 @@ mod tests {
         assert_eq!(read(&block)[..4], [60, 200, 88, 255]);
         let half = [[0x8f; 8], [0; 8]].concat();
         assert_eq!(alphas(&texture(Pixels::Bc2, half)).expect("alpha")[..2], [255, 136]);
+    }
+
+    #[test]
+    fn glass_all_over_and_glass_in_a_frame() {
+        // Even, faint and blue-grey: what is behind hides by a third
+        let pane = all_over(Some(&with(&[(85, 16)])), 1.0).expect("all over");
+        assert!((pane.alpha - 1.0 / 3.0).abs() < 1e-6);
+        assert_eq!(pane.color, [9.0 / 255.0; 3]);
+        // As weak again as the material says; and without a texture, white
+        assert!(
+            (all_over(Some(&with(&[(170, 16)])), 0.5).expect("weaker").alpha - 1.0 / 3.0).abs()
+                < 1e-6
+        );
+        assert_eq!(all_over(None, 0.25), Some(AllOver { color: [1.0; 3], alpha: 0.25 }));
+        // A pane in its frame is glass, but not all over; nor is what is not glass at all
+        assert_eq!(all_over(Some(&with(&[(90, 10), (255, 6)])), 1.0), None);
+        assert_eq!(all_over(Some(&with(&[(255, 16)])), 1.0), None);
+        assert_eq!(all_over(None, 1.0), None);
+    }
+
+    #[test]
+    fn mean_colours_in_blocks() {
+        // Pure red and pure blue at the ends, all places at the first third between: two thirds red, one third blue
+        let red: u16 = 31 << 11;
+        let blue: u16 = 31;
+        let colors = [red.to_le_bytes(), blue.to_le_bytes()].concat();
+        let block = [colors.clone(), vec![0b1010_1010; 4]].concat();
+        let color = mean_color(&texture(Pixels::Bc1, block.clone())).expect("colours");
+        assert!(
+            (color[0] - 2.0 / 3.0).abs() < 1e-6
+                && color[1] == 0.0
+                && (color[2] - 1.0 / 3.0).abs() < 1e-6
+        );
+        // The same after alpha of its own
+        let color =
+            mean_color(&texture(Pixels::Bc3, [vec![255; 8], block].concat())).expect("colours");
+        assert!((color[0] - 2.0 / 3.0).abs() < 1e-6);
+        // With the larger end second, three colours and a hole: holes are no colour
+        let three = [blue.to_le_bytes(), red.to_le_bytes()].concat();
+        let block = [three, vec![0b0000_0011, 0, 0, 0]].concat();
+        let color = mean_color(&texture(Pixels::Bc1, block)).expect("colours");
+        assert_eq!(color, [0.0, 0.0, 1.0]);
+        // Only the places that the smallest level has
+        let small = Texture {
+            width: 1,
+            height: 1,
+            ..texture(Pixels::Bc1, [colors, vec![0b10, 0xff, 0xff, 0xff]].concat())
+        };
+        let color = mean_color(&small).expect("colours");
+        assert!((color[0] - 2.0 / 3.0).abs() < 1e-6);
     }
 }

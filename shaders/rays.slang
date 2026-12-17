@@ -545,42 +545,59 @@ bool leavesMedium(uint flags, float3 inward, uint triangle, float3 flat, float3 
     return drawnSide == ((flags & MATERIAL_LEAVING) != 0);
 }
 
-// How a face of a medium gives back light: as much as water does, and as smooth as the game draws it where it draws it
-// mirroring at all.
+// How a face of a medium gives back light: as much as water does, or a clear solid by its own gloss, and as smooth as the
+// game draws it where it draws it mirroring at all.
 Gloss faceOfMedium(Material m, Surface s)
 {
     Gloss gloss = glossAt(m, s, 0);
     gloss.rough = gloss.reflects > 0 ? gloss.rough : 0;
-    gloss.reflects = WATER_BACK;
+    if ((m.flags & MATERIAL_SOLID) == 0)
+        gloss.reflects = WATER_BACK;
     gloss.metal = 0;
     return gloss;
 }
 
-// The water a shadow ray goes through: up to where it first goes out of it, and from where it last goes into it; and how
-// much more it takes than pure water does, below 0 where the ray met none. (Where it goes out and in again between the
-// two, that part is counted as if it were all water; such places are few)
+// How many times slower light is in a medium than in air: in water, or in a clear solid by as much as its faces give back
+// (as a pane's glass is, surface.slang's throughPane).
+float mediumEta(Material m)
+{
+    return (m.flags & MATERIAL_SOLID) != 0 ? indexOf(float(m.gloss >> 8 & 0xff) / 255) : WATER_ETA;
+}
+
+// What a medium takes of light of each wavelength over each unit of length. Water: what pure water takes, and what is
+// dissolved in it. A clear solid: as its material holds it, worked out once for all (store.rs's GpuMaterial::solid).
+Bands mediumTakes(Material m)
+{
+    if ((m.flags & MATERIAL_SOLID) == 0)
+        return waterTakes(m.more, frame->unitsPerMeter);
+    return Bands(float4(m.tint, m.cutout), float4(m.glowByAlpha, m.more));
+}
+
+// The water or clear solid a shadow ray goes through: up to where it first goes out of it, and from where it last goes
+// into it; and which it is, its material's number and 1, 0 where the ray met none. (Where it goes out and in again
+// between the two, that part is counted as if it were all in it; such places are few)
 struct Wet
 {
     float leaves;
     float enters;
-    float more;
+    uint medium;
 
     static Wet dry()
     {
-        Wet wet = { 1e30, -1, -1 };
+        Wet wet = { 1e30, -1, 0 };
         return wet;
     }
 
     // What gets through of it, to a place so far along the ray
     Bands kept(float distance)
     {
-        if (more < 0)
+        if (medium == 0)
             return Bands(1);
         bool goesOut = leaves < 1e30, goesIn = enters >= 0;
         // (in from outside, and out again; or out, and maybe in again further on)
         float length = goesIn && goesOut && enters < leaves ? leaves - enters
             : (goesOut ? leaves : 0) + (goesIn ? max(distance - enters, 0) : 0);
-        return keptOver(waterTakes(more, frame->unitsPerMeter), length);
+        return keptOver(mediumTakes(frame->materials[medium - 1]), length);
     }
 }
 
@@ -596,7 +613,8 @@ float lets(uint instance, uint part, uint triangle, bool front, float2 corner, f
 float lets(uint instance, uint part, uint triangle, bool front, float2 corner, float3x4 toWorld, float3 along,
     float distance, inout Wet wet)
 {
-    Material* m = frame->materials + materialOf(instance, part);
+    uint material = materialOf(instance, part);
+    Material* m = frame->materials + material;
     uint flags = m.flags;
     // (what is only there to shine does not stop light)
     if ((flags & (MATERIAL_ADD | MATERIAL_MEDIUM)) == MATERIAL_ADD)
@@ -625,7 +643,7 @@ float lets(uint instance, uint part, uint triangle, bool front, float2 corner, f
             wet.leaves = min(wet.leaves, distance);
         else
             wet.enters = max(wet.enters, distance);
-        wet.more = m.more;
+        wet.medium = material + 1;
     }
     else if (laid(along, distance, s.flat))
         return 1;
@@ -1167,7 +1185,7 @@ struct Way
             if (inWater != 0)
             {
                 Material* w = frame->materials + (inWater - 1);
-                Bands takes = waterTakes(w.more, frame->unitsPerMeter);
+                Bands takes = mediumTakes(*w);
                 float mean = takes.brightness();
                 if (stuck < 0)
                     stuck = since - log(max(1 - random.next(), 1e-7)) / mean;
@@ -1223,7 +1241,8 @@ struct Way
                 // nothing gets out: from within, by chance the face gives the ray back, as much of the time as it does
                 float on;
                 float upright = max(dot(s.normal, -along), 0.002);
-                if (leaves && random.next() < dielectric(upright, 1 / WATER_ETA, on))
+                float eta = mediumEta(m);
+                if (leaves && random.next() < dielectric(upright, 1 / eta, on))
                 {
                     from = outOf(here.place, s.flat);
                     along = reflect(along, s.normal);
@@ -1231,7 +1250,7 @@ struct Way
                 else
                 {
                     float3 was = along;
-                    bent(was, s.normal, leaves ? 1 / WATER_ETA : WATER_ETA, along);
+                    bent(was, s.normal, leaves ? 1 / eta : eta, along);
                     from = outOf(at, -s.flat);
                     if (leaves)
                         inWater = 0;

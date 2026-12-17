@@ -34,18 +34,28 @@ impl Found {
     }
 }
 
-/// What the triangles `indices` (three to each, counter-clockwise seen from outside) between `positions` are.
+/// What the triangles `indices` (three to each, counter-clockwise seen from outside) between `positions` are. Only the
+/// corners they use count, however many more there are (as a mesh holds the corners of all its parts): so how near is one
+/// place goes by the size of these triangles alone, and the time taken by their number.
 pub fn of(positions: &[[f32; 3]], indices: &[u32]) -> Found {
-    let (low, high) = positions.iter().fold(([f64::MAX; 3], [f64::MIN; 3]), |(low, high), at| {
-        (
-            std::array::from_fn(|i| low[i].min(at[i] as f64)),
-            std::array::from_fn(|i| high[i].max(at[i] as f64)),
-        )
-    });
+    let mut used: Vec<u32> =
+        indices.iter().copied().filter(|&index| (index as usize) < positions.len()).collect();
+    used.sort_unstable();
+    used.dedup();
+    let (low, high) = used.iter().map(|&index| positions[index as usize]).fold(
+        ([f64::MAX; 3], [f64::MIN; 3]),
+        |(low, high), at| {
+            (
+                std::array::from_fn(|i| low[i].min(at[i] as f64)),
+                std::array::from_fn(|i| high[i].max(at[i] as f64)),
+            )
+        },
+    );
     let across = (0..3).map(|i| (high[i] - low[i]).max(0.0).powi(2)).sum::<f64>().sqrt();
     let middle: [f64; 3] = std::array::from_fn(|i| 0.5 * (low[i] + high[i]));
     let near = (across * 1e-4).max(1e-9);
-    let one = weld(positions, near);
+    let welded = weld(positions, &used, near);
+    let one = |index: u32| used.binary_search(&index).map_or(index, |at| welded[at]);
     let at = |index: u32| -> [f64; 3] {
         let p = positions[index as usize];
         std::array::from_fn(|i| p[i] as f64 - middle[i])
@@ -56,8 +66,7 @@ pub fn of(positions: &[[f32; 3]], indices: &[u32]) -> Found {
         if triangle.iter().any(|&index| index as usize >= positions.len()) {
             continue;
         }
-        let corners =
-            [one[triangle[0] as usize], one[triangle[1] as usize], one[triangle[2] as usize]];
+        let corners = [one(triangle[0]), one(triangle[1]), one(triangle[2])];
         if corners[0] == corners[1] || corners[1] == corners[2] || corners[2] == corners[0] {
             continue;
         }
@@ -83,13 +92,14 @@ pub fn of(positions: &[[f32; 3]], indices: &[u32]) -> Found {
     Found { shape, volume: volume as f32, area: area as f32, open_edges }
 }
 
-/// For each corner, the first corner no further than `near` from it.
-fn weld(positions: &[[f32; 3]], near: f64) -> Vec<u32> {
+/// For each of the corners `used`, the first of them no further than `near` from it.
+fn weld(positions: &[[f32; 3]], used: &[u32], near: f64) -> Vec<u32> {
     let cell =
         |p: [f32; 3]| -> [i64; 3] { std::array::from_fn(|i| (p[i] as f64 / near).floor() as i64) };
     let mut cells: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
-    let mut one = Vec::with_capacity(positions.len());
-    for (index, &p) in positions.iter().enumerate() {
+    let mut one = Vec::with_capacity(used.len());
+    for &index in used {
+        let p = positions[index as usize];
         let home = cell(p);
         let mut found = None;
         'look: for x in -1..=1 {
@@ -110,8 +120,8 @@ fn weld(positions: &[[f32; 3]], near: f64) -> Vec<u32> {
             }
         }
         one.push(found.unwrap_or_else(|| {
-            cells.entry(home).or_default().push(index as u32);
-            index as u32
+            cells.entry(home).or_default().push(index);
+            index
         }));
     }
     one
@@ -182,6 +192,19 @@ mod tests {
             assert_eq!(found.shape, Shape::Solid);
             assert!((found.volume / size.powi(3) - 1.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn a_small_part_of_a_large_mesh_is_measured_alone() {
+        // a floor 20000 across holds a box 1 across: corners of the box are not one with each other
+        let mut positions =
+            vec![[-1e4, -1e4, 0.0], [1e4, -1e4, 0.0], [1e4, 1e4, 0.0], [-1e4, 1e4, 0.0]];
+        let (corners, indices) = cuboid([30.0, 40.0, 1.0], [31.0, 41.0, 2.0], true);
+        positions.extend(corners);
+        let indices: Vec<u32> = indices.iter().map(|index| index + 4).collect();
+        let found = of(&positions, &indices);
+        assert_eq!(found.shape, Shape::Solid);
+        assert!((found.volume - 1.0).abs() < 1e-4 && (found.area - 6.0).abs() < 1e-4);
     }
 
     #[test]
