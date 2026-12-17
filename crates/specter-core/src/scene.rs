@@ -156,6 +156,12 @@ pub enum Leans {
     Up,
     /// How much light comes from each of three sides, as Source has it: right, left and down, left and up.
     Sides,
+    /// As DirectX has it, but with its red kept in its alpha, and blue left to be worked out from red and green: so many
+    /// games keep it sharper in a texture made smaller.
+    RedInAlpha,
+    /// The same, with its red times its alpha for its red: one of the two may be full and the other say it, as a shader
+    /// takes it that reads either kind.
+    RedByAlpha,
 }
 
 /// A picture of how high a surface is in each place. All of it lies under the triangles.

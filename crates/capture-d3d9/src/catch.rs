@@ -18,7 +18,7 @@ use specter_core::say;
 use specter_core::scene::{Blend, Camera, Gloss, Layer, Leans, Transform};
 use specter_core::view;
 use specter_render::{
-    BASES, Captured, Drawn, FOLDED, Finish, Kept, Shape, Shown, TEXTURES, Through, Told,
+    BASES, Behind, Captured, Drawn, FOLDED, Finish, Kept, Shape, Shown, TEXTURES, Through, Told,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -457,6 +457,106 @@ fn through_wanted() -> bool {
     *WANTED.get_or_init(|| specter_settings::var("SPECTER_THROUGH").as_deref() == Some("1"))
 }
 
+/// Puts together what two shaders make of a surface with these constants. `traits` are kept by pixel shader and by what
+/// its constants are [alike](alike) in.
+fn looks(
+    (code, shader): (&Code, usize),
+    constants: &[[f32; 4]],
+    paints: &[Paint],
+    means: &[Option<[f32; 4]>],
+    traits: &mut HashMap<(usize, u64), Traits>,
+) -> Looks {
+    const MOST: usize = 1 << 14;
+    if traits.len() >= MOST {
+        traits.clear();
+    }
+    let rows = code.reads().iter().map(|at| constants.get(*at));
+    let alikes = rows.flat_map(|row| row.copied().unwrap_or_default()).map(alike);
+    let traits =
+        traits.entry((shader, hash(alikes))).or_insert_with(|| Traits::of(code, constants));
+    let found = look(code, constants, paints, means, traits);
+    let over = found.as_ref().and_then(|under| layer(code, constants, paints, means, under));
+    (found, over, traits.clone())
+}
+
+/// What is known of each part of the constants a pixel shader reads, for what it makes of a surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Piece {
+    /// Not yet let go of: it is taken as it is. So many tries changed nothing so far, the last in that second.
+    Tried(u8, u32),
+    /// Changed alone, it changed nothing in [`PASSES`] tries in other states of the rest, so it is taken only for what
+    /// it is [alike](alike) in. That may turn out to be wrong in yet other states, and then it is kept after all.
+    LetGo,
+    /// It changes what is made of the surface.
+    Kept,
+}
+
+/// So many tries, each at least a second after the one before, change nothing before a part is let go of: one alone
+/// cannot see parts that matter only together with others, or only in another state of them.
+const PASSES: u8 = 3;
+
+/// What is learned of the constants that two shaders are drawn with.
+struct Learned {
+    /// For each part of each constant the pixel shader reads, in the order it reads them.
+    parts: Vec<Piece>,
+    /// Those parts, and what the textures bound had on the whole, the last time a look was worked out; and that look.
+    last: (Vec<u32>, Vec<u32>, Looks),
+}
+
+/// How many parts of constants may be tried alone in a frame: each try is a look worked out once more.
+const TRIES: u32 = 64;
+
+/// How many looks found again may be worked out anew in a frame, to check them: each takes about as long as a whole
+/// frame of looks found again.
+const CHECKS: u32 = 2;
+
+/// What is counted where some of the looks that are found again are worked out anew as well, to see that the constants
+/// let go of change nothing: one in so many, and no more than [`CHECKS`] in a frame.
+struct Check {
+    every: u64,
+    /// How many may still be worked out anew in this frame.
+    left: u32,
+    /// The parts of constants each look was worked out with.
+    parts: HashMap<(usize, usize, u64), Vec<u32>>,
+    found: u64,
+    again: u64,
+    /// Those that came out otherwise, by pixel shader.
+    otherwise: HashMap<u64, u64>,
+    frames: u32,
+}
+
+impl Check {
+    /// One in 32 found again is worked out anew; with `SPECTER_LOOK_CHECK=1`, every one.
+    fn new() -> Self {
+        let all = std::env::var_os("SPECTER_LOOK_CHECK").is_some_and(|it| it == "1");
+        Check {
+            every: if all { 1 } else { 32 },
+            left: if all { u32::MAX } else { CHECKS },
+            parts: HashMap::new(),
+            found: 0,
+            again: 0,
+            otherwise: HashMap::new(),
+            frames: 0,
+        }
+    }
+}
+
+/// What two looks of a surface differ in, in short.
+fn unlike(then: &Looks, now: &Looks) -> String {
+    let short = |look: &Option<Look>| {
+        look.as_ref().map(|look| (look.texture, look.tint.plain, look.glow.plain, look.alpha))
+    };
+    if short(&then.0) != short(&now.0) {
+        format!("{:?} then, {:?} now", short(&then.0), short(&now.0))
+    } else if then.0 != now.0 {
+        format!("{:?} then, {:?} now", then.0, now.0)
+    } else if then.1 != now.1 {
+        format!("the one laid over: {:?} then, {:?} now", short(&then.1), short(&now.1))
+    } else {
+        format!("traits {:?} then, {:?} now", then.2, now.2)
+    }
+}
+
 /// What the game has set on its device, as far as it says what a draw is.
 pub struct Catcher {
     device: Com,
@@ -468,8 +568,23 @@ pub struct Catcher {
     shaders: HashMap<usize, Shader>,
     vertex_shader: usize,
     pixel_shader: usize,
-    /// What the two make of a texture, with the constants the second one reads as they are now.
+    /// What the two make of a texture, with the constants the second one reads as they are now: those let go of only by
+    /// what they are alike in.
     looks: HashMap<(usize, usize, u64), Looks>,
+    /// What is learned of the constants of each two, and how many more may be tried in this frame.
+    learned: HashMap<(usize, usize), Learned>,
+    tries: u32,
+    /// What is counted of looks found again and worked out anew.
+    check: Check,
+    /// Pixel shaders found to make clear surfaces, told once each.
+    composed: HashSet<usize>,
+    /// Pixel shaders found to be dyed by their vertices' colours, told once each.
+    dyed: HashSet<usize>,
+    /// Whole seconds since the start.
+    clock: (std::time::Instant, u32),
+    /// What is told of the light about once a second: since when, and of the draws caught since, how many and how many
+    /// glow, and the most any does.
+    light: (std::time::Instant, u32, u32, f32),
     /// What a pixel shader does with textures that are not seen, for constants that are alike.
     traits: HashMap<(usize, u64), Traits>,
     /// What the textures bound have on the whole.
@@ -658,6 +773,9 @@ fn standing(both: [[f32; 4]; 4], picture: [[f32; 4]; 4]) -> Option<[[f32; 4]; 3]
 /// For so many frames the card may go on using what is of no more use.
 const FRAMES_ON_THEIR_WAY: u32 = 8;
 
+/// Light under this share counts as black: a surface that gives back no more of it shows nothing of its own.
+const BLACK: f32 = 1e-4;
+
 /// The place everything has that is not moved.
 const UNMOVED: Transform = specter_core::scene::IN_PLACE;
 
@@ -671,6 +789,13 @@ impl Catcher {
             vertex_shader: 0,
             pixel_shader: 0,
             looks: HashMap::new(),
+            learned: HashMap::new(),
+            tries: TRIES,
+            light: (std::time::Instant::now(), 0, 0, 0.0),
+            check: Check::new(),
+            composed: HashSet::new(),
+            dyed: HashSet::new(),
+            clock: (std::time::Instant::now(), 0),
             levels: Levels {
                 found: game.map_or(Vec::new(), |game| game.levels.to_vec()),
                 ..Levels::default()
@@ -778,6 +903,8 @@ impl Catcher {
         const MOST: usize = 1 << 18;
         // An address may be given out again
         self.looks.retain(|(vertex, pixel, _), _| *vertex != shader && *pixel != shader);
+        self.learned.retain(|(vertex, pixel), _| *vertex != shader && *pixel != shader);
+        self.check.parts.retain(|(vertex, pixel, _), _| *vertex != shader && *pixel != shader);
         self.shown.retain(|(pixel, _), _| *pixel != shader);
         self.traits.retain(|(pixel, _), _| *pixel != shader);
         self.needs.retain(|(vertex, _), _| *vertex != shader);
@@ -1007,6 +1134,7 @@ impl Catcher {
 
     /// What the bound shaders make of a surface, if that can be told.
     fn look(&mut self, textures: &Textures) -> Looks {
+        const MOST: usize = 1 << 14;
         let Some(pixel) = self.shaders.get(&self.pixel_shader) else {
             return Looks::default();
         };
@@ -1017,24 +1145,71 @@ impl Catcher {
                 *mean = unsafe { self.means.of(*texture) };
             }
         }
-        let numbers = || {
-            let rows = pixel.code.reads().iter().map(|at| self.pixel_constants.get(*at));
-            rows.flat_map(|row| row.copied().unwrap_or_default())
-        };
+        let rows = pixel.code.reads().iter().map(|at| self.pixel_constants.get(*at));
+        let now: Vec<u32> =
+            rows.flat_map(|row| row.copied().unwrap_or_default()).map(f32::to_bits).collect();
         let mean = |at: &usize| means.get(*at).copied().flatten();
         let known = pixel.code.textures().iter().map(mean);
-        let known =
-            known.flat_map(|mean| mean.map_or([u32::MAX; 4], |mean| mean.map(f32::to_bits)));
-        let key = hash(numbers().map(|number| number.to_bits()).chain(known).map(u64::from));
-        let key = (self.vertex_shader, self.pixel_shader, key);
-        if let Some(look) = self.looks.get(&key) {
-            return look.clone();
+        let known: Vec<u32> = known
+            .flat_map(|mean| mean.map_or([u32::MAX; 4], |mean| mean.map(f32::to_bits)))
+            .collect();
+        let pair = (self.vertex_shader, self.pixel_shader);
+        let key = |learned: Option<&Learned>| {
+            let parts = learned.map_or(&[][..], |learned| &learned.parts[..]);
+            // (a part let go of counts only by what it is alike in, apart from every whole number)
+            let part = |(at, bits): (usize, &u32)| match parts.get(at) {
+                Some(Piece::LetGo) => 1 << 32 | alike(f32::from_bits(*bits)),
+                _ => u64::from(*bits),
+            };
+            let numbers = now.iter().enumerate().map(part);
+            (pair.0, pair.1, hash(numbers.chain(known.iter().copied().map(u64::from))))
+        };
+        let first = key(self.learned.get(&pair));
+        let paints = self.shaders.get(&self.vertex_shader).map_or(&[][..], |it| &it.paints);
+        let shader = (&pixel.code, self.pixel_shader);
+        // Some of the looks found again are worked out anew, to see that what was let go of changes nothing
+        let check = &mut self.check;
+        if let Some(found) = self.looks.get(&first) {
+            check.found += 1;
+            if !check.found.is_multiple_of(check.every) || check.left == 0 {
+                return found.clone();
+            }
+            check.left -= 1;
+            check.again += 1;
+            let constants = &self.pixel_constants[..];
+            let again = looks(shader, constants, paints, &means, &mut self.traits);
+            if again == *found {
+                return again;
+            }
+            // What was let go of and is not as it was when the look was worked out matters after all
+            let otherwise = check.otherwise.entry(pixel.number).or_default();
+            *otherwise += 1;
+            let then = check.parts.get(&first);
+            let differs = |at: &usize| then.and_then(|then| then.get(*at)) != now.get(*at);
+            let mut back = Vec::new();
+            if let Some(learned) = self.learned.get_mut(&pair) {
+                let let_go = |at: &usize| learned.parts[*at] == Piece::LetGo;
+                back = (0..now.len()).filter(let_go).filter(differs).collect();
+                for at in back.iter().copied() {
+                    learned.parts[at] = Piece::Kept;
+                }
+            }
+            if *otherwise <= 3 {
+                say!(
+                    "look check: pixel shader {} came out otherwise: {}; parts kept again: {back:?}",
+                    pixel.number,
+                    unlike(found, &again)
+                );
+            }
+            // and so may every other look of the two made with it
+            self.looks.retain(|(vertex, pixel, _), _| (*vertex, *pixel) != pair);
+            check.parts.retain(|(vertex, pixel, _), _| (*vertex, *pixel) != pair);
+            return again;
         }
-        const MOST: usize = 1 << 14;
         if self.looks.len() >= MOST {
             self.looks.clear();
+            check.parts.clear();
         }
-        let paints = self.shaders.get(&self.vertex_shader).map_or(&[][..], |it| &it.paints);
         let constants = &self.pixel_constants[..];
         if self.game.is_none() && !self.levels.asked.contains(&pixel.number) {
             let found =
@@ -1047,19 +1222,64 @@ impl Catcher {
                     self.pixel_constants[number][part] = 1.0;
                 }
                 self.looks.clear();
+                self.learned.clear();
+                check.parts.clear();
                 return self.look(textures);
             }
         }
-        if self.traits.len() >= MOST {
-            self.traits.clear();
+        let found = looks(shader, constants, paints, &means, &mut self.traits);
+        // Of the parts that are not as they were the last time, each not let go of nor kept yet is tried alone, as it
+        // was then, at most once a second: what that changes nothing of in so many tries is let go of
+        if self.learned.len() >= MOST {
+            self.learned.clear();
         }
-        let traits = (self.pixel_shader, hash(numbers().map(alike)));
-        let traits =
-            self.traits.entry(traits).or_insert_with(|| Traits::of(&pixel.code, constants));
-        let found = look(&pixel.code, constants, paints, &means, traits);
-        let over =
-            found.as_ref().and_then(|under| layer(&pixel.code, constants, paints, &means, under));
-        let found = (found, over, traits.clone());
+        let learned = self.learned.entry(pair).or_insert_with(|| Learned {
+            parts: vec![Piece::Tried(0, 0); now.len()],
+            last: (now.clone(), known.clone(), found.clone()),
+        });
+        let (last, last_known, last_found) = &learned.last;
+        let changed: Vec<usize> =
+            (0..now.len()).filter(|at| last.get(*at) != now.get(*at)).collect();
+        // Only parts let go of are not as they were, and what the textures have is: what comes out otherwise needs them,
+        // and every other look of the two made with them may be wrong
+        let let_go = |at: &usize| learned.parts.get(*at) == Some(&Piece::LetGo);
+        if *last_known == known
+            && found != *last_found
+            && !changed.is_empty()
+            && changed.iter().all(let_go)
+        {
+            for at in &changed {
+                learned.parts[*at] = Piece::Kept;
+            }
+            self.looks.retain(|(vertex, pixel, _), _| (*vertex, *pixel) != pair);
+            check.parts.retain(|(vertex, pixel, _), _| (*vertex, *pixel) != pair);
+        }
+        let mut probe = None;
+        let reads = pixel.code.reads();
+        let second = self.clock.1;
+        for at in changed {
+            let passes = match learned.parts.get(at) {
+                Some(Piece::Tried(passes, when)) if *passes == 0 || *when < second => *passes,
+                _ => continue,
+            };
+            if self.tries == 0 {
+                break;
+            }
+            self.tries -= 1;
+            let probe = probe.get_or_insert_with(|| self.pixel_constants.clone());
+            let Some(row) = reads.get(at / 4).and_then(|row| probe.get_mut(*row)) else { continue };
+            row[at % 4] = f32::from_bits(last[at]);
+            let other = looks(shader, &probe[..], paints, &means, &mut self.traits);
+            probe[reads[at / 4]][at % 4] = f32::from_bits(now[at]);
+            learned.parts[at] = match other == found {
+                true if passes + 1 >= PASSES => Piece::LetGo,
+                true => Piece::Tried(passes + 1, second),
+                false => Piece::Kept,
+            };
+        }
+        learned.last = (now.clone(), known.clone(), found.clone());
+        let key = key(Some(&*learned));
+        check.parts.insert(key, now);
         self.looks.insert(key, found.clone());
         found
     }
@@ -1131,6 +1351,19 @@ impl Catcher {
         self.means.next();
         self.cameras.next();
         self.suns.next();
+        self.clock.1 = self.clock.0.elapsed().as_secs() as u32;
+        // What lights the picture, to tell why it changes where it does
+        if self.light.0.elapsed().as_secs_f32() >= 1.0 {
+            let (_, draws, glowing, most) = self.light;
+            let (ways, agreed) = self.suns.told();
+            let sun = self.suns.sun().map(|[x, y, z]| format!("towards {x:.3} {y:.3} {z:.3}"));
+            say!(
+                "light: sun {}; last frame's shadows from {ways} ways, one agreed on for {agreed} frames; \
+                 {glowing} of {draws} draws caught glow, at most {most:.3}",
+                sun.as_deref().unwrap_or("not known")
+            );
+            self.light = (std::time::Instant::now(), 0, 0, 0.0);
+        }
         self.to_read = 1 << 16;
         let left = self.resting.next();
         if !left.is_empty() {
@@ -1296,7 +1529,7 @@ impl Catcher {
         // else would show Specter's own picture, which is not in the copy. Of that, clear matter is caught unless
         // `SPECTER_CLEAR=0`, and the face of a medium only with `SPECTER_THROUGH=1`. (Many only ask a copy how far away
         // things are there, to end softly before them: they show none of it)
-        let (mirror, through, bent_by) = self.light_through(textures);
+        let (mirror, mut through, bent_by) = self.light_through(textures);
         let shows_copy = (0..textures.bound.len())
             .any(|stage| textures.copied >> stage & 1 != 0 && self.shows(stage));
         let wanted_through = match (through.behind, through.medium()) {
@@ -1333,6 +1566,22 @@ impl Catcher {
             addresses.copied().unwrap_or_default().map(|address| matches!(address, CLAMP | BORDER))
         };
         let mut finish = self.finish(look.as_ref());
+        if let Some(dye) = finish.dye
+            && self.dyed.insert(self.pixel_shader)
+        {
+            say!(
+                "pixel shader {:x} is dyed by its vertices' colours: {:?} of {:?}",
+                self.pixel_shader,
+                dye,
+                finish.tint
+            );
+        }
+        self.light.1 += 1;
+        if finish.glows() {
+            self.light.2 += 1;
+            let most = (0..3).map(|i| finish.glow[i].max(finish.glow[i] + finish.glow_by_alpha[i]));
+            self.light.3 = most.fold(self.light.3, f32::max);
+        }
         finish.clamped = clamped(stage);
         finish.second = mix.map(|mix| mix.part as u8);
         let shines = look.as_ref().map_or(0.0, |look| look.mirrored);
@@ -1361,8 +1610,45 @@ impl Catcher {
                 finish.glows()
             );
         }
+        // What shows its surroundings by less than half is no metal but something dark and smooth, as wet ground or
+        // polished stone: it gives back what any such surface does, little where looked at straight, nearly all at
+        // grazing angles, and the game's mirrored picture says nothing of its own colour
+        let metal = shines >= 0.5;
         if only_mirrors {
-            finish.tint = [shines; 3];
+            finish.tint = if metal { [shines; 3] } else { [0.0; 3] };
+            (finish.glow, finish.glow_by_alpha, finish.tint_by_alpha) =
+                ([0.0; 3], [0.0; 3], [0.0; 3]);
+            wanted.textures[0] = std::ptr::null_mut();
+        }
+        // A blended surface whose own colour comes out black, but which reads where it is on the screen pictures the
+        // game drew in this frame (how far the world behind it is, what a mirrored camera sees), shows what lies behind
+        // it as the game blends it over that: it is clear matter, as water and glass are, and its black is none of it.
+        // (Where it shows a copy of the picture behind, that is found by what it reads already)
+        let composed = through.behind.is_none()
+            && matches!(blend, Blend::Alpha | Blend::Premultiplied)
+            && (0..3).all(|i| {
+                let most = |plain: [f32; 3], by: [f32; 3]| plain[i].max(plain[i] + by[i]);
+                most(finish.tint, finish.tint_by_alpha) < BLACK
+                    && most(finish.glow, finish.glow_by_alpha) < BLACK
+            })
+            && self.shaders.get(&self.pixel_shader).is_some_and(|shader| {
+                shader.readings.iter().any(|reading| {
+                    let texture = bound(Some(reading.sampler));
+                    let this_frame = textures.copied >> (reading.sampler & 31) & 1 != 0
+                        || textures.painting(texture).is_some();
+                    reading.on_screen && texture != 0 && this_frame
+                })
+            });
+        if composed {
+            if self.composed.insert(self.pixel_shader) {
+                say!(
+                    "pixel shader {:x} is clear: blended, black, and made of this frame's pictures",
+                    self.pixel_shader
+                );
+            }
+            through.behind = Some(Behind { bent: false, bend: None, taps: 1, spread: 0.0 });
+            // (all gets through it but what its face gives back)
+            finish.tint = [1.0; 3];
             (finish.glow, finish.glow_by_alpha, finish.tint_by_alpha) =
                 ([0.0; 3], [0.0; 3], [0.0; 3]);
             wanted.textures[0] = std::ptr::null_mut();
@@ -1374,9 +1660,7 @@ impl Catcher {
                     let texture = bound(Some(at));
                     (texture != 0 && !textures.painted.contains(&texture)).then_some(texture)
                 };
-                // (one that keeps its red in its alpha the renderer cannot read yet: as plain red, it would lean all
-                // that way)
-                let bumps = traits.bumps.filter(|_| !traits.bumps_by_alpha).and_then(still);
+                let bumps = traits.bumps.and_then(still);
                 let by = traits.mirrored_by.filter(|_| shines > 0.0).or(traits.lit_by);
                 let mask = by.and_then(|(at, says)| still(at).zip(Some(says)));
                 let powers = traits.powers.and_then(|(at, range)| still(at).zip(Some(range)));
@@ -1402,7 +1686,7 @@ impl Catcher {
                     gloss.rough = polished;
                 }
                 finish.told = Told {
-                    leans: bumps.map(|_| Leans::Down),
+                    leans: bumps.map(|_| traits.leans),
                     mask: mask.map(|(_, says)| says),
                     powers: powers.map(|(_, range)| range),
                     polished,
@@ -1419,7 +1703,11 @@ impl Catcher {
             _ => Gloss::default(),
         };
         if only_mirrors {
-            finish.gloss.metal = 1.0;
+            if metal {
+                finish.gloss.metal = 1.0;
+            } else {
+                finish.gloss = Gloss::GLASS;
+            }
         }
         // Clear matter gives back light as glass does, whether the game draws that or not
         if through.behind.is_some() && through.medium().is_none() {
@@ -1684,8 +1972,21 @@ impl Catcher {
             (plain, std::array::from_fn(|i| full[i] - plain[i]))
         };
         let (mut tint, mut tint_by_alpha) = both(look.tint);
+        // A dyed one has its colour where its vertices' red, green and blue are nothing, and where each of them is
+        // full: as light, each. Its tint is the most of those, and they are shares of that
+        let dyes = look.dye.map(|tints| tints.map(|tint| light(tint.map(|n| n.max(0.0)))));
+        // (where all of it is nothing, nothing was worked out)
+        let dyes = dyes.filter(|dyes| dyes.as_flattened().iter().any(|n| *n > 0.0));
+        if let Some(dyes) = dyes {
+            tint = std::array::from_fn(|i| dyes.iter().fold(0.0, |most, dye| dye[i].max(most)));
+        }
         // No surface gives back more light than it gets. What is beyond that is how the game writes down its light
         let most = (0..3).map(|i| tint[i].max(tint[i] + tint_by_alpha[i])).fold(1.0, f32::max);
+        let dye = dyes.map(|dyes| {
+            dyes.map(|dye| {
+                std::array::from_fn(|i| if tint[i] > 0.0 { dye[i] / tint[i] } else { 0.0 })
+            })
+        });
         (tint, tint_by_alpha) = (tint.map(|n| n / most), tint_by_alpha.map(|n| n / most));
         let (glow, glow_by_alpha) = both(look.glow);
         Finish {
@@ -1697,6 +1998,7 @@ impl Catcher {
             even,
             shape: look.shape,
             linear_paint: linear,
+            dye,
             ..Finish::default()
         }
     }
@@ -1722,6 +2024,29 @@ impl Catcher {
     /// Hands over what was caught since the last time; DXVK's own list has to go the same way.
     pub fn haul(&mut self) -> Haul {
         self.seen.0.clear();
+        self.tries = TRIES;
+        {
+            let check = &mut self.check;
+            check.left = if check.every == 1 { u32::MAX } else { CHECKS };
+            check.frames += 1;
+            if check.frames.is_multiple_of(1024) {
+                let otherwise: u64 = check.otherwise.values().sum();
+                let mut most: Vec<(u64, u64)> =
+                    check.otherwise.iter().map(|(s, n)| (*n, *s)).collect();
+                most.sort_unstable_by(|a, b| b.cmp(a));
+                most.truncate(8);
+                let parts = self.learned.values().flat_map(|learned| &learned.parts);
+                let let_go = parts.filter(|part| **part == Piece::LetGo).count();
+                say!(
+                    "look check: {} of {} found again worked out anew, {otherwise} of them came out otherwise, in {} \
+                     pixel shaders \
+                     (times, shader: {most:?}); {let_go} parts of constants let go of",
+                    check.again,
+                    check.found,
+                    check.otherwise.len()
+                );
+            }
+        }
         self.haul.folded_normals = self.game.is_some_and(|game| game.folded_normals);
         self.haul.renewed |= std::mem::take(&mut self.stale);
         self.haul.gone = self.resting.gone();

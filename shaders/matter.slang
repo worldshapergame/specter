@@ -73,6 +73,8 @@ static const uint STEP_GRAIN = 3;
 
 static const uint LEANS_UP = 1;
 static const uint LEANS_SIDES = 2;
+static const uint LEANS_RED_IN_ALPHA = 3;
+static const uint LEANS_RED_BY_ALPHA = 4;
 
 static const uint NO_COLORS = 0xffffffff;
 
@@ -277,6 +279,14 @@ Place look(uint2 at)
             normal = says.x * float3(sqrt(2.0 / 3), 0, sqrt(1.0 / 3))
                 + says.y * float3(-sqrt(1.0 / 6), sqrt(0.5), sqrt(1.0 / 3))
                 + says.z * float3(-sqrt(1.0 / 6), -sqrt(0.5), sqrt(1.0 / 3));
+        if (job.kind == LEANS_RED_IN_ALPHA || job.kind == LEANS_RED_BY_ALPHA)
+        {
+            // (its blue is what is left of a whole way once red and green have theirs)
+            float4 all = read(job.leans, at);
+            float red = job.kind == LEANS_RED_IN_ALPHA ? all.a : all.r * all.a;
+            normal.xy = float2(red, all.g) * 2 - 1;
+            normal.z = sqrt(saturate(1 - dot(normal.xy, normal.xy)));
+        }
         outwards = normal.z;
         normal.z = max(normal.z, 0.05);
         place.lean = normalize(normal).xy;

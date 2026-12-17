@@ -142,6 +142,9 @@ pub struct Finish {
     pub told: Told,
     /// What it says of light that goes through it.
     pub through: Through,
+    /// Its vertices' red, green and blue say how much of each of three dyes it has, not how bright it is: its colour
+    /// where they are nothing, then where each of them is full, as shares of `tint` (which is the most of those).
+    pub dye: Option<[[f32; 3]; 4]>,
 }
 
 /// What other textures than that with its colours say of a surface.
@@ -187,9 +190,10 @@ impl Finish {
     /// All of it in plain numbers, to tell whether two are the same.
     pub fn numbers(&self) -> impl Iterator<Item = u32> + use<> {
         let Finish { tint, glow, tint_by_alpha, glow_by_alpha, alpha, gloss, .. } = *self;
-        let colors = [tint, glow, tint_by_alpha, glow_by_alpha].into_iter().flatten();
+        let dye = self.dye.unwrap_or_default();
+        let colors = [tint, glow, tint_by_alpha, glow_by_alpha].into_iter().chain(dye).flatten();
         let [u, v] = self.clamped;
-        let yes = [self.even, self.shape, u, v, self.linear_paint, self.mirror];
+        let yes = [self.even, self.shape, u, v, self.linear_paint, self.mirror, self.dye.is_some()];
         let yes = yes.into_iter().fold(0, |all, one| all << 1 | u32::from(one));
         let yes = yes | self.second.map_or(0, |part| 1 + u32::from(part)) << 8;
         let rest = [alpha, gloss.reflects, gloss.rough, gloss.metal];
@@ -215,6 +219,7 @@ impl Default for Finish {
             gloss: Gloss::default(),
             told: Told::default(),
             through: Through::default(),
+            dye: None,
         }
     }
 }

@@ -2,7 +2,7 @@
 //! tint; what reaches the picture with nothing unknown on the way gives its own light; anything else it is multiplied
 //! with is light that falls on it, or a texture of another kind.
 
-use specter_core::scene::Says;
+use specter_core::scene::{Leans, Says};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -1128,6 +1128,9 @@ pub struct Look {
     covered: bool,
     /// How solid it is, as the shader gives it out, is its texture's alpha.
     own_alpha: bool,
+    /// Where the colours of its vertices (`paint`) say how much of each of three colours the shader blends, not how
+    /// bright it is, as a dye by a mask: its tint with none of them, and with all of red, green or blue alone.
+    pub dye: Option<[[f32; 3]; 4]>,
 }
 
 impl Look {
@@ -1165,6 +1168,8 @@ struct Given<'a> {
     known: Option<(usize, [f32; 4])>,
     /// What each texture has on the whole, by where it is bound, where that is known.
     means: &'a [Option<[f32; 4]>],
+    /// What the red, green and blue of the vertices' colours are taken to be; `None`: full, as they are most.
+    dye: Option<[f32; 3]>,
 }
 
 /// What a pixel shader is followed for.
@@ -1197,7 +1202,7 @@ impl<'a> Given<'a> {
         means: &'a [Option<[f32; 4]>],
     ) -> Self {
         let part = code.mix.map(|mix| (mix.by, mix.part, 0.0));
-        Given { constants, paints, part, others: None, known: None, means }
+        Given { constants, paints, part, others: None, known: None, means, dye: None }
     }
 }
 
@@ -1223,8 +1228,15 @@ fn mix(code: &Code) -> Option<Mix> {
         let seen = |texture: usize, at: f32| {
             // (another texture may say where it goes faster and where slower: in the middle, then)
             let (part, others) = (Some((by, part, at)), Some(0.5));
-            let given =
-                Given { constants: &SOME, paints: &[], part, others, known: None, means: &[] };
+            let given = Given {
+                constants: &SOME,
+                paints: &[],
+                part,
+                others,
+                known: None,
+                means: &[],
+                dye: None,
+            };
             shown(code, given, Some(texture)).filter(|look| look.shows())
         };
         let goes = |from: f32| {
@@ -1265,6 +1277,10 @@ pub fn look(
     let shaped = || bound.iter().find_map(|sampler| shape(code, given, *sampler));
     let mut found = textured.or_else(shaped).or_else(|| shown(code, given, None))?;
     found.mirrored = mirrored(code, constants, traits.mirrored_by);
+    // (worked out of the one chosen only: each dye is the shader run once more)
+    if found.paint.is_some() && found.texture.is_some() {
+        found.dye = dyes(code, given, found.texture, &found);
+    }
     Some(found)
 }
 
@@ -1305,10 +1321,10 @@ pub fn scales(
 /// [alike](alike).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Traits {
-    /// Where the one is bound that says which way the surface leans.
+    /// Where the one is bound that says which way the surface leans,
     pub bumps: Option<usize>,
-    /// Whether that keeps its red in its alpha.
-    pub bumps_by_alpha: bool,
+    /// and how it says that: where it keeps its red, as the shader reads it.
+    pub leans: Leans,
     /// What says where surroundings are mirrored in it.
     pub mirrored_by: Option<(usize, Says)>,
     /// And where there are highlights of lamps.
@@ -1344,8 +1360,8 @@ impl Traits {
             return found;
         }
         let given = Given::new(code, constants, &[], &[]);
-        if let Some((at, by_alpha)) = bumps(code, constants) {
-            (found.bumps, found.bumps_by_alpha) = (Some(at), by_alpha);
+        if let Some((at, leans)) = bumps(code, constants) {
+            (found.bumps, found.leans) = (Some(at), leans);
         }
         let mut flat = code.flat.clone();
         flat.sort_unstable();
@@ -1413,25 +1429,29 @@ fn says_where(
 }
 
 /// Finds a texture that says which way the surface leans: its red and green go from -1 to 1 in place of from 0 to 1, and
-/// then are turned into a way in the world, or are put together with one. And whether its red is in its alpha.
-fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<(usize, bool)> {
+/// then are turned into a way in the world, or are put together with one. And where it keeps its red.
+fn bumps(code: &Code, constants: &[[f32; 4]]) -> Option<(usize, Leans)> {
     leaning(code, constants, None)
 }
 
 /// The same of a surface that moves where it reads the picture behind it by such a texture, among those of `movers`
-/// (a bit for each sampler): what is seen through it bends by how it leans, though that is turned into no way.
+/// (a bit for each sampler): what is seen through it bends by how it leans, though that is turned into no way. And
+/// whether its red is in its alpha.
 pub fn bends_by(code: &Code, constants: &[[f32; 4]], movers: u32) -> Option<(usize, bool)> {
-    leaning(code, constants, Some(movers))
+    let found = leaning(code, constants, Some(movers));
+    found.map(|(at, leans)| (at, matches!(leans, Leans::RedInAlpha | Leans::RedByAlpha)))
 }
 
-fn leaning(code: &Code, constants: &[[f32; 4]], movers: Option<u32>) -> Option<(usize, bool)> {
+fn leaning(code: &Code, constants: &[[f32; 4]], movers: Option<u32>) -> Option<(usize, Leans)> {
     /// So many times a part of a texture, and so much more.
     type Line = Option<(usize, usize, f32, f32)>;
+    /// In place of a part: its red times its alpha.
+    const RED_BY_ALPHA: usize = 4;
     let mut lines: HashMap<(u32, usize), [Line; 4]> = HashMap::new();
     // Where there is something in a register of a texture that was taken to -1 to 1
     let mut held: HashMap<(u32, usize), [Option<usize>; 4]> = HashMap::new();
     let mut whole: HashMap<usize, [bool; 2]> = HashMap::new();
-    let mut by_alpha = HashSet::new();
+    let mut by_alpha = HashMap::new();
     let mut turned = HashSet::new();
     // Those read where the vertices say, as they say
     let mut laid = HashSet::new();
@@ -1466,13 +1486,13 @@ fn leaning(code: &Code, constants: &[[f32; 4]], movers: Option<u32>) -> Option<(
             let (a, b) = (step.sources.first()?, step.sources.get(1)?);
             let other = || times(line(b, i), constant(a, i)?);
             // (one may keep its red in its alpha and leave the red full, or the other way round: its red times its
-            // alpha is the red either way, and counts as its alpha)
+            // alpha is the red either way)
             let red = || match (line(a, i)?, line(b, i)?) {
                 ((at, 0, x, 0.0), (other, ALPHA, y, 0.0))
                 | ((at, ALPHA, x, 0.0), (other, 0, y, 0.0))
                     if at == other =>
                 {
-                    Some((at, ALPHA, x * y, 0.0))
+                    Some((at, RED_BY_ALPHA, x * y, 0.0))
                 }
                 _ => None,
             };
@@ -1515,10 +1535,12 @@ fn leaning(code: &Code, constants: &[[f32; 4]], movers: Option<u32>) -> Option<(
                 if step.mask[i] && by != 0.0 && (more / by + 0.5).abs() < 0.02 =>
             {
                 // (an alpha that is taken so is the red, kept there)
-                if part == ALPHA {
-                    by_alpha.insert(at);
-                }
-                let part = if part == ALPHA { 0 } else { part };
+                match part {
+                    ALPHA => by_alpha.insert(at, Leans::RedInAlpha),
+                    RED_BY_ALPHA => by_alpha.insert(at, Leans::RedByAlpha),
+                    _ => None,
+                };
+                let part = if matches!(part, ALPHA | RED_BY_ALPHA) { 0 } else { part };
                 if let Some(known) = whole.entry(at).or_default().get_mut(part) {
                     *known = true;
                 }
@@ -1543,7 +1565,7 @@ fn leaning(code: &Code, constants: &[[f32; 4]], movers: Option<u32>) -> Option<(
     let on_it = code.laid();
     let found = found.map(|(at, _)| at).filter(|at| on_it.contains(at));
     let at = found.min_by_key(|at| (!laid.contains(at), *at))?;
-    Some((at, by_alpha.contains(&at)))
+    Some((at, by_alpha.get(&at).copied().unwrap_or_default()))
 }
 
 /// How much of a picture of what is around a shader adds to what it shows, where that is most. `by` says where it is.
@@ -1610,13 +1632,14 @@ fn shape(code: &Code, given: Given, texture: usize) -> Option<Look> {
         shape: true,
         covered: false,
         own_alpha: true,
+        dye: None,
     })
 }
 
 /// What a shader gives out, as far as it can be told.
 fn run(
     code: &Code,
-    Given { constants, paints, part, others, known, means }: Given,
+    Given { constants, paints, part, others, known, means, dye }: Given,
     followed: Followed,
 ) -> Option<Ran> {
     let mut powers = Vec::new();
@@ -1654,7 +1677,7 @@ fn run(
                     match (told, at.filter(has)) {
                         (Some((.., told)), _) => Value::known(told),
                         (None, Some(at)) => Value {
-                            known: Some(1.0),
+                            known: Some(if i < 3 { dye.map_or(1.0, |dye| dye[i]) } else { 1.0 }),
                             paints: Value::paint(at, i == 3),
                             ..Value::default()
                         },
@@ -1834,6 +1857,7 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
         shape: false,
         covered: false,
         own_alpha: texture.is_some() && matches!(out[3].part, Some((ALPHA, _))),
+        dye: None,
     };
     // A texture whose every colour it multiplies with nothing, and whose alpha says where the surface is, makes it
     // black there, whatever light or fog is added after
@@ -1869,6 +1893,9 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
                 seen = true;
                 look.glow.plain[i] = known.max(0.0);
             }
+            // (with a dye that leaves a colour out, the texture's is nothing there)
+            (Some(_), Value { known: Some(known), .. })
+                if given.dye.is_some() && known.abs() <= LEAST => {}
             (Some(_), _) => return None,
             (None, _) => return None,
         }
@@ -1883,6 +1910,29 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
     let own = look.paint.filter(|_| !told);
     look.paint_alpha = first(paints, out[3].paints, true).or(first(paints, colors, true)).or(own);
     Some(look)
+}
+
+/// Of a surface whose vertices' colours its shader reads: its tint with none of their red, green and blue, and with all
+/// of each alone, where they do more than make it as bright as they say (as a mask that picks the colours of a dye
+/// does). The tint in between is then about what they blend from those (exactly where the shader blends straight).
+fn dyes(code: &Code, given: Given, texture: Option<usize>, white: &Look) -> Option<[[f32; 3]; 4]> {
+    let tint = |dye: [f32; 3]| {
+        shown(code, Given { dye: Some(dye), ..given }, texture).map(|look| look.tint.plain)
+    };
+    // With none of them there may be nothing to see; where one alone cannot be worked out, neither can the dyes
+    let (Some(red), Some(green), Some(blue)) =
+        (tint([1.0, 0.0, 0.0]), tint([0.0, 1.0, 0.0]), tint([0.0, 0.0, 1.0]))
+    else {
+        return None;
+    };
+    let tints = [tint([0.0; 3]).unwrap_or_default(), red, green, blue];
+    // (as bright as each says, from nothing: no dye)
+    let full = white.tint.plain;
+    let only = |at: usize, i: usize| if at == i + 1 { full[i] } else { 0.0 };
+    let near = |a: f32, b: f32| (a - b).abs() <= LEAST.max(0.01 * b.abs());
+    let plain =
+        tints.iter().enumerate().all(|(at, tint)| (0..3).all(|i| near(tint[i], only(at, i))));
+    (!plain).then_some(tints)
 }
 
 #[cfg(test)]
@@ -2189,7 +2239,7 @@ pub(crate) mod tests {
         let constants = [[0.0; 4]; 11];
         let with = shader(PIXEL, &[&start[..], &bumps[..], &rest[..]].concat());
         let traits = Traits::of(&with, &constants);
-        assert_eq!((traits.bumps, traits.bumps_by_alpha), (Some(2), true));
+        assert_eq!((traits.bumps, traits.leans), (Some(2), Leans::RedByAlpha));
         // The noise alone is no bumps of the surface's
         let without = shader(PIXEL, &[&start[..], &rest[..]].concat());
         assert_eq!(Traits::of(&without, &constants).bumps, None);
@@ -2230,6 +2280,42 @@ pub(crate) mod tests {
         assert_eq!(Traits::of(&code, &constants).bumps, None);
         assert_eq!(bends_by(&code, &constants, 1 << 2), Some((2, false)));
         assert_eq!(bends_by(&code, &constants, 1 << 1), None);
+    }
+
+    /// Bumps keep their red where the shader reads it: in their red, in their alpha, or in the two times each other.
+    #[test]
+    fn bumps_keep_their_red_where_the_shader_reads_it() {
+        use register::*;
+        let [declare, sample] = texture();
+        let sampler = step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, 2, ALL)]);
+        let parts = [-0.5_f32, 2.0, 1.0, 0.0].map(f32::to_bits);
+        let own = step(op::DEF, &[&[to(CONSTANT, 9, ALL)], &parts[..]].concat());
+        let r = |n: u32| from(TEMPORARY, n, PLAIN);
+        let (x, z) = (0x00, 0xaa);
+        let read = step(
+            op::TEX,
+            &[to(TEMPORARY, 2, ALL), from(ADDRESS, 0, PLAIN), from(SAMPLER, 2, PLAIN)],
+        );
+        let lean = [
+            // From 0 and 1 to -1 and 1, and what is left of a whole way for the third
+            step(op::ADD, &[to(TEMPORARY, 3, 3), r(2), from(CONSTANT, 9, x)]),
+            step(op::ADD, &[to(TEMPORARY, 3, 3), r(3), r(3)]),
+            step(op::DP2ADD, &[to(TEMPORARY, 4, 1), r(3), r(3) | 1 << 24, from(CONSTANT, 9, z)]),
+            step(op::MUL, &[to(TEMPORARY, 0, ALL), r(0), from(TEMPORARY, 4, x)]),
+            step(op::MOV, &[to(PIXEL_OUT, 0, ALL), r(0)]),
+        ];
+        let start = [declare, sampler, own, sample, read];
+        let traits = |red: &[Vec<u32>]| {
+            let code = shader(PIXEL, &[&start[..], red, &lean[..]].concat());
+            let traits = Traits::of(&code, &[[0.0; 4]; 10]);
+            (traits.bumps, traits.leans)
+        };
+        assert_eq!(traits(&[]), (Some(2), Leans::Down));
+        let alpha = step(op::MOV, &[to(TEMPORARY, 2, 1), from(TEMPORARY, 2, W)]);
+        assert_eq!(traits(&[alpha]), (Some(2), Leans::RedInAlpha));
+        let both =
+            step(op::MUL, &[to(TEMPORARY, 2, 1), from(TEMPORARY, 2, W), from(TEMPORARY, 2, x)]);
+        assert_eq!(traits(&[both]), (Some(2), Leans::RedByAlpha));
     }
 
     /// A texture's colours under light, and light of another kind where its alpha says, added to them: the surface is
@@ -2399,7 +2485,7 @@ pub(crate) mod tests {
         let with = |power: f32| [[0.0; 4], [power, 0.0, 0.0, 0.0], [0.3, 0.2, 0.1, 0.0]];
         let mut right = Traits {
             bumps: Some(1),
-            bumps_by_alpha: false,
+            leans: Leans::Down,
             mirrored_by: Some((1, Says::Alpha)),
             lit_by: Some((0, Says::Alpha)),
             powers: None,

@@ -23,6 +23,7 @@ static const uint MOVED_LINEAR = 4;  // and are light, not on the screen's curve
 static const uint MOVED_TWO_SIDED = 8; // its triangles are written twice, once each way round
 static const uint MOVED_PAINTED_ALPHA = 16; // its vertices' alpha counts
 static const uint MOVED_SECOND = 32; // how much of its second texture shows is in there
+static const uint MOVED_DYED = 64; // its vertices' colours say how much of each of three dyes it has
 static const uint MOVED_SECOND_AT = 8; // and these bits of the flags say from which bit on
 
 struct Moved
@@ -51,6 +52,9 @@ struct Moved
     uint flags;
     uint spare;
     uint* size; // how large it is: as in Instance
+    // Of one that is dyed, as shares of its tint: its colour where its vertices' red, green and blue are nothing, then
+    // where each of them is full
+    float dye[12];
 };
 
 [[vk::push_constant]] ConstantBuffer<Moved*> moved;
@@ -62,10 +66,19 @@ float3 placeOf(uint vertex)
     return moved->eye + at.x * moved->right + at.y * moved->up + at.w * moved->forward;
 }
 
+uint curveOf(float x)
+{
+    return uint(saturate(x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1 / 2.4) - 0.055) * 255 + 0.5);
+}
+
 uint toCurve(uint c)
 {
-    float x = c / 255.0;
-    return uint(saturate(x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1 / 2.4) - 0.055) * 255 + 0.5);
+    return curveOf(c / 255.0);
+}
+
+float3 dyeOf(uint which)
+{
+    return float3(moved->dye[3 * which], moved->dye[3 * which + 1], moved->dye[3 * which + 2]);
 }
 
 uint load(uint64_t address)

@@ -141,6 +141,11 @@ impl Drawn {
         // Clockwise in the picture is counter-clockwise in a left-handed world's numbers
         let flipped = self.clockwise.unwrap_or(true) != left_handed(&self.camera);
         let plain = FLOATS.contains(&captured.position_type) && captured.normals != 0;
+        // (clear matter and the face of a medium are not dyed: their colours are what gets through)
+        let dye = self
+            .finish
+            .dye
+            .filter(|_| captured.painted & 1 != 0 && self.finish.through.behind.is_none());
         let mut flags = 0;
         for (on, bit) in [
             (flipped, FLIPPED),
@@ -148,6 +153,7 @@ impl Drawn {
             (captured.painted & 2 != 0 && self.finish.second.is_none(), PAINTED_ALPHA),
             (self.finish.linear_paint, LINEAR),
             (self.two_sided(), TWO_SIDED),
+            (dye.is_some(), DYED),
         ] {
             if on {
                 flags |= bit;
@@ -181,6 +187,7 @@ impl Drawn {
             flags,
             spare: 0,
             size: to.size,
+            dye: dye.map_or([0.0; 12], bytemuck::cast),
         }
     }
 }
@@ -289,6 +296,8 @@ pub struct Moved {
     spare: u32,
     /// Where how large it is gets added up.
     size: u64,
+    /// Of one that is dyed: its colour where its vertices' red, green and blue are nothing, then where each is full.
+    dye: [f32; 12],
 }
 
 /// For `Glare::how`: each of its triangles is followed by its turned copy (`GLARE_TWICE`).
@@ -343,6 +352,8 @@ const LINEAR: u32 = 4;
 const TWO_SIDED: u32 = 8;
 /// Its vertices' alpha counts.
 const PAINTED_ALPHA: u32 = 16;
+/// Its vertices' red, green and blue say how much of each of three dyes it has: `Moved::dye`.
+const DYED: u32 = 64;
 /// How much of its second texture shows is in what was captured as their alpha, from the bit on that is in the flags too,
 /// as a number after so many bits.
 const SECOND: u32 = 32;
@@ -733,7 +744,7 @@ mod tests {
     #[test]
     fn layouts() {
         assert_eq!(size_of::<Captured>(), 216);
-        assert_eq!(size_of::<Moved>(), 152);
+        assert_eq!(size_of::<Moved>(), 200);
         assert_eq!(size_of::<Glare>(), 40);
     }
 

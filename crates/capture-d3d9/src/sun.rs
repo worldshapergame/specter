@@ -44,6 +44,8 @@ pub struct Suns {
     worlds: HashMap<Thing, ([[f32; 4]; 3], u64, bool)>,
     /// Frames so far.
     frames: u64,
+    /// How many ways the last frame's shadows came to.
+    last: usize,
 }
 
 impl Suns {
@@ -88,6 +90,7 @@ impl Suns {
         // Its parts all come to one way; where shadows without perspective come to two, one is something else, and
         // which cannot be told. (A few things drawn many times over may be taken as where another of them was.)
         let mut ways = std::mem::take(&mut self.frame);
+        self.last = ways.len();
         ways.sort_by_key(|(_, draws)| std::cmp::Reverse(*draws));
         let this = match ways[..] {
             // Nothing drawn from any sun's side tells nothing: many draw their shadows anew only every so often, or
@@ -123,6 +126,11 @@ impl Suns {
     /// The way to the sun, once many frames agree on it; the last one they did after that.
     pub fn sun(&self) -> Option<[f32; 3]> {
         self.sun
+    }
+
+    /// How many ways the last frame's shadows came to, and for how many frames in a row one way was agreed on.
+    pub fn told(&self) -> (usize, u32) {
+        (self.last, self.agreed.map_or(0, |(_, frames)| frames))
     }
 }
 
