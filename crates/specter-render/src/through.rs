@@ -21,6 +21,10 @@ pub struct Through {
     pub fog_copy: Option<Fog>,
     /// And the surface itself: the air's.
     pub fog_eye: Option<Fog>,
+    /// Over what lies behind it, it shows a colour of its own by how deep that lies there, as its shader works that out
+    /// from the game's picture of how far things are: what fills it beyond its face (as water does), as light where
+    /// nothing gets through, and how deep half of what is behind is still seen, in the world's units.
+    pub fades: Option<([f32; 3], f32)>,
 }
 
 /// How a surface shows what lies behind it.
@@ -100,7 +104,21 @@ impl Through {
     /// a mirrored camera in its plane, and has the copy cut where it is; where fog is on one side only, or on one far
     /// more thickly than on the other. The medium is on that side, and its fog is what is dissolved in it: beyond the
     /// surface where the copy was drawn with it, before it where the surface itself was (the eye is in it).
+    ///
+    /// Or one that fades what is behind it by how deep that lies ([`Through::fades`]) where nothing else says which
+    /// side it is on: on the far side of the face the game draws, as from outside it. (Where the eye is in the medium,
+    /// a game draws that face otherwise)
     pub fn medium(&self) -> Option<Medium> {
+        self.behind?;
+        self.mirrored_medium().or_else(|| {
+            let (color, half) = self.fades?;
+            // (no way into it: its triangles' sides say it)
+            (half.is_finite() && half > 0.0).then_some(Medium { inward: [0.0; 3], color, half })
+        })
+    }
+
+    /// As [`Through::medium`] says, by the picture the game drew with a mirrored camera.
+    fn mirrored_medium(&self) -> Option<Medium> {
         let (_, face, kept) = (self.behind?, self.face?, self.kept_copy?);
         let [x, y, z, _] = kept;
         let size = (x * x + y * y + z * z).sqrt();
@@ -125,7 +143,8 @@ impl Through {
 
     /// All of it in plain numbers, to tell whether two are the same.
     pub fn numbers(&self) -> impl Iterator<Item = u32> + use<> {
-        let Through { behind, face, kept_mirrored, kept_copy, ramp, fog_copy, fog_eye } = *self;
+        let Through { behind, face, kept_mirrored, kept_copy, ramp, fog_copy, fog_eye, fades } =
+            *self;
         let behind = behind.map_or([0; 4], |Behind { bent, bend, taps, spread }| {
             let bend = bend.map_or(u32::MAX, f32::to_bits);
             [1 | u32::from(bent) << 1 | u32::from(taps) << 8, bend, spread.to_bits(), 0]
@@ -144,7 +163,11 @@ impl Through {
             None => vec![0],
         };
         let planes = [face, kept_mirrored, kept_copy].into_iter().flat_map(plane);
-        behind.into_iter().chain(planes).chain(ramp).chain(fog(fog_copy)).chain(fog(fog_eye))
+        let fades = fades.map_or(vec![0], |(color, half)| {
+            [1].into_iter().chain(color.into_iter().chain([half]).map(f32::to_bits)).collect()
+        });
+        let fogs = fog(fog_copy).into_iter().chain(fog(fog_eye));
+        behind.into_iter().chain(planes).chain(ramp).chain(fogs).chain(fades)
     }
 }
 
@@ -175,6 +198,7 @@ mod tests {
                 fog_eye: Some(Fog { mode: 3, end: 100.0, ..Fog::default() }),
                 ..Through::default()
             },
+            Through { fades: Some(([0.1; 3], 2.0)), ..Through::default() },
         ];
         let all: Vec<_> = some.iter().map(|through| numbers(*through)).collect();
         for (i, a) in all.iter().enumerate() {
@@ -244,5 +268,27 @@ mod tests {
         ] {
             assert_eq!(not.medium(), None, "{not:?}");
         }
+    }
+
+    #[test]
+    fn water_that_fades_by_depth_lies_behind_its_drawn_face() {
+        let fades = Through {
+            behind: Some(Behind::default()),
+            fades: Some(([0.05, 0.06, 0.05], 0.9)),
+            ..Through::default()
+        };
+        let medium = Medium { inward: [0.0; 3], color: [0.05, 0.06, 0.05], half: 0.9 };
+        assert_eq!(fades.medium(), Some(medium));
+        // (what the mirrored picture says comes first; nothing without what is behind, nor without a depth)
+        let mirrored = Through {
+            face: Some([0.0, 0.0, 1.0, 0.0]),
+            kept_copy: Some([0.0, 0.0, -2.0, 0.0]),
+            ..fades
+        };
+        let fog = Fog { color: [0.1, 0.2, 0.3], mode: 3, start: 0.0, end: 400.0, ..Fog::default() };
+        let under = Medium { inward: [0.0, 0.0, -1.0], color: fog.color, half: 200.0 };
+        assert_eq!(Through { fog_copy: Some(fog), ..mirrored }.medium(), Some(under));
+        assert_eq!(Through { behind: None, ..fades }.medium(), None);
+        assert_eq!(Through { fades: Some(([0.1; 3], 0.0)), ..fades }.medium(), None);
     }
 }

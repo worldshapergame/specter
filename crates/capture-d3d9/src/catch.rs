@@ -5,8 +5,8 @@ use crate::com::{ADD_REF, Com, Unary};
 use crate::mean::{Means, Part};
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
-    Alpha, Code, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike, bends_by,
-    layer, look, scales, vertex_dye,
+    Alpha, Code, Fade, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike,
+    bends_by, fades, layer, look, scales, vertex_dye,
 };
 use crate::sun::{self, Suns};
 use crate::through::{self, CLIP_PLANES, Painting};
@@ -593,6 +593,11 @@ pub struct Catcher {
     vertex_dyes: HashMap<(usize, Meaning, u64), Option<Corners>>,
     /// Vertex shaders found to make the colours of their vertices over into others, told once each.
     vertex_dyed: HashSet<usize>,
+    /// How clear surfaces fade what is behind them by how deep it lies, by pixel shader and its constants (see
+    /// [`fades`]).
+    fades: HashMap<(usize, u64), Option<Fade>>,
+    /// Pixel shaders found to do that, told once each.
+    faded: HashSet<usize>,
     /// Whole seconds since the start.
     clock: (std::time::Instant, u32),
     /// What is told of the light about once a second: since when, and of the draws caught since, how many and how many
@@ -812,6 +817,8 @@ impl Catcher {
             slices: HashMap::new(),
             vertex_dyes: HashMap::new(),
             vertex_dyed: HashSet::new(),
+            fades: HashMap::new(),
+            faded: HashSet::new(),
             clock: (std::time::Instant::now(), 0),
             levels: Levels {
                 found: game.map_or(Vec::new(), |game| game.levels.to_vec()),
@@ -1676,6 +1683,7 @@ impl Catcher {
                 );
             }
             through.behind = Some(Behind { bent: false, bend: None, taps: 1, spread: 0.0 });
+            through.fades = self.fades(textures);
             // (all gets through it but what its face gives back)
             finish.tint = [1.0; 3];
             (finish.glow, finish.glow_by_alpha, finish.tint_by_alpha) =
@@ -2017,6 +2025,42 @@ impl Catcher {
         let tint = look.tint.plain;
         look.dye = Some(corners.map(|corner| std::array::from_fn(|i| tint[i] * corner[i])));
         look
+    }
+
+    /// How the clear surface drawn now fades what is behind it by how deep that lies, as the face of water does (see
+    /// [`fades`]): by a picture of this frame it reads where it is on the screen. Its colour as light.
+    fn fades(&mut self, textures: &Textures) -> Option<([f32; 3], f32)> {
+        /// How many are kept at most.
+        const MOST: usize = 1 << 10;
+        let pixel = self.shaders.get(&self.pixel_shader)?;
+        let paints = self.shaders.get(&self.vertex_shader).map_or(&[][..], |it| &it.paints[..]);
+        let constants = &self.pixel_constants[..];
+        let rows =
+            pixel.code.reads().iter().map(|at| constants.get(*at).copied().unwrap_or_default());
+        let key = (self.pixel_shader, hash(rows.flatten().map(|n| u64::from(n.to_bits()))));
+        if self.fades.len() >= MOST {
+            self.fades.clear();
+        }
+        let fade = *self.fades.entry(key).or_insert_with(|| {
+            let this_frame = |sampler: usize| {
+                let texture = textures.bound.get(sampler).copied().unwrap_or_default();
+                let copied = textures.copied >> (sampler & 31) & 1 != 0;
+                texture != 0 && (copied || textures.painting(texture).is_some())
+            };
+            let mut readings =
+                pixel.readings.iter().filter(|it| it.on_screen && this_frame(it.sampler));
+            readings.find_map(|it| fades(&pixel.code, constants, paints, it.sampler))
+        });
+        let fade = fade?;
+        if self.faded.insert(self.pixel_shader) {
+            say!(
+                "pixel shader {:x} is the face of what fades what is in it by how deep: {fade:?}",
+                self.pixel_shader
+            );
+        }
+        let linear = self.states[state::CURVE_WRITE] != 0;
+        let light = |v: f32| if linear { v } else { v.clamp(0.0, 1.0).powf(2.2) };
+        Some((fade.color.map(light), fade.half))
     }
 
     /// What a surface does with light, from what its shader does.

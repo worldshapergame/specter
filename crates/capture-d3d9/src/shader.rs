@@ -1714,11 +1714,17 @@ fn run(code: &Code, given: Given, followed: Followed) -> Option<Ran> {
 }
 
 /// What a shader gives out in that register, as far as it can be told.
-fn run_to(
+fn run_to(code: &Code, given: Given, followed: Followed, to: (u32, usize)) -> Option<Ran> {
+    walk(code, given, followed, to, &mut |_, _| {})
+}
+
+/// As [`run_to`], and shows `seen` what each step makes, by its number.
+fn walk(
     code: &Code,
     Given { constants, paints, part, others, known, means, dye, channel }: Given,
     followed: Followed,
     to: (u32, usize),
+    seen: &mut dyn FnMut(usize, &[Value; 4]),
 ) -> Option<Ran> {
     let mut powers = Vec::new();
     let mut registers: HashMap<(u32, usize), [Value; 4]> = HashMap::new();
@@ -1898,6 +1904,7 @@ fn run_to(
         {
             place = code.meaning(at.kind, at.number);
         }
+        seen(number, &values);
         let held = registers.entry((step.kind, step.number)).or_default();
         for i in (0..4).filter(|i| step.mask[*i]) {
             held[i] = if depth > 0 { values[i].or(held[i]) } else { values[i] };
@@ -2014,6 +2021,137 @@ pub fn vertex_dye(code: &Code, constants: &[[f32; 4]], meaning: Meaning) -> Opti
     let plain = corners[0].iter().all(none)
         && (1..4).all(|at| (0..3).all(|i| i + 1 == at || none(&corners[at][i])));
     (!plain).then_some(corners)
+}
+
+/// What a clear surface's shader makes of how deep what is seen through it lies there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    /// Its own colour where that is deepest, on the curve the shader gives out on.
+    pub color: [f32; 3],
+    /// How deep half of what is behind is still seen through it, in the units the shader measures that in: those of
+    /// the world, where its camera is not scaled.
+    pub half: f32,
+}
+
+/// The number of a constant no game has: what a step is held at while a shader is followed.
+const HELD: usize = 1 << 20;
+
+/// The least share of the way to all its own colour a surface can be half seen through at.
+const SHALLOWEST: f32 = 0.05;
+
+/// How a shader fades what is seen through it by how deep that lies, as the face of water does: the game draws what is
+/// behind first, and the shader reads how far that is at its own pixel from the picture at `sampler`. The weight is
+/// the first number made from that which is clamped, so many times it and so much more (constants): from nothing to
+/// all, as the depth grows. With the weight held at nothing and at all, the first colour that comes out known both
+/// times and differs is its own, where deep; and how its alpha grows says how deep it hides half of what is behind.
+/// `None`: where it does not, or that cannot be told.
+pub fn fades(
+    code: &Code,
+    constants: &[[f32; 4]],
+    paints: &[Paint],
+    sampler: usize,
+) -> Option<Fade> {
+    let (at, scale, bias) = weight(code, constants, sampler)?;
+    // (deeper is more of its own)
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let given = Given::new(code, constants, paints, &[]);
+    let known = |value: &Value| value.known.filter(|_| value.part.is_none());
+    let held = |weight: f32| {
+        let mut code = code.clone();
+        let source = Source {
+            kind: register::CONSTANT,
+            number: HELD,
+            from: [0, 1, 2, 3],
+            negative: false,
+            absolute: false,
+            odd: false,
+            onwards: false,
+        };
+        let step = &mut code.steps[at];
+        (step.op, step.clamped, step.sources) = (op::MOV, false, vec![source]);
+        code.own.insert(HELD, [weight; 4]);
+        let mut made = vec![None; code.steps.len()];
+        let ran =
+            walk(&code, given, Followed::Nothing, (register::PIXEL_OUT, 0), &mut |n, values| {
+                made[n] = Some(*values)
+            });
+        (made, ran.and_then(|ran| known(&ran.out[ALPHA])))
+    };
+    let ((thin, thin_alpha), (deep, deep_alpha)) = (held(0.0), held(1.0));
+    let rgb = |values: &Option<[Value; 4]>| -> Option<[f32; 3]> {
+        let values = values.as_ref()?;
+        Some([known(&values[0])?, known(&values[1])?, known(&values[2])?])
+    };
+    let color = (at + 1..code.steps.len()).find_map(|number| {
+        let all = code.steps[number].mask[..3].iter().all(|on| *on);
+        let (thin, deep) = (rgb(&thin[number]).filter(|_| all)?, rgb(&deep[number])?);
+        (0..3).any(|i| (thin[i] - deep[i]).abs() > LEAST).then_some(deep)
+    })?;
+    // (its alpha straight from thin to deep: half hidden where that is half)
+    let weight = match (thin_alpha, deep_alpha) {
+        (Some(thin), Some(deep)) if deep > thin + LEAST => {
+            ((0.5 - thin) / (deep - thin)).clamp(SHALLOWEST, 1.0)
+        }
+        _ => 0.5,
+    };
+    let half = (weight - bias) / scale;
+    (half.is_finite() && half > 0.0).then_some(Fade { color, half })
+}
+
+/// The step that weighs a number made from what the picture at `sampler` says: clamped, so many times it and so much
+/// more, both constants. Its number, and those two.
+fn weight(code: &Code, constants: &[[f32; 4]], sampler: usize) -> Option<(usize, f32, f32)> {
+    let constant = |source: &Source, i: usize| -> Option<f32> {
+        if source.kind != register::CONSTANT || source.odd {
+            return None;
+        }
+        let row = code.own.get(&source.number).or_else(|| constants.get(source.number))?;
+        let n = row[source.from[i]];
+        let n = if source.absolute { n.abs() } else { n };
+        Some(if source.negative { -n } else { n })
+    };
+    // Which components of which registers are made from it
+    let mut from: HashMap<(u32, usize), [bool; 4]> = HashMap::new();
+    for (number, step) in code.steps.iter().enumerate() {
+        if step.kind == u32::MAX {
+            continue;
+        }
+        let across = across(step.op);
+        let reads = |source: &Source, i: usize| {
+            from.get(&(source.kind, source.number)).is_some_and(|held| match across {
+                true => held.iter().any(|on| *on),
+                false => held[source.from[i]],
+            })
+        };
+        let texture = matches!(step.op, op::TEX | op::TEXLDD | op::TEXLDL)
+            && step.sources.get(1).is_some_and(|source| source.number == sampler);
+        let made: [bool; 4] =
+            std::array::from_fn(|i| texture || step.sources.iter().any(|source| reads(source, i)));
+        let weighs = step.clamped && matches!(step.op, op::MUL | op::MAD) && !texture;
+        if let (true, Some(i), [a, b, ..]) =
+            (weighs, (0..4).find(|i| step.mask[*i] && made[*i]), &step.sources[..])
+        {
+            let scale = match (reads(a, i), reads(b, i)) {
+                (true, false) => constant(b, i),
+                (false, true) => constant(a, i),
+                _ => None,
+            };
+            let bias = match step.sources.get(2) {
+                Some(more) => constant(more, i),
+                None => Some(0.0),
+            };
+            if let (Some(scale), Some(bias)) = (scale, bias) {
+                return Some((number, scale, bias));
+            }
+        }
+        let held = from.entry((step.kind, step.number)).or_default();
+        for i in (0..4).filter(|i| step.mask[*i]) {
+            held[i] = made[i];
+        }
+    }
+    None
 }
 
 /// How many times as much as the most of them one colour given out may have of another of the texture's colours than
@@ -3239,6 +3377,56 @@ pub(crate) mod tests {
             &[colour, step(op::MOV, &[to(COLOR_OUT, 1, ALL), from(INPUT, 0, PLAIN)])],
         );
         assert_eq!(vertex_dye(&plain, &constants, (COLOR, 1)), None);
+    }
+
+    /// Water drawn over what is behind it: it reads how far that is from the game's picture of it, and the deeper it is
+    /// the more it hides it and the more of its deep colour it shows.
+    #[test]
+    fn water_that_fades_what_is_deep_in_it() {
+        use register::*;
+        const X: u32 = 1;
+        const SATURATE: u32 = 1 << 20;
+        let (r, c) = (|n: u32| from(TEMPORARY, n, 0), |n: u32| from(CONSTANT, n, 0));
+        let code = shader(
+            PIXEL,
+            &[
+                step(op::DCL, &[1 << 31 | 2 << 27, to(SAMPLER, 1, ALL)]),
+                step(
+                    op::TEX,
+                    &[to(TEMPORARY, 0, ALL), from(ADDRESS, 0, PLAIN), from(SAMPLER, 1, PLAIN)],
+                ),
+                // (from what the picture holds to how deep, and so many times that, clamped)
+                step(op::ADD, &[to(TEMPORARY, 1, X), r(0), c(0) | 1 << 24]),
+                step(op::MUL, &[to(TEMPORARY, 2, X) | SATURATE, r(1), from(CONSTANT, 1, 0x55)]),
+                step(
+                    op::LRP,
+                    &[
+                        to(TEMPORARY, 3, ALL),
+                        r(2),
+                        from(CONSTANT, 3, PLAIN),
+                        from(CONSTANT, 2, PLAIN),
+                    ],
+                ),
+                step(
+                    op::MAD,
+                    &[to(TEMPORARY, 4, 8), r(2), from(CONSTANT, 4, 0), from(CONSTANT, 4, 0x55)],
+                ),
+                step(op::MOV, &[to(PIXEL_OUT, 0, RGB), from(TEMPORARY, 3, PLAIN)]),
+                step(op::MOV, &[to(PIXEL_OUT, 0, 8), from(TEMPORARY, 4, W)]),
+            ],
+        );
+        let constants = [
+            [0.5; 4],
+            [0.0, 0.25, 0.0, 0.0],
+            [0.2, 0.18, 0.16, 0.0],
+            [0.29, 0.3, 0.29, 0.0],
+            [0.7, 0.3, 0.0, 0.0],
+        ];
+        let fade = fades(&code, &constants, &[], 1).expect("a fade");
+        assert_eq!(fade.color, [0.29, 0.3, 0.29]);
+        assert!((fade.half - 0.2 / 0.7 / 0.25).abs() < 1e-4, "{fade:?}");
+        // (nothing fades by another picture)
+        assert_eq!(fades(&code, &constants, &[], 0), None);
     }
 
     /// A texture whose red, green and blue say how much of each of three colours there is, lit: what is seen is those
