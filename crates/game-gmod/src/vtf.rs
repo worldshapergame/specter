@@ -34,14 +34,19 @@ pub struct Vtf {
     pub has_alpha: bool,
     /// Its colours say how much light comes from each of three sides.
     pub sides: bool,
+    /// The file says that its alpha says something (one or eight bits of it): as the engine has it, only then can it
+    /// say where a surface glows.
+    pub translucent: bool,
     pub frames: usize,
     /// 6 for a cube, else 1.
     pub faces: usize,
-    /// The first frame's levels, the largest first; a cube's six faces follow one another in each.
+    /// One frame's levels, the largest first; a cube's six faces follow one another in each.
     pub mips: Vec<Vec<u8>>,
 }
 
 const ENVMAP: u32 = 0x4000;
+/// `TEXTUREFLAGS_ONEBITALPHA` and `TEXTUREFLAGS_EIGHTBITALPHA`.
+const ALPHA: u32 = 0x1000 | 0x2000;
 const SSBUMP: u32 = 0x0800_0000;
 /// Sizes past what any card holds in one texture.
 const LARGEST: usize = 16384;
@@ -95,6 +100,12 @@ fn from_5551(v: u16, alpha: bool) -> [u8; 4] {
 }
 
 pub fn read(file: &[u8]) -> Result<Vtf> {
+    read_frame(file, 0)
+}
+
+/// With the levels of this frame, of those one after another that make a picture that moves; the last if there are
+/// fewer.
+pub fn read_frame(file: &[u8], frame: usize) -> Result<Vtf> {
     let bytes = Bytes(file);
     if bytes.u32(0)? != u32::from_le_bytes(*b"VTF\0") {
         return fail("not a VTF");
@@ -163,7 +174,7 @@ pub fn read(file: &[u8]) -> Result<Vtf> {
     let mut mips = Vec::with_capacity(levels);
     for level in (0..levels).rev() {
         let one = size(level);
-        let data = bytes.slice(at, one * faces)?.0;
+        let data = bytes.slice(at + one * stored_faces * frame.min(frames - 1), one * faces)?.0;
         mips.push(match how {
             How::Same(_) => data.to_vec(),
             How::Plain(each, turn) => data.chunks_exact(each).flat_map(turn).collect(),
@@ -176,7 +187,8 @@ pub fn read(file: &[u8]) -> Result<Vtf> {
         How::Plain(..) => Format::Rgba8,
     };
     let sides = flags & SSBUMP != 0;
-    Ok(Vtf { width, height, format, has_alpha, sides, frames, faces, mips })
+    let translucent = flags & ALPHA != 0;
+    Ok(Vtf { width, height, format, has_alpha, sides, translucent, frames, faces, mips })
 }
 
 /// Four texels by four of the colour part of a BC block; `punch` lets the fourth colour be a hole.
@@ -267,6 +279,26 @@ mod tests {
         assert_eq!(to_rgba(Format::Bc1, 4, 4, &block).unwrap()[5], [0, 0, 0, 0]);
         let block = [0xFF, 0xFF, 0, 0, 0, 0, 0, 0];
         assert_eq!(to_rgba(Format::Bc1, 4, 4, &block).unwrap()[0], [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn each_frame_of_a_picture_that_moves() {
+        // Version 7.2, 1 by 1, plain RGBA, one level, three frames of one texel each
+        let mut file = vec![0u8; 80];
+        file[..4].copy_from_slice(b"VTF\0");
+        file[4..8].copy_from_slice(&7u32.to_le_bytes());
+        file[8..12].copy_from_slice(&2u32.to_le_bytes());
+        file[12..16].copy_from_slice(&80u32.to_le_bytes());
+        file[16..20].copy_from_slice(&[1, 0, 1, 0]);
+        file[24..26].copy_from_slice(&3u16.to_le_bytes());
+        file[56] = 1;
+        file[57..61].copy_from_slice(&u32::MAX.to_le_bytes());
+        file[63..65].copy_from_slice(&1u16.to_le_bytes());
+        file.extend([10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255]);
+        let red = |frame| read_frame(&file, frame).unwrap().mips[0][0];
+        // (past the last, the last)
+        assert_eq!([red(0), red(1), red(2), red(7)], [10, 20, 30, 30]);
+        assert_eq!(read(&file).unwrap().frames, 3);
     }
 
     #[test]

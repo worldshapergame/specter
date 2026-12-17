@@ -66,6 +66,9 @@ pub enum Glow {
     Whole,
     /// As much of its colour as the texture's alpha says; light that falls on it gets the rest.
     ByAlpha,
+    /// A picture painted lit, far away (as a game's sky room has its town): lit as any surface by the light there, and
+    /// glowing too, as a screen does, for what it shows lit where there is none.
+    Backdrop,
 }
 
 /// What a surface gives back as from a mirror, besides what it gives back evenly to all sides.

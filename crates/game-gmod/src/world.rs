@@ -48,18 +48,33 @@ pub fn camera(position: [f32; 3], angles: [f32; 3], fov: f32, width: u32, height
     }
 }
 
-/// A texture by its name in materials.
-pub fn texture(files: &Files, name: &str, color: bool) -> Option<Texture> {
-    read(files, name, color).map(|(texture, _)| texture)
+/// A texture by its name in materials: each frame of one that moves, one after another, or the one it is. The first
+/// keeps the file's name, the others have their number after it.
+pub fn frames(files: &Files, name: &str, color: bool) -> Vec<Texture> {
+    let name = name.strip_suffix(".vtf").unwrap_or(name);
+    let Some(file) = files.read(&format!("materials/{name}.vtf")) else { return Vec::new() };
+    let frames = vtf::read(&file).map_or(1, |read| read.frames);
+    let each = (0..frames).map_while(|frame| {
+        let read = vtf::read_frame(&file, frame).ok().filter(|read| read.faces == 1)?;
+        let name = if frame == 0 { name.to_owned() } else { format!("{name} {frame}") };
+        Some(made(read, name, color).0)
+    });
+    each.collect()
 }
 
-/// And whether its colours say how much light comes from each of three sides.
-fn read(files: &Files, name: &str, color: bool) -> Option<(Texture, bool)> {
+/// And whether its colours say how much light comes from each of three sides, and whether its alpha says anything.
+fn read(files: &Files, name: &str, color: bool) -> Option<(Texture, bool, bool)> {
     let name = name.strip_suffix(".vtf").unwrap_or(name);
     let file = files.read(&format!("materials/{name}.vtf"))?;
     let read = vtf::read(&file).ok().filter(|read| read.faces == 1)?;
+    let translucent = read.translucent;
+    let (texture, sides) = made(read, name.to_owned(), color);
+    Some((texture, sides, translucent))
+}
+
+fn made(read: vtf::Vtf, name: String, color: bool) -> (Texture, bool) {
     let texture = Texture {
-        name: name.to_owned(),
+        name,
         width: read.width as u32,
         height: read.height as u32,
         pixels: match read.format {
@@ -72,7 +87,7 @@ fn read(files: &Files, name: &str, color: bool) -> Option<(Texture, bool)> {
         color,
         mips: Arc::new(read.mips),
     };
-    Some((texture, read.sides))
+    (texture, read.sides)
 }
 
 struct Builder<'a> {
@@ -81,7 +96,12 @@ struct Builder<'a> {
     textures: HashMap<(String, bool), Option<u32>>,
     /// Those that say how much light comes from each of three sides.
     sided: HashSet<u32>,
-    materials: HashMap<String, u32>,
+    /// Those whose alpha says nothing, as their file has it.
+    opaque: HashSet<u32>,
+    /// By name, and whether far away.
+    materials: HashMap<(String, bool), u32>,
+    /// Whether what is built now is far away: in the sky room, where what is drawn unlit is a painted backdrop.
+    far: bool,
     /// Where on its textures a place is, for those that do not have it where their vertices say.
     placed: HashMap<u32, [[f32; 3]; 2]>,
     /// Those the game has nothing to show for either.
@@ -93,11 +113,14 @@ impl Builder<'_> {
         if let Some(known) = self.textures.get(&(name.to_owned(), color)) {
             return *known;
         }
-        let place = read(self.files, name, color).map(|(texture, sides)| {
+        let place = read(self.files, name, color).map(|(texture, sides, translucent)| {
             let place = self.scene.textures.len() as u32;
             self.scene.textures.push(texture);
             if sides {
                 self.sided.insert(place);
+            }
+            if !translucent {
+                self.opaque.insert(place);
             }
             place
         });
@@ -106,7 +129,7 @@ impl Builder<'_> {
     }
 
     fn material(&mut self, name: &str) -> u32 {
-        if let Some(&known) = self.materials.get(name) {
+        if let Some(&known) = self.materials.get(&(name.to_owned(), self.far)) {
             return known;
         }
         let vmt = vmt::read(self.files, name);
@@ -133,6 +156,8 @@ impl Builder<'_> {
             vmt::Blend::Cutout(least) => Blend::Cutout(least),
             vmt::Blend::Alpha => Blend::Alpha,
             vmt::Blend::Add => Blend::AddByAlpha,
+            // (the texture is read off its curve: there the middle grey is less than a half)
+            vmt::Blend::Twice => Blend::Multiply(((0.5_f32 + 0.055) / 1.055).powf(-2.4)),
         };
         let shine = Shine {
             mirrored: vmt.mirrored.unwrap_or(0.0),
@@ -163,8 +188,12 @@ impl Builder<'_> {
             alpha: vmt.alpha,
             opening: false,
             glow: match (vmt.unlit, vmt.self_lit) {
+                // (as bright as a screen, a town drawn unlit in the sky room would be black beside the sunlit world)
+                (true, _) if self.far && blend == Blend::None => Glow::Backdrop,
                 (true, _) => Glow::Whole,
-                (_, true) => Glow::ByAlpha,
+                // (where the base texture's alpha says nothing, the engine does not let it glow: as the side of a
+                // console with $selfillum on a texture that has no alpha)
+                (_, true) if base.is_some_and(|base| !self.opaque.contains(&base)) => Glow::ByAlpha,
                 _ => Glow::None,
             },
             medium: vmt.medium,
@@ -173,7 +202,7 @@ impl Builder<'_> {
         };
         self.scene.materials.push(material);
         let place = self.scene.materials.len() as u32 - 1;
-        self.materials.insert(name.to_owned(), place);
+        self.materials.insert((name.to_owned(), self.far), place);
         if let Some(placed) = vmt.placed {
             self.placed.insert(place, placed);
         }
@@ -187,7 +216,7 @@ impl Builder<'_> {
             (Some(medium), _) if medium.leaving => Gloss::default(),
             (Some(_), _) => Gloss::WATER,
             _ if vmt.unlit => Gloss::default(),
-            (_, vmt::Blend::Add) => Gloss::default(),
+            (_, vmt::Blend::Add | vmt::Blend::Twice) => Gloss::default(),
             (_, vmt::Blend::Alpha) => return self.clear(vmt, shown),
             _ => return self.solid(vmt, shown),
         };
@@ -370,7 +399,9 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         scene: Scene { units_per_meter: UNITS_PER_METER, usual: USUAL, ..Scene::default() },
         textures: HashMap::new(),
         sided: HashSet::new(),
+        opaque: HashSet::new(),
         materials: HashMap::new(),
+        far: false,
         placed: HashMap::new(),
         missing: Vec::new(),
     };
@@ -414,7 +445,9 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         }
         Some(lamp)
     }));
+    builder.far = true;
     let sky_room = builder.surfaces(&map, "sky room", &map.sky_parts);
+    builder.far = false;
     let enlarged = transform([0.0; 3], grow, middle.map(|value| -value * grow));
     builder.put(sky_room, enlarged, Layer::Far);
 
@@ -424,20 +457,23 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         let model = models
             .entry(prop.model.as_str())
             .or_insert_with(|| mdl::read(builder.files, &prop.model).unwrap_or_default());
-        let mesh = *meshes.entry((prop.model.as_str(), prop.skin)).or_insert_with(|| {
-            let skin = model.skins.get(prop.skin).or(model.skins.first())?;
-            let materials: Vec<u32> = model
-                .meshes
-                .iter()
-                .map(|mesh| builder.material(skin.get(mesh.material).map_or("", |name| name)))
-                .collect();
-            let pieces = model.meshes.iter().zip(materials);
-            builder.mesh(
-                prop.model.clone(),
-                true,
-                pieces.map(|(mesh, material)| (material, &mesh.vertices[..], &mesh.indices[..])),
-            )
-        });
+        builder.far = prop.in_sky;
+        let mesh =
+            *meshes.entry((prop.model.as_str(), prop.skin, prop.in_sky)).or_insert_with(|| {
+                let skin = model.skins.get(prop.skin).or(model.skins.first())?;
+                let materials: Vec<u32> = model
+                    .meshes
+                    .iter()
+                    .map(|mesh| builder.material(skin.get(mesh.material).map_or("", |name| name)))
+                    .collect();
+                let pieces = model.meshes.iter().zip(materials);
+                builder.mesh(
+                    prop.model.clone(),
+                    true,
+                    pieces
+                        .map(|(mesh, material)| (material, &mesh.vertices[..], &mesh.indices[..])),
+                )
+            });
         if prop.in_sky {
             let origin = std::array::from_fn(|i| (prop.origin[i] - middle[i]) * grow);
             builder.put(mesh, transform(prop.angles, prop.scale * grow, origin), Layer::Far);
@@ -445,6 +481,7 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
             builder.put(mesh, transform(prop.angles, prop.scale, prop.origin), Layer::World);
         }
     }
+    builder.far = false;
     if !builder.missing.is_empty() {
         let (count, names) = (builder.missing.len(), builder.missing.join(", "));
         say!("{name}: the game has no picture for {count} of its surfaces: {names}");

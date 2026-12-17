@@ -14,6 +14,8 @@ pub enum Blend {
     Cutout(f32),
     Alpha,
     Add,
+    /// What is behind is multiplied by twice the colour, on the screen's curve: its middle grey lets all through.
+    Twice,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -173,6 +175,8 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
     let bends = shader == "refract" && text("$basetexture").is_none();
     let blend = if bends {
         Blend::Alpha
+    } else if shader == "decalmodulate" {
+        Blend::Twice
     } else if on("$additive") {
         Blend::Add
     } else if on("$alphatest") {
@@ -293,6 +297,8 @@ mod tests {
         assert_eq!((pane.mirrored, pane.mirrored_by), (Some(0.3), None));
         let bent = read("Refract { $normalmap \"a/b\" $refractamount .1 }");
         assert_eq!((bent.blend, bent.alpha, bent.mirrored), (Blend::Alpha, 0.0, Some(1.0)));
+        let blood = read("DecalModulate { $basetexture \"decals/blood1\" $decal 1 }");
+        assert_eq!((blood.blend, blood.lies_on), (Blend::Twice, true));
         let fence = read("VertexLitGeneric { $alphatest 1 $alphatestreference .3 }");
         assert_eq!(fence.blend, Blend::Cutout(0.3));
         let lake = read(

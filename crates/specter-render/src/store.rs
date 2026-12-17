@@ -948,6 +948,7 @@ impl Store {
                 (Some(medium), _) => (none, medium.color.map(linear), none),
                 (_, Glow::Whole) => (none, tint, none),
                 (_, Glow::ByAlpha) => (tint, none, tint),
+                (_, Glow::Backdrop) => (tint, tint, none),
                 _ => (tint, none, none),
             };
             let more = material

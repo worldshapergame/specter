@@ -46,6 +46,8 @@ struct Flashlight {
     constant: f32,
     color: [f32; 4],
     texture: *mut c_void,
+    /// Which of the texture's frames, if it has more than one.
+    frame: i32,
 }
 
 /// dlight_t, as far as it is needed.
@@ -72,6 +74,7 @@ struct Thrown {
     handle: u16,
     lamp: Lamp,
     picture: String,
+    frame: usize,
 }
 
 static THROWN: Mutex<Vec<Option<Thrown>>> = Mutex::new(Vec::new());
@@ -100,7 +103,12 @@ unsafe extern "C" fn update_flashlight_state(
         && let Some((lamp, picture)) = unsafe { thrown(state) }
         && let Ok(mut all) = THROWN.lock()
     {
-        let new = Some(Thrown { handle, lamp, picture });
+        let frame = usize::try_from(state.frame).unwrap_or(0);
+        static MOVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if frame > 0 && !MOVES.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            say!("a projector shows frame {frame} of its picture");
+        }
+        let new = Some(Thrown { handle, lamp, picture, frame });
         let known = all
             .iter()
             .position(|place| place.as_ref().is_some_and(|thrown| thrown.handle == handle))
@@ -187,28 +195,31 @@ pub fn step_in() {
     }
 }
 
-type Pictures = HashMap<String, Option<Arc<Texture>>>;
+/// Each picture's frames, one after another.
+type Pictures = HashMap<String, Option<Vec<Arc<Texture>>>>;
 static PICTURES: OnceLock<Mutex<Pictures>> = OnceLock::new();
 
-/// What a projector throws. Read from the game's files by a thread of its own, so it may take some frames to be there.
-fn picture(root: &Path, name: &str) -> Option<Arc<Texture>> {
+/// What a projector throws: the frame of it that the game shows now, of a picture that moves. Read from the game's files
+/// by a thread of its own, so it may take some frames to be there.
+fn picture(root: &Path, name: &str, frame: usize) -> Option<Arc<Texture>> {
     let pictures = PICTURES.get_or_init(Mutex::default);
     let mut known = pictures.lock().ok()?;
-    if let Some(picture) = known.get(name) {
-        return picture.clone();
+    if let Some(frames) = known.get(name) {
+        let frames = frames.as_ref()?;
+        return frames.get(frame % frames.len().max(1)).cloned();
     }
     known.insert(name.to_owned(), None);
     let (root, name) = (PathBuf::from(root), name.to_owned());
     std::thread::spawn(move || {
         let files = Files::open(&root).ok();
-        let read = files.and_then(|files| world::texture(&files, &name, true));
-        match read {
-            Some(read) => {
-                if let Some(mut known) = PICTURES.get().and_then(|known| known.lock().ok()) {
-                    known.insert(name, Some(Arc::new(read)));
-                }
+        let read = files.map(|files| world::frames(&files, &name, true)).unwrap_or_default();
+        if read.is_empty() {
+            say!("a lamp throws {name}, which is not to be found");
+        } else if let Some(mut known) = PICTURES.get().and_then(|known| known.lock().ok()) {
+            if read.len() > 1 {
+                say!("a lamp throws {name}, which moves: {} frames", read.len());
             }
-            None => say!("a lamp throws {name}, which is not to be found"),
+            known.insert(name, Some(read.into_iter().map(Arc::new).collect()));
         }
     });
     None
@@ -224,7 +235,7 @@ pub fn lamps(root: &Path, into: &mut Vec<Lamp>) {
         let Some(thrown) = place else { return Lamp::DARK };
         let mut lamp = thrown.lamp.clone();
         if let Beam::Picture { picture: shown, .. } = &mut lamp.beam {
-            *shown = picture(root, &thrown.picture);
+            *shown = picture(root, &thrown.picture, thrown.frame);
         }
         lamp
     }));
@@ -359,6 +370,7 @@ mod tests {
                 constant: 0.0,
                 color: [1.0; 4],
                 texture: std::ptr::null_mut(),
+                frame: 0,
             };
             // SAFETY: there is no texture.
             let (lamp, _) = unsafe { thrown(&state) }.unwrap();
