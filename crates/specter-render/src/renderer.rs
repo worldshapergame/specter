@@ -19,7 +19,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::eye;
-use specter_core::levels::{Outside, Usual};
+use specter_core::levels::{Outside, Upright, Usual, sunlight};
 use specter_core::scene::{Beam, Camera, Lamp, SUN_RADIUS, Sun};
 use specter_core::spectral::{self, Bands, brightness};
 use specter_vendor::reconstruction::Inputs;
@@ -402,6 +402,8 @@ pub struct Renderer {
     summed_lamps: Vec<u8>,
     /// What came from outside in the last frame.
     outside: Outside,
+    /// Which way is up in the game, as its camera shows ([`Upright`]).
+    upright: Upright,
     /// How bright the sky's picture was on average, in the last frame the card is done with.
     sky_seen: f32,
     makers: Makers,
@@ -610,6 +612,7 @@ impl Renderer {
                 summed: (0, None),
                 summed_lamps: Vec::new(),
                 outside: Outside::default(),
+                upright: Upright::default(),
                 sky_seen: 0.0,
                 makers,
                 cleaner,
@@ -1080,14 +1083,22 @@ impl Renderer {
             }
             let usual = lights.map_or(Usual::default(), |lights| lights.usual);
             // (one found as plain as the usual sun: nothing tells how bright it is)
+            // A sun found from what the game drew is told in the game's world, whose up is learned from its camera; one
+            // the scene tells of, in the scene's, whose up is z. A found one is as strong as the usual sun of a clear day,
+            // and of the colour of sunlight that comes so high through clear air
+            self.upright.learn(&shot.camera);
+            let up = self.upright.up(&shot.camera);
             let found = game.sun.map(|towards| {
-                let strength = [usual.sun; 3];
+                let height = (0..3).map(|i| towards[i] * up[i]).sum::<f32>();
+                let strength = sunlight(height).map(|part| part * usual.sun);
                 Sun { towards, strength, radius: SUN_RADIUS, style: 0 }
             });
-            let sun = lights.and_then(|lights| lights.sun.as_ref()).or(found.as_ref());
+            let told = lights.and_then(|lights| lights.sun.as_ref());
+            let up = if told.is_some() { [0.0, 0.0, 1.0] } else { up };
+            let sun = told.or(found.as_ref());
             let bright = if sky.is_some() { self.sky_seen } else { 0.0 };
             let stated = lights.and_then(|lights| lights.sky);
-            let outside = store.levels.outside(sun, stated, bright, &usual);
+            let outside = store.levels.outside(sun, stated, bright, &usual, up);
             if std::mem::replace(&mut self.outside, outside) != outside {
                 self.summed.0 = 1;
             }

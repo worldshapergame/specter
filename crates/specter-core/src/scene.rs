@@ -329,7 +329,7 @@ pub enum Beam {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sun {
-    /// The way to it.
+    /// The way to it. (In a scene, up is along z)
     pub towards: [f32; 3],
     /// What falls on a surface that faces it.
     pub strength: [f32; 3],

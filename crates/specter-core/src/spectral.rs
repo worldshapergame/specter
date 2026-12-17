@@ -9,6 +9,9 @@ pub type Bands = [f32; 8];
 /// In nanometres.
 pub const WAVELENGTHS: Bands = [417.5, 437.0, 463.5, 500.5, 542.5, 586.5, 620.0, 660.0];
 
+/// Daylight (CIE D65) at each of them, as bright as 1 at 560 nm: from data/spectral/cie.csv, between its rows.
+pub const D65: Bands = [0.92945, 0.9941, 1.16779, 1.09276, 1.04315, 0.91171, 0.87699, 0.80215];
+
 /// How much of each makes red, green and blue (linear, as sRGB has them). From tools/spectral/bands.py: these eight come
 /// closest to what all wavelengths together would look like, over many lamps and up to four surfaces in a row.
 pub const TO_COLOR: [Bands; 3] = [
