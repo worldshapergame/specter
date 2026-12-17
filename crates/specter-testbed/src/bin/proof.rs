@@ -633,7 +633,9 @@ fn slab(high: fn(usize, usize) -> f32, gloss: Gloss, built: bool) -> Scene {
     let heights = Heights { texture: base + 1, deep: DEEP / REPEATS };
     let side = Material { tint: [1.0; 3], gloss, ..scene.materials[0].clone() };
     let top = Material { base: Some(base), heights: [Some(heights), None], ..side.clone() };
-    let plain = Material { heights: [None; 2], ..top.clone() };
+    // (built of triangles, its top is as deep as they are: of no depth by heights, and none guessed from its colours)
+    let flat = Heights { deep: 0.0, ..heights };
+    let plain = Material { heights: [Some(flat), None], ..top.clone() };
 
     let long = TIMES * PLACES;
     let half = REPEATS * TIMES as f32 / 2.0;
@@ -1126,6 +1128,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = Options::from_env();
     options.model = None;
     options.levels = Levels::Game;
+    // (relief as deep as the heights say, as what it is held against is built: not as deep as players like it)
+    options.depth = 1.0;
     let mut renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, options)?;
     let mut slow = Renderer::new(
         Gpu::new(specter_testbed::device()?)?,

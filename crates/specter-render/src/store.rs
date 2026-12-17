@@ -782,9 +782,8 @@ impl Store {
         from: &Sources,
         thought: Option<&Thought>,
     ) -> Result<((Maps, Named), Option<Kept>)> {
-        let last = thought.is_some() || from.color.is_none() || self.net.is_none();
         let keep = thought.is_some() && self.shelf.is_some();
-        let mut made = self.matter.make(work, self.texture_set, from, thought, (last, keep))?;
+        let mut made = self.matter.make(work, self.texture_set, from, thought, keep)?;
         let kept = made.kept.take();
         Ok((self.name_maps(work, made)?, kept))
     }
@@ -1188,7 +1187,7 @@ impl Store {
         let mut made = HashMap::new();
         let mut waiting: Vec<Sources> = Vec::new();
         for one in all.iter().flatten().flatten() {
-            if made.insert(*one, Maps::NONE).is_none() && !one.even() {
+            if made.insert(*one, Maps::NONE).is_none() && one.varies() {
                 waiting.push(*one);
             }
         }
@@ -1274,7 +1273,7 @@ fn sources(
         }
         _ => from,
     };
-    (!from.even() || from.color.is_some()).then_some(from)
+    from.varies().then_some(from)
 }
 
 /// What the triangles add up to that wear each material: first those of buildings and the ground, then those of things.

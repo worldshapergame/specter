@@ -42,11 +42,15 @@ pub struct Options {
 const CONTRAST: f32 = 1.15;
 
 /// The cleaning puts many pictures together, each moved by a part of a pixel, and finds more in them than one shows. So
-/// textures can be sharper than for a picture that is shown as it is. A quarter is the player's choice (2026-12-17),
-/// with every pixel traced: what repeats as finely as rows of bricks far away may change from one picture to the next
-/// (at a traced size of two thirds, twice as sharp as three quarters moved a fifth of the light from pixel to pixel,
-/// where the plain game has 0.15%; three quarters, 0.3%).
-const SHARP: f32 = 0.25;
+/// textures can be sharper than for a picture that is shown as it is. None at all is the player's choice (2026-12-17,
+/// after a quarter that morning), with every pixel traced: each pixel sees the finest of a texture, and what repeats as
+/// finely as rows of bricks far away may change from one picture to the next (at a traced size of two thirds, twice as
+/// sharp as three quarters moved a fifth of the light from pixel to pixel, where the plain game has 0.15%; three
+/// quarters, 0.3%).
+const SHARP: f32 = 0.0;
+
+/// Dents and reliefs four times as deep as they are found: the player's choice (2026-12-17).
+const DEPTH: f32 = 4.0;
 
 impl Default for Options {
     fn default() -> Self {
@@ -60,7 +64,7 @@ impl Default for Options {
             exposure: None,
             contrast: CONTRAST,
             sharp: SHARP,
-            depth: 1.0,
+            depth: DEPTH,
             caustics: 1 << 17,
             eye: Speeds::default(),
         }

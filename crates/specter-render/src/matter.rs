@@ -86,6 +86,21 @@ impl<Texture> Sources<Texture> {
         leans.is_none() && mask.is_none() && powers.is_none() && heights.is_none()
     }
 
+    /// Something may be different from place to place: the game says so, or its colours may show it. Then something is
+    /// made of it at once, before the network has looked at it.
+    pub fn varies(&self) -> bool {
+        !self.even() || self.color.is_some()
+    }
+
+    /// Its colours, where they are all there is to tell how it leans: then that is guessed from them until the network
+    /// has looked.
+    fn guessed(&self) -> Option<(Texture, bool)>
+    where
+        Texture: Copy,
+    {
+        self.color.filter(|_| self.leans.is_none() && self.heights.is_none())
+    }
+
     /// The same with no texture, if there is none that it is made of.
     fn alone(&self) -> Option<Sources> {
         let Sources { size, numbers, clues, looked_at, .. } = *self;
@@ -242,6 +257,8 @@ impl Kept {
 
 /// `Place` in shaders/matter.slang.
 const PLACE: u64 = 32;
+/// `Job::wide` without the network's answer, where nothing is to be guessed from the colours (shaders/matter.slang).
+const NO_COLORS: u32 = u32::MAX;
 /// A block of 4 by 4 places, and one that has only heights.
 pub const BLOCK: u64 = 16;
 const HIGH_BLOCK: u64 = 8;
@@ -379,7 +396,7 @@ impl Matter {
         textures: vk::DescriptorSet,
         from: &Sources,
         learned: Option<&Thought>,
-        (last, keep): (bool, bool),
+        keep: bool,
     ) -> Result<Made> {
         let gpu = work.gpu;
         let (levels, places, blocks) = levels(from.size);
@@ -398,6 +415,8 @@ impl Matter {
         let [rough, polished, metal] = from.numbers.map(f32::from_bits);
         let [least, most] = from.powers.map_or([0; 2], |(_, range)| range).map(f32::from_bits);
         let used = |clue| from.clues.get(clue).unwrap_or(0.0);
+        // (until the network has looked, how it leans is guessed from its colours)
+        let guessed = from.guessed().filter(|_| learned.is_none());
         let all = Job {
             last: room + whole.places * PLACE,
             leans: number(from.leans.map(|(texture, _)| texture)),
@@ -413,7 +432,11 @@ impl Matter {
             heights: number(from.heights.map(|(texture, _)| texture)),
             deep: from.heights.map_or(0.0, |(_, deep)| f32::from_bits(deep)),
             learned: learned.map_or(0, |thought| thought.room),
-            wide: learned.map_or([0; 2], |thought| thought.size),
+            wide: match (learned, guessed) {
+                (Some(thought), _) => thought.size,
+                (None, Some((color, linear))) => [color, u32::from(linear)],
+                (None, None) => [NO_COLORS, 0],
+            },
             used: u32::from(to_half(used(Clue::Cut)))
                 | u32::from(to_half(used(Clue::FacesDown))) << 16,
             ..Job::zeroed()
@@ -477,8 +500,13 @@ impl Matter {
             _ => None,
         };
         full_barrier(device, commands);
-        let leans = from.leans.is_some() || from.heights.is_some() || learned.is_some();
-        let heights = (last && leans)
+        let leans = from.leans.is_some()
+            || from.heights.is_some()
+            || learned.is_some()
+            || guessed.is_some();
+        // (everything that leans has heights at once, so that what stands out of it does: also before the network has
+        // looked, and then those it finds take their place)
+        let heights = leans
             .then(|| self.deepen(work, &levels, room, from.heights.is_some(), &all))
             .transpose()?;
         let image = |work: &Work, name, format, first: u64| {
@@ -753,7 +781,7 @@ impl Wish {
         };
         let at = |at: usize| (captured.textures[at], captured.layouts[at]);
         let shown = [at(BASES), at(BASES + 1), at(BASES + 2), at(0)];
-        (!from.even() || from.color.is_some()).then_some(Wish { from, shown })
+        from.varies().then_some(Wish { from, shown })
     }
 
     /// The same with what it is made of by its numbers in the list of textures: some of those that are a frame's own,
@@ -1074,7 +1102,7 @@ impl Cache {
             }
             let full = from.color.is_none() || store.net.is_none();
             let mut coming = None;
-            if !from.even() {
+            if from.varies() {
                 if jobs == JOBS || (jobs > 0 && places + from.places() > PLACES) {
                     continue;
                 }

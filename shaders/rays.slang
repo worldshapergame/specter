@@ -59,7 +59,9 @@ struct Corners
         walls.Proceed();
         if (walls.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
-            end = edge;
+            // (and short of the wall by as much as rays keep off what they leave: a place on its own plane would be lit
+            // past its foot, by what is behind it)
+            end = max(edge - 2 * near / max(dot(along, beyond), 1e-3), 0);
             return true;
         }
         // Else it is in there until it meets a side from within

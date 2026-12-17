@@ -109,9 +109,11 @@ impl Knob {
         }
     }
 
-    /// Whether a toggle with this value (`None`: not set) is on.
+    /// Whether a toggle with this value (`None`: not set) is on. One that is on where it is not set is on with any value
+    /// but the one that turns it off: `SPECTER_NET` may name a file of its own.
     pub fn is_on(&self, value: Option<&str>) -> bool {
         match self.kind {
+            Kind::Toggle { on: None, off } => value != off,
             Kind::Toggle { on, .. } => value == on,
             _ => false,
         }
@@ -202,7 +204,7 @@ pub static KNOBS: &[Knob] = &[
             unit: "pixel",
             unset: None,
         },
-        usual: 0.25,
+        usual: 0.0,
         effect: Effect::Now,
         help: "How much of a pixel sees a texture at once: the less, the sharper, and the more it shimmers.",
     },
@@ -372,7 +374,7 @@ pub static KNOBS: &[Knob] = &[
             unit: "times",
             unset: None,
         },
-        usual: 1.0,
+        usual: 4.0,
         effect: Effect::Now,
         help: "How much deeper than found the dents and reliefs of surfaces are; 0 makes them flat.",
     },
@@ -487,6 +489,8 @@ mod tests {
         assert_eq!(net.accept("off"), Ok("off".into()));
         assert!(net.accept("on").is_err());
         assert!(net.is_on(None) && !net.is_on(Some("off")));
+        // (another file of what it knows: it is on, with that)
+        assert!(net.is_on(Some("C:/weights/net.bin")));
         let jitter = knob("SPECTER_JITTER").unwrap();
         assert!(jitter.is_on(Some("1")) && !jitter.is_on(None));
         assert!(knob("SPECTER_LIVE").unwrap().accept("a\nb").is_err());

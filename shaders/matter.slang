@@ -39,7 +39,8 @@ struct Job
     float most;
     int heights;
     uint64_t learned_; // a `Verdict`, then what the network says of each place: two times four halves; or 0
-    uint2 wide;        // so many places there are, `MARGIN` of them beyond each edge
+    uint2 wide;        // so many places there are, `MARGIN` of them beyond each edge; without `learned_`, the number of
+                       // the texture of its colours and whether they come as light, to guess from (or `NO_COLORS`)
     float deep;        // how far it is from the lowest to the highest that `heights` has, as a share of the texture's width
     uint used; // two halves: how much of it is cut out along the texture's alpha, leaves one by one, say; and how much faces down
 
@@ -72,6 +73,14 @@ static const uint STEP_GRAIN = 3;
 
 static const uint LEANS_UP = 1;
 static const uint LEANS_SIDES = 2;
+
+static const uint NO_COLORS = 0xffffffff;
+
+// Until the network has looked at a texture, how it leans is guessed from its colours: what is darker than round it lies
+// deeper, as dents, gaps and joints hold shade. So many places it rises for each step of brightness by a factor of e
+static const float GUESSED = 0.75;
+// and no steeper: past that it is rather the edge between two things than a slope
+static const float STEEPEST = 1.0;
 
 static const uint SAYS_ALPHA = 0;
 static const uint SAYS_ALPHA_LESS = 1;
@@ -203,6 +212,32 @@ float2 gapsAt(uint2 at)
     return float2(blades * IN_GAPS, blades * BLADES + crumbs * CRUMBS);
 }
 
+bool guessing()
+{
+    return job.learned_ == 0 && job.wide.x != NO_COLORS;
+}
+
+// How bright its colours are there, as a logarithm.
+float shadeAt(int2 at)
+{
+    int2 size = int2(job.size);
+    float3 color = read(int(job.wide.x), uint2((at + 2 * size) % size)).rgb;
+    if (job.wide.y == 0)
+        color = pow(color, 2.2);
+    return log(dot(color, float3(0.2126, 0.7152, 0.0722)) + 0.02);
+}
+
+// How much higher the next place to the right is and the next one down, guessed from the colours round it.
+float2 guessedRises(int2 at)
+{
+    float a = shadeAt(at + int2(-1, -1)), b = shadeAt(at + int2(0, -1)), c = shadeAt(at + int2(1, -1));
+    float d = shadeAt(at + int2(-1, 0)), f = shadeAt(at + int2(1, 0));
+    float g = shadeAt(at + int2(-1, 1)), h = shadeAt(at + int2(0, 1)), i = shadeAt(at + int2(1, 1));
+    float2 by = float2(c + 2 * f + i - a - 2 * d - g, g + 2 * h + i - a - 2 * b - c) / 8;
+    float2 rises = GUESSED * by;
+    return rises * min(STEEPEST / max(length(rises), 1e-6), 1);
+}
+
 // How high it is there by the texture of heights, in places.
 float highAt(int2 at)
 {
@@ -246,6 +281,15 @@ Place look(uint2 at)
         normal.z = max(normal.z, 0.05);
         place.lean = normalize(normal).xy;
         place.rises = risesWhere(place.lean);
+    }
+    if (guessing())
+    {
+        // (where light goes through, nothing is guessed: glass and gaps are as smooth as they are drawn)
+        float solid = 1;
+        if (job.mask >= 0 && job.says == SAYS_THROUGH)
+            solid = smoothstep(0.84, 0.96, read(job.mask, at).a);
+        place.rises = guessedRises(int2(at)) * solid;
+        place.lean = -place.rises / sqrt(1 + dot(place.rises, place.rises));
     }
     place.spread = dot(place.lean, place.lean);
     float polish = 1;
@@ -406,7 +450,7 @@ void main(uint3 id : SV_DispatchThreadID)
         like[i] = parts(one.like).xyz;
     }
     uint number = at.y * across.x + at.x;
-    if (job.leans >= 0 || job.heights >= 0 || job.learned_ != 0)
+    if (job.leans >= 0 || job.heights >= 0 || job.learned_ != 0 || guessing())
         job.bumps[number] = uint4(block(right, 127, -127), block(down, 127, -127));
     job.stuff[number] = uint4(block(rough, 255, 0), colors(like));
 }
