@@ -6,7 +6,7 @@ use crate::mean::{Means, Part};
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
     Alpha, Code, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike, bends_by,
-    layer, look, scales,
+    layer, look, scales, vertex_dye,
 };
 use crate::sun::{self, Suns};
 use crate::through::{self, CLIP_PLANES, Painting};
@@ -436,6 +436,10 @@ impl Levels {
 /// What two shaders make of a surface, and of a second texture over the first, where there is one; and what the second
 /// does with others.
 type Looks = (Option<Look>, Option<Look>, Traits);
+/// The steps a vertex shader makes a colour of its vertices with, and the constants they read.
+type Slice = (Code, Vec<usize>);
+/// What a colour comes out as where it is nothing, and where its red, green or blue is full.
+type Corners = [[f32; 3]; 4];
 
 /// Whether what is made of each pixel shader is written down, for finding out why something looks as it does.
 fn looks_told() -> bool {
@@ -580,6 +584,15 @@ pub struct Catcher {
     composed: HashSet<usize>,
     /// Pixel shaders found to be dyed by their vertices' colours, told once each.
     dyed: HashSet<usize>,
+    /// And those found to show their textures' colours crossed.
+    crossed: HashSet<usize>,
+    /// Of each vertex shader and what it gives out as the colours of its vertices: the steps that is made from, and the
+    /// constants they read, where it can be worked out again for each draw (see [`Code::slice_to`]).
+    slices: HashMap<(usize, Meaning), Option<Slice>>,
+    /// What those make of the colours they are given, by those constants (see [`vertex_dye`]).
+    vertex_dyes: HashMap<(usize, Meaning, u64), Option<Corners>>,
+    /// Vertex shaders found to make the colours of their vertices over into others, told once each.
+    vertex_dyed: HashSet<usize>,
     /// Whole seconds since the start.
     clock: (std::time::Instant, u32),
     /// What is told of the light about once a second: since when, and of the draws caught since, how many and how many
@@ -795,6 +808,10 @@ impl Catcher {
             check: Check::new(),
             composed: HashSet::new(),
             dyed: HashSet::new(),
+            crossed: HashSet::new(),
+            slices: HashMap::new(),
+            vertex_dyes: HashMap::new(),
+            vertex_dyed: HashSet::new(),
             clock: (std::time::Instant::now(), 0),
             levels: Levels {
                 found: game.map_or(Vec::new(), |game| game.levels.to_vec()),
@@ -1470,6 +1487,7 @@ impl Catcher {
             named_all = true;
         }
         let (look, over, traits) = self.look(textures);
+        let look = look.map(|look| self.dyed_by_vertices(look));
         let bound = |stage: Option<usize>| {
             stage.and_then(|at| textures.bound.get(at)).copied().unwrap_or(0)
         };
@@ -1573,6 +1591,17 @@ impl Catcher {
                 "pixel shader {:x} is dyed by its vertices' colours: {:?} of {:?}",
                 self.pixel_shader,
                 dye,
+                finish.tint
+            );
+        }
+        if let Some(crossed) = look.as_ref().and_then(|look| look.crossed)
+            && self.crossed.insert(self.pixel_shader)
+        {
+            say!(
+                "pixel shader {:x} shows its texture's colours crossed, as a mask's: {:?}; so {} {:?}",
+                self.pixel_shader,
+                crossed,
+                if finish.shape { "all of one colour," } else { "grey, by" },
                 finish.tint
             );
         }
@@ -1953,6 +1982,41 @@ impl Catcher {
         let model = self.shaders.get(&self.pixel_shader).map(|shader| shader.code.model());
         found.fog_eye = through::fog(&self.states, model);
         (mirror, found, bent_by)
+    }
+
+    /// The look, dyed where the vertex shader makes the colours its vertices are given over into others, as from a mask
+    /// whose red, green and blue say how much of each of three colours there is (then those are no colours to see): as
+    /// the pixel shader shows the colours it gives out, so many times them.
+    fn dyed_by_vertices(&mut self, mut look: Look) -> Look {
+        /// How many of what vertex shaders make of the colours, by their constants, are kept at most.
+        const MOST: usize = 1 << 12;
+        let painted = look.paint.filter(|_| look.dye.is_none() && look.texture.is_some());
+        let (Some(paint), Some(vertex)) = (painted, self.shaders.get(&self.vertex_shader)) else {
+            return look;
+        };
+        let pair = (self.vertex_shader, paint);
+        let slice = self.slices.entry(pair).or_insert_with(|| vertex.code.slice_to(paint));
+        let Some((code, rows)) = slice else { return look };
+        let constants = &self.constants[..];
+        let row = |at: &usize| constants.get(*at).copied().unwrap_or_default();
+        let numbers = rows.iter().flat_map(row).map(|n| u64::from(n.to_bits()));
+        if self.vertex_dyes.len() >= MOST {
+            self.vertex_dyes.clear();
+        }
+        let key = (self.vertex_shader, paint, hash(numbers));
+        let made =
+            self.vertex_dyes.entry(key).or_insert_with(|| vertex_dye(code, constants, paint));
+        let Some(corners) = *made else { return look };
+        if self.vertex_dyed.insert(self.vertex_shader) {
+            say!(
+                "vertex shader {:x} makes its vertices' colours over, as a mask's: {:?}",
+                self.vertex_shader,
+                corners
+            );
+        }
+        let tint = look.tint.plain;
+        look.dye = Some(corners.map(|corner| std::array::from_fn(|i| tint[i] * corner[i])));
+        look
     }
 
     /// What a surface does with light, from what its shader does.

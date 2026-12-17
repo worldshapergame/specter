@@ -753,6 +753,51 @@ impl Code {
         found.all(|other| other == first).then_some(first)
     }
 
+    /// Where a vertex shader gives out what means this.
+    fn output_of(&self, meaning: Meaning) -> Option<(u32, usize)> {
+        match (self.major < 3, meaning) {
+            (true, (TEXCOORD, number)) => Some((register::OUTPUT, number.into())),
+            (true, (COLOR, number)) => Some((register::COLOR_OUT, number.into())),
+            (true, _) => None,
+            (false, _) => {
+                let number = self.outputs.iter().find(|(_, to)| **to == meaning)?.0;
+                Some((register::OUTPUT, *number))
+            }
+        }
+    }
+
+    /// Of a vertex shader, only the steps that what it gives out as `meaning` is made from, and the constants they read
+    /// apart from its own: so that can be worked out again quickly for each draw. `None`: it gives none such out, or it
+    /// picks constants while it runs, loops or runs code out of line.
+    pub fn slice_to(&self, meaning: Meaning) -> Option<(Code, Vec<usize>)> {
+        let out = self.output_of(meaning).filter(|_| !self.pixel)?;
+        let loops = [op::LOOP, op::REP, op::CALL, op::CALLNZ];
+        if self.steps.iter().any(|step| loops.contains(&step.op)) {
+            return None;
+        }
+        let mut needed = HashSet::from([out]);
+        let mut kept = Vec::new();
+        for step in self.steps.iter().rev() {
+            if step.kind != u32::MAX && !needed.contains(&(step.kind, step.number)) {
+                continue;
+            }
+            needed.extend(step.sources.iter().map(|source| (source.kind, source.number)));
+            kept.push(step.clone());
+        }
+        kept.reverse();
+        let sources = kept.iter().flat_map(|step| &step.sources);
+        let constants: Vec<&Source> =
+            sources.filter(|source| source.kind == register::CONSTANT).collect();
+        if constants.iter().any(|source| source.odd) {
+            return None;
+        }
+        let mut rows: Vec<usize> = constants.iter().map(|source| source.number).collect();
+        rows.retain(|row| !self.own.contains_key(row));
+        rows.sort_unstable();
+        rows.dedup();
+        Some((Code { steps: kept, ..self.clone() }, rows))
+    }
+
     /// Which of a vertex shader's outputs are the colour a vertex was given, or the same all over: those that may come
     /// from its first colour, and know nothing of the way the surface faces or of light baked into its vertices. (That
     /// colour may be weaker here than there, as that of sparks is that go out far away.)
@@ -1131,6 +1176,9 @@ pub struct Look {
     /// Where the colours of its vertices (`paint`) say how much of each of three colours the shader blends, not how
     /// bright it is, as a dye by a mask: its tint with none of them, and with all of red, green or blue alone.
     pub dye: Option<[[f32; 3]; 4]>,
+    /// Where the texture's red, green and blue show crossed, as a mask's that say how much of each of three colours
+    /// there is: how much of each of them each colour it gives out has (by its share of the light that falls on it).
+    pub crossed: Option<[[f32; 3]; 3]>,
 }
 
 impl Look {
@@ -1170,6 +1218,8 @@ struct Given<'a> {
     means: &'a [Option<[f32; 4]>],
     /// What the red, green and blue of the vertices' colours are taken to be; `None`: full, as they are most.
     dye: Option<[f32; 3]>,
+    /// Of the texture followed, only this one of its red, green and blue is; the others are nothing.
+    channel: Option<usize>,
 }
 
 /// What a pixel shader is followed for.
@@ -1202,7 +1252,16 @@ impl<'a> Given<'a> {
         means: &'a [Option<[f32; 4]>],
     ) -> Self {
         let part = code.mix.map(|mix| (mix.by, mix.part, 0.0));
-        Given { constants, paints, part, others: None, known: None, means, dye: None }
+        Given {
+            constants,
+            paints,
+            part,
+            others: None,
+            known: None,
+            means,
+            dye: None,
+            channel: None,
+        }
     }
 }
 
@@ -1236,6 +1295,7 @@ fn mix(code: &Code) -> Option<Mix> {
                 known: None,
                 means: &[],
                 dye: None,
+                channel: None,
             };
             shown(code, given, Some(texture)).filter(|look| look.shows())
         };
@@ -1273,12 +1333,23 @@ pub fn look(
         bound.iter().filter_map(|sampler| shown(code, given, Some(*sampler))).collect();
     let rank = |look: &Look| (look.place.is_some(), look.shows(), look.own_alpha);
     let best = textured.iter().map(rank).max();
-    let textured = best.and_then(|best| textured.into_iter().find(|look| rank(look) == best));
+    // and of those alike, best one whose colours it shows as they are, not crossed as a mask's (each one looked at is
+    // the shader run three times more, so only until one is found)
+    let alike = textured.into_iter().filter(|look| best == Some(rank(look)));
+    let (mut textured, mut first_crossed) = (None, None);
+    for mut one in alike {
+        if !crossed(code, given, &mut one) {
+            textured = Some(one);
+            break;
+        }
+        first_crossed.get_or_insert(one);
+    }
+    let textured = textured.or(first_crossed);
     let shaped = || bound.iter().find_map(|sampler| shape(code, given, *sampler));
     let mut found = textured.or_else(shaped).or_else(|| shown(code, given, None))?;
     found.mirrored = mirrored(code, constants, traits.mirrored_by);
     // (worked out of the one chosen only: each dye is the shader run once more)
-    if found.paint.is_some() && found.texture.is_some() {
+    if found.paint.is_some() && found.texture.is_some() && found.crossed.is_none() {
         found.dye = dyes(code, given, found.texture, &found);
     }
     Some(found)
@@ -1633,14 +1704,21 @@ fn shape(code: &Code, given: Given, texture: usize) -> Option<Look> {
         covered: false,
         own_alpha: true,
         dye: None,
+        crossed: None,
     })
 }
 
 /// What a shader gives out, as far as it can be told.
-fn run(
+fn run(code: &Code, given: Given, followed: Followed) -> Option<Ran> {
+    run_to(code, given, followed, (register::PIXEL_OUT, 0))
+}
+
+/// What a shader gives out in that register, as far as it can be told.
+fn run_to(
     code: &Code,
-    Given { constants, paints, part, others, known, means, dye }: Given,
+    Given { constants, paints, part, others, known, means, dye, channel }: Given,
     followed: Followed,
+    to: (u32, usize),
 ) -> Option<Ran> {
     let mut powers = Vec::new();
     let mut registers: HashMap<(u32, usize), [Value; 4]> = HashMap::new();
@@ -1772,7 +1850,10 @@ fn run(
                 let Some(from) = from else { return Value::default() };
                 let which = step.sources[1].from[i];
                 if Followed::Texture(from) == followed {
-                    return Value::whole(which);
+                    return match channel {
+                        Some(only) if which != only && which < ALPHA => Value::known(0.0),
+                        _ => Value::whole(which),
+                    };
                 }
                 let known = known.filter(|(at, _)| *at == from).map(|(_, all)| all[which]);
                 // (one not known is still a texture: from nothing to full, and what it has on the whole, if that is
@@ -1823,7 +1904,7 @@ fn run(
         }
     }
 
-    Some(Ran { out: *registers.get(&(register::PIXEL_OUT, 0))?, place, powers, zeroed })
+    Some(Ran { out: *registers.get(&to)?, place, powers, zeroed })
 }
 
 /// How many times as small a number counts as none.
@@ -1858,6 +1939,7 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
         covered: false,
         own_alpha: texture.is_some() && matches!(out[3].part, Some((ALPHA, _))),
         dye: None,
+        crossed: None,
     };
     // A texture whose every colour it multiplies with nothing, and whose alpha says where the surface is, makes it
     // black there, whatever light or fog is added after
@@ -1893,9 +1975,10 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
                 seen = true;
                 look.glow.plain[i] = known.max(0.0);
             }
-            // (with a dye that leaves a colour out, the texture's is nothing there)
+            // (with a dye that leaves a colour out, the texture's is nothing there; with one of the texture's colours
+            // alone, what does not have it has nothing of it)
             (Some(_), Value { known: Some(known), .. })
-                if given.dye.is_some() && known.abs() <= LEAST => {}
+                if (given.dye.is_some() && known.abs() <= LEAST) || given.channel.is_some() => {}
             (Some(_), _) => return None,
             (None, _) => return None,
         }
@@ -1910,6 +1993,82 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
     let own = look.paint.filter(|_| !told);
     look.paint_alpha = first(paints, out[3].paints, true).or(first(paints, colors, true)).or(own);
     Some(look)
+}
+
+/// Where a vertex shader makes the colour its vertices are given over into another, as from a mask whose red, green
+/// and blue say how much of each of three colours there is: what it gives out as `meaning` where those are nothing, and
+/// where each of them is full alone (best of the steps [`Code::slice_to`] leaves). `None`: where it gives them out as
+/// they are, or each so many times as it is, or where that cannot be told.
+pub fn vertex_dye(code: &Code, constants: &[[f32; 4]], meaning: Meaning) -> Option<[[f32; 3]; 4]> {
+    let to = code.output_of(meaning).filter(|_| !code.pixel)?;
+    let paints = [Paint { meaning: (COLOR, 0), color: true, alpha: true }];
+    let made = |dye: [f32; 3]| -> Option<[f32; 3]> {
+        let given = Given { dye: Some(dye), ..Given::new(code, constants, &paints, &[]) };
+        let ran = run_to(code, given, Followed::Nothing, to)?;
+        let known = |value: &Value| value.known.filter(|_| value.part.is_none());
+        Some([known(&ran.out[0])?, known(&ran.out[1])?, known(&ran.out[2])?])
+    };
+    let corners =
+        [made([0.0; 3])?, made([1.0, 0.0, 0.0])?, made([0.0, 1.0, 0.0])?, made([0.0, 0.0, 1.0])?];
+    let none = |n: &f32| n.abs() <= 0.01;
+    let plain = corners[0].iter().all(none)
+        && (1..4).all(|at| (0..3).all(|i| i + 1 == at || none(&corners[at][i])));
+    (!plain).then_some(corners)
+}
+
+/// How many times as much as the most of them one colour given out may have of another of the texture's colours than
+/// its own, and the texture still count as showing its colours as they are (not crossed).
+const CROSSING: f32 = 0.05;
+
+/// How far apart a texture's red, green and blue may be on the whole for it to count as grey.
+const GREY: f32 = 0.02;
+
+/// Whether the shader shows the look's texture with its colours crossed, as a mask whose red, green and blue say how
+/// much of each of three colours there is (and which is no colour to see as it is), worked out by following each of
+/// them alone. Then the look is made over to what that shows: of a grey texture, so many times its own colours still
+/// (they are all alike); of another, one colour all over, as the texture makes it on the whole, its texture saying
+/// only how solid it is.
+fn crossed(code: &Code, given: Given, look: &mut Look) -> bool {
+    let Some(texture) = look.texture.filter(|_| !look.shape) else { return false };
+    let alone = |only: usize| shown(code, Given { channel: Some(only), ..given }, Some(texture));
+    let shares =
+        |look: &Look| [look.tint.plain, look.tint.by_alpha, look.glow.plain, look.glow.by_alpha];
+    // Of each share: for each colour it gives out, how much of each of the texture's it has
+    let mut by = [[[0.0f32; 3]; 3]; 4];
+    for (j, one) in [0, 1, 2].map(alone).iter().enumerate() {
+        let Some(one) = one else { continue };
+        for (k, share) in shares(one).into_iter().enumerate() {
+            for (i, n) in share.into_iter().enumerate() {
+                by[k][i][j] = n;
+            }
+        }
+    }
+    let most = by.as_flattened().as_flattened().iter().fold(0.0f32, |most, n| most.max(n.abs()));
+    let across = |m: &[[f32; 3]; 3]| {
+        (0..3).any(|i| (0..3).any(|j| i != j && m[i][j].abs() > CROSSING * most))
+    };
+    if most <= LEAST || !by.iter().any(across) {
+        return false;
+    }
+    let mean = given.means.get(texture).copied().flatten();
+    let grey = mean.is_some_and(|mean| {
+        let rgb = &mean[..3];
+        let (least, most) =
+            rgb.iter().fold((f32::MAX, f32::MIN), |(least, most), n| (least.min(*n), most.max(*n)));
+        most - least <= GREY
+    });
+    // (a texture not read yet counts as a third of each, as a mask that has one of three everywhere)
+    let weights = match mean {
+        _ if grey => [1.0; 3],
+        Some(mean) => [mean[0], mean[1], mean[2]],
+        None => [1.0 / 3.0; 3],
+    };
+    let mixed: [[f32; 3]; 4] =
+        by.map(|m| std::array::from_fn(|i| (0..3).map(|j| m[i][j] * weights[j]).sum()));
+    [look.tint.plain, look.tint.by_alpha, look.glow.plain, look.glow.by_alpha] = mixed;
+    look.shape = !grey;
+    look.crossed = Some(by[0]);
+    true
 }
 
 /// Of a surface whose vertices' colours its shader reads: its tint with none of their red, green and blue, and with all
@@ -3039,6 +3198,95 @@ pub(crate) mod tests {
         assert_eq!((found.texture, found.glow, found.paint), (Some(0), Share::default(), None));
         let near = found.tint.plain.iter().zip(blend).all(|(a, b)| (a - b).abs() < 1e-4);
         assert!(near && found.tint.by_alpha == [0.0; 3], "{:?} for {blend:?}", found.tint);
+    }
+
+    /// A vertex shader that makes its vertices' colours over, as a mask's: what it gives out with none of them and with
+    /// each alone, from the steps that make it only; one that gives them out as they are makes nothing over.
+    #[test]
+    fn colours_a_vertex_shader_makes_over() {
+        use register::*;
+        let (x, y, z) = (0x00, 0x55, 0xaa);
+        let colour = step(op::DCL, &[1 << 31 | 10, to(INPUT, 0, ALL)]);
+        let r = |n: u32| from(TEMPORARY, n, PLAIN);
+        let code = shader(
+            VERTEX,
+            &[
+                colour.clone(),
+                step(op::MOV, &[to(OUTPUT, 0, ALL), from(CONSTANT, 7, PLAIN)]),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 0, ALL), from(INPUT, 0, x), from(CONSTANT, 1, PLAIN)],
+                ),
+                step(
+                    op::MAD,
+                    &[to(TEMPORARY, 0, ALL), from(INPUT, 0, y), from(CONSTANT, 2, PLAIN), r(0)],
+                ),
+                step(
+                    op::MAD,
+                    &[to(TEMPORARY, 0, ALL), from(INPUT, 0, z), from(CONSTANT, 3, PLAIN), r(0)],
+                ),
+                step(op::MOV, &[to(COLOR_OUT, 1, ALL), r(0)]),
+            ],
+        );
+        let constants =
+            [[0.0; 4], [0.6, 0.1, 0.1, 1.0], [0.1, 0.5, 0.1, 1.0], [0.2, 0.2, 0.4, 1.0]];
+        let (sliced, rows) = code.slice_to((COLOR, 1)).expect("a slice");
+        assert_eq!(rows, [1, 2, 3]);
+        let corners = vertex_dye(&sliced, &constants, (COLOR, 1)).expect("a dye");
+        assert_eq!(corners, [[0.0; 3], [0.6, 0.1, 0.1], [0.1, 0.5, 0.1], [0.2, 0.2, 0.4]]);
+        let plain = shader(
+            VERTEX,
+            &[colour, step(op::MOV, &[to(COLOR_OUT, 1, ALL), from(INPUT, 0, PLAIN)])],
+        );
+        assert_eq!(vertex_dye(&plain, &constants, (COLOR, 1)), None);
+    }
+
+    /// A texture whose red, green and blue say how much of each of three colours there is, lit: what is seen is those
+    /// colours as the texture has them on the whole, all over; or of a grey texture, it times all three.
+    #[test]
+    fn a_mask_of_three_colours() {
+        use register::*;
+        let [declare, sample] = texture();
+        let (x, y, z) = (0x00, 0x55, 0xaa);
+        let constant = |n: u32| from(CONSTANT, n, PLAIN);
+        let r = |n: u32| from(TEMPORARY, n, PLAIN);
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                sample,
+                step(op::MUL, &[to(TEMPORARY, 1, RGB), from(TEMPORARY, 0, x), constant(1)]),
+                step(op::MAD, &[to(TEMPORARY, 1, RGB), from(TEMPORARY, 0, y), constant(2), r(1)]),
+                step(op::MAD, &[to(TEMPORARY, 1, RGB), from(TEMPORARY, 0, z), constant(3), r(1)]),
+                step(op::MUL, &[to(TEMPORARY, 1, RGB), r(1), from(ADDRESS, 2, PLAIN)]),
+                step(op::MOV, &[to(TEMPORARY, 1, 8), constant(0)]),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), r(1)]),
+            ],
+        );
+        let constants = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.6, 0.1, 0.1, 0.0],
+            [0.1, 0.5, 0.1, 0.0],
+            [0.2, 0.2, 0.4, 0.0],
+        ];
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        let mean = [0.5, 0.3, 0.2];
+        let found = look(
+            &code,
+            &constants,
+            &[],
+            &[Some([mean[0], mean[1], mean[2], 1.0])],
+            &Traits::default(),
+        )
+        .expect("a look");
+        let whole = std::array::from_fn(|i| (0..3).map(|j| mean[j] * constants[j + 1][i]).sum());
+        assert!(found.shape && found.crossed.is_some(), "{found:?}");
+        assert!(near(found.tint.plain, whole), "{:?} for {whole:?}", found.tint);
+        assert_eq!((found.tint.by_alpha, found.glow), ([0.0; 3], Share::default()));
+        let grey = look(&code, &constants, &[], &[Some([0.4, 0.4, 0.4, 1.0])], &Traits::default())
+            .expect("a look");
+        let all = std::array::from_fn(|i| (1..4).map(|j| constants[j][i]).sum());
+        assert!(!grey.shape && near(grey.tint.plain, all), "{grey:?}");
     }
 
     #[test]
