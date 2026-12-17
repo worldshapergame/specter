@@ -475,8 +475,17 @@ fn water_over(scene: &mut Scene, height: f32, half: [f32; 2], color: [f32; 3], d
 
 /// Faces of one colour, added to a scene as a mesh of their own: each its four corners going round, and the way it faces.
 fn faces(scene: &mut Scene, all: &[([[f32; 3]; 4], [f32; 3])], color: [u8; 3]) {
+    let (texture, material) = material(color, 0);
+    faces_of(scene, all, (texture, material));
+}
+
+/// The same, of that texture and material.
+fn faces_of(
+    scene: &mut Scene,
+    all: &[([[f32; 3]; 4], [f32; 3])],
+    (texture, mut material): (Texture, Material),
+) {
     let number = scene.meshes.len() as u32;
-    let (texture, mut material) = material(color, 0);
     material.base = Some(scene.textures.len() as u32);
     let mut mesh = Mesh { name: "faces".into(), ..Mesh::default() };
     for &(corners, normal) in all {
@@ -1303,9 +1312,10 @@ fn counted(
     what: &str,
     say: Say,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let [sent, laid, cells, lost] = renderer.caustic_counts()?;
+    let [sent, laid, cells, lost, squares, explored] = renderer.caustic_counts()?;
     println!(
-        "      {what}: {sent} tiles sent paths, {laid} laid light down, {cells} patches of it"
+        "      {what}: {sent} tiles sent paths ({squares} squares many, {explored} one), {laid} laid light down, \
+         {cells} patches of it"
     );
     say(&format!("{what}: patches that found no room"), [lost as f32; 3], [0.0; 3], 0.0);
     Ok(())
@@ -1375,6 +1385,628 @@ fn throws(
     Ok(())
 }
 
+/// How wide a ball of glass is, half of it, and how far from its middle the spot it gathers the sun into lies on the
+/// floor, in its halves (a ball of index 1.5 gathers what passes near its middle 1.5 of them away, and what passes
+/// farther out nearer: so the spot is a little nearer than that).
+const LENS: f32 = 20.0;
+const LENS_FOCUS: f32 = 1.4;
+
+/// The sun 30 degrees aside over a grey floor, and a ball of clear glass so far towards the sun from a place on the floor
+/// that it gathers the sun into a spot there.
+fn lens() -> Scene {
+    let slant = 30f32.to_radians();
+    let towards = [slant.sin(), 0.0, slant.cos()];
+    let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
+    scene.sun = Some(Sun { towards, strength: [10.0; 3], radius: SUN_RADIUS, style: 0 });
+    sheet(&mut scene, 0.0, 400.0, true, {
+        let (texture, material) = material([128; 3], 0);
+        (Some(texture), material)
+    });
+    glass_ball(&mut scene, towards.map(|part| part * LENS_FOCUS * LENS));
+    scene
+}
+
+/// How far beyond the ball of glass of [`lens`] another one hangs, towards the sun, from middle to middle, in halves
+/// of either: so that the sun it gathers comes together near the first one's top.
+const LENSES_APART: f32 = 2.4;
+
+/// That, and another ball of glass so far beyond it: what the second one gathers the first one gathers again.
+fn lenses() -> Scene {
+    let mut scene = lens();
+    let towards = scene.sun.map_or([0.0, 0.0, 1.0], |sun| sun.towards);
+    glass_ball(&mut scene, towards.map(|part| part * (LENS_FOCUS + LENSES_APART) * LENS));
+    scene
+}
+
+/// A ball of clear glass [`LENS`] wide (half of it) about `middle`.
+fn glass_ball(scene: &mut Scene, middle: [f32; 3]) {
+    const ROUND: u32 = 64;
+    const RISES: u32 = 32;
+    let number = scene.meshes.len() as u32;
+    let (texture, mut material) = material([255; 3], 255);
+    (material.base, material.glow) = (Some(scene.textures.len() as u32), Glow::None);
+    (material.blend, material.alpha, material.gloss) = (Blend::Alpha, 0.5, Gloss::GLASS);
+    // (a ball closed all round: rings between a top and a bottom, each corner once)
+    let mut mesh = Mesh { name: "lens".into(), ..Mesh::default() };
+    let mut corner = |normal: [f32; 3]| {
+        let position = std::array::from_fn(|i| middle[i] + normal[i] * LENS);
+        mesh.vertices.push(Vertex { position, normal, uv: [0.5; 2], second: 0.0 });
+    };
+    corner([0.0, 0.0, 1.0]);
+    for rise in 1..RISES {
+        let (up, out) = (rise as f32 / RISES as f32 * std::f32::consts::PI).sin_cos();
+        for round in 0..ROUND {
+            let (y, x) = (round as f32 / ROUND as f32 * std::f32::consts::TAU).sin_cos();
+            corner([x * up, y * up, out]);
+        }
+    }
+    corner([0.0, 0.0, -1.0]);
+    let ring = |rise: u32, round: u32| 1 + (rise - 1) * ROUND + round % ROUND;
+    let bottom = 1 + (RISES - 1) * ROUND;
+    for round in 0..ROUND {
+        mesh.indices.extend([0, ring(1, round), ring(1, round + 1)]);
+        for rise in 1..RISES - 1 {
+            let [a, b] = [ring(rise, round), ring(rise, round + 1)];
+            let [c, d] = [ring(rise + 1, round + 1), ring(rise + 1, round)];
+            mesh.indices.extend([a, d, c, a, c, b]);
+        }
+        mesh.indices.extend([bottom, ring(RISES - 1, round + 1), ring(RISES - 1, round)]);
+    }
+    let material_number = scene.materials.len() as u32;
+    let indices = mesh.indices.len() as u32;
+    mesh.parts = vec![Part { material: material_number, first_index: 0, indices }];
+    scene.meshes.push(mesh);
+    scene.instances.push(Instance { mesh: number, transform: IN_PLACE, layer: Layer::World });
+    scene.textures.push(texture);
+    scene.materials.push(material);
+}
+
+/// How wide a square pipe of mirrors is inside, half of it, and how high; how far aside the sun is; and how far aside of
+/// the pipe the floor is seen in the open.
+const PIPE: f32 = 20.0;
+const PIPE_HIGH: f32 = 400.0;
+const PIPE_SLANT: f32 = 60.0;
+const PIPE_APART: f32 = 300.0;
+
+/// The sun [`PIPE_SLANT`] degrees aside over a grey floor, and on it a square pipe of mirrors open at the top, which the
+/// sun's light comes down by way of some 17 of them. (The pipe's side that faces the sun throws what it mirrors away from
+/// it, and its sides along the way the sun comes get none: so the floor as far aside as [`PIPE_APART`] has none of that)
+fn pipe() -> Scene {
+    pipe_of(PIPE_HIGH, PIPE)
+}
+
+/// The same, so `high`.
+fn pipe_of(high: f32, half: f32) -> Scene {
+    let slant = PIPE_SLANT.to_radians();
+    let towards = [slant.sin(), 0.0, slant.cos()];
+    let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
+    scene.sun = Some(Sun { towards, strength: [10.0; 3], radius: SUN_RADIUS, style: 0 });
+    sheet(&mut scene, 0.0, 1000.0, true, {
+        let (texture, material) = material([128; 3], 0);
+        (Some(texture), material)
+    });
+    let (texture, mut mirror) = material([0; 3], 0);
+    mirror.gloss = Gloss { reflects: 1.0, rough: 0.0, ..Gloss::MATT };
+    let (p, h) = (half, high);
+    let walls = [
+        ([[p, -p, 0.0], [p, p, 0.0], [p, p, h], [p, -p, h]], [-1.0, 0.0, 0.0]),
+        ([[-p, -p, 0.0], [-p, p, 0.0], [-p, p, h], [-p, -p, h]], [1.0, 0.0, 0.0]),
+        ([[-p, p, 0.0], [p, p, 0.0], [p, p, h], [-p, p, h]], [0.0, -1.0, 0.0]),
+        ([[-p, -p, 0.0], [p, -p, 0.0], [p, -p, h], [-p, -p, h]], [0.0, 1.0, 0.0]),
+    ];
+    faces_of(&mut scene, &walls, (texture, mirror));
+    scene
+}
+
+/// The sun that comes down the pipe of mirrors of [`pipe`] to the floor in it, for each of the sun's own on the floor in
+/// the open: all of it, as perfect mirrors give back all, however many of them it takes.
+fn piped(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let looking = |x: f32, y: f32| {
+        let from = [x, y, PIPE_HIGH + 50.0];
+        facing(from, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.025; 2])
+    };
+    let scene = pipe();
+    let seen = light(renderer, &scene, looking(0.0, 0.0))?;
+    let inside = mean(seen.iter().copied());
+    counted(renderer, "a pipe of mirrors", say)?;
+    if let Some(folder) = std::env::var_os("SPECTER_PICTURES").map(std::path::PathBuf::from) {
+        save(&folder.join("pipe_inside.png"), &seen)?;
+        // (from aside and above, all of it; and lower pipes, with fewer mirrors on the way)
+        let aside = look([[-500.0, -700.0, 900.0], [0.0, 0.0, 150.0]], 0.5);
+        save(&folder.join("pipe_aside.png"), &light(renderer, &scene, aside)?)?;
+        counted(renderer, "a pipe of mirrors, from aside", say)?;
+        // (SPECTER_PIPES: others, as high:half wide, by commas)
+        let others: Vec<(f32, f32)> = std::env::var("SPECTER_PIPES")
+            .ok()
+            .map(|all| {
+                all.split(',')
+                    .filter_map(|one| one.split_once(':'))
+                    .filter_map(|(h, p)| Some((h.parse().ok()?, p.parse().ok()?)))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![(30.0, PIPE), (100.0, PIPE)]);
+        for (high, half) in others {
+            let low = pipe_of(high, half);
+            let from = [0.0, 0.0, high + 50.0];
+            let near = facing(from, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.25 * half / PIPE; 2]);
+            let seen = light(renderer, &low, near)?;
+            save(&folder.join(format!("pipe_{high}_{half}.png")), &seen)?;
+            counted(renderer, &format!("a pipe of mirrors {high} high, {half} wide"), say)?;
+            println!("      {high} high, {half} wide: {:.4?} inside", mean(seen.iter().copied()));
+        }
+    }
+    let open = mean(light(renderer, &scene, looking(0.0, PIPE_APART))?.iter().copied());
+    let what = "the sun a pipe of mirrors brings down to the floor, for each of its own";
+    say(what, times(inside, open), [1.0; 3], 0.03);
+    Ok(())
+}
+
+/// So many frames of a scene, each on its own, after so many to settle.
+fn each_of(
+    renderer: &mut Renderer,
+    scene: &Scene,
+    camera: Camera,
+    settle: u32,
+    frames: u32,
+) -> Result<Vec<Vec<[f32; 3]>>, Box<dyn std::error::Error>> {
+    let scene = renderer.store().load(scene)?;
+    renderer.show(Some(scene));
+    let shot = Shot { camera, width: WIDTH, height: HEIGHT, view: View::Color };
+    let mut all = Vec::new();
+    for frame in 0..settle + frames {
+        renderer.still(&shot, Game::default())?;
+        if frame >= settle {
+            let pixels = renderer.light()?.1;
+            all.push(pixels.iter().map(|one| [0, 1, 2].map(|i| one[i] / GAME_WHITE)).collect());
+        }
+    }
+    Ok(all)
+}
+
+/// The brightest mean of 3 by 3 pixels, of each colour, of those that `seen` keeps, all of them.
+fn peak(pixels: &[[f32; 3]], seen: &dyn Fn(usize) -> bool) -> [f32; 3] {
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let mut best = [0.0f32; 3];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            if !(0..9).all(|k| seen((y + k / 3 - 1) * w + x + k % 3 - 1)) {
+                continue;
+            }
+            let around = (0..9).map(|k| pixels[(y + k / 3 - 1) * w + x + k % 3 - 1]);
+            let one = mean(around);
+            if one.iter().sum::<f32>() > best.iter().sum::<f32>() {
+                best = one;
+            }
+        }
+    }
+    best
+}
+
+/// What lamps throw that is bent or mirrored: through calm water (the fast way and the slow way), off a mirror, through a
+/// ball of glass, and as one moves.
+fn lamped(
+    renderer: &mut Renderer,
+    slow: &mut Renderer,
+    say: Say,
+) -> Result<(), Box<dyn std::error::Error>> {
+    lamp_calm(renderer, "the fast way", say)?;
+    lamp_calm(slow, "the slow way", say)?;
+    lamp_mirrored(renderer, say)?;
+    let mut scene = lens();
+    scene.sun = None;
+    scene.lamps = vec![lens_lamp()];
+    gathered(renderer, slow, scene, "of a lamp", say)?;
+    lamp_moves(renderer, say)
+}
+
+/// Whether a pixel of a picture from `camera` sees the ball of glass of [`lens`], or is within a unit of it.
+fn sees_lens(camera: Camera, pixel: usize) -> bool {
+    let at = |place: u32, size: u32| (place as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+    let (x, y) = (pixel as u32 % WIDTH, pixel as u32 / WIDTH);
+    let [a, b] = [at(x, WIDTH) * camera.tangent[0], -at(y, HEIGHT) * camera.tangent[1]];
+    let way: [f32; 3] =
+        std::array::from_fn(|i| camera.forward[i] + camera.right[i] * a + camera.up[i] * b);
+    let length = way.iter().map(|part| part * part).sum::<f32>().sqrt();
+    let towards = lens().sun.map_or([0.0, 0.0, 1.0], |sun| sun.towards);
+    let to: [f32; 3] = std::array::from_fn(|i| towards[i] * LENS_FOCUS * LENS - camera.position[i]);
+    let along = to.iter().zip(way).map(|(a, b)| a * b / length).sum::<f32>();
+    let square = to.iter().map(|part| part * part).sum::<f32>() - along * along;
+    along > 0.0 && square < (LENS + 1.0) * (LENS + 1.0)
+}
+
+/// Whether a pixel of a picture from `camera` sees the floor within [`LENS`] of the middle of where the ball of glass of
+/// [`lens`] gathers light.
+fn near_spot(camera: Camera, pixel: usize) -> bool {
+    let at = |place: u32, size: u32| (place as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+    let (x, y) = (pixel as u32 % WIDTH, pixel as u32 / WIDTH);
+    let [a, b] = [at(x, WIDTH) * camera.tangent[0], -at(y, HEIGHT) * camera.tangent[1]];
+    let way: [f32; 3] =
+        std::array::from_fn(|i| camera.forward[i] + camera.right[i] * a + camera.up[i] * b);
+    if way[2] >= 0.0 {
+        return false;
+    }
+    let far = -camera.position[2] / way[2];
+    let [x, y] = [0, 1].map(|i| camera.position[i] + way[i] * far);
+    x * x + y * y < LENS * LENS
+}
+
+/// Whether a pixel of a picture from `camera` sees the floor where the ball of glass of [`lens`] stands between it and
+/// the light of `scene` (its lamp, else the sun), as far as the ball is wide and a little more: its shade, where all
+/// light comes through the ball, as paths bring it.
+fn in_shade(camera: Camera, pixel: usize, scene: &Scene) -> bool {
+    let at = |place: u32, size: u32| (place as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+    let (x, y) = (pixel as u32 % WIDTH, pixel as u32 / WIDTH);
+    let [a, b] = [at(x, WIDTH) * camera.tangent[0], -at(y, HEIGHT) * camera.tangent[1]];
+    let way: [f32; 3] =
+        std::array::from_fn(|i| camera.forward[i] + camera.right[i] * a + camera.up[i] * b);
+    if way[2] >= 0.0 {
+        return false;
+    }
+    let far = -camera.position[2] / way[2];
+    let floor: [f32; 3] = std::array::from_fn(|i| camera.position[i] + way[i] * far);
+    let towards = lens().sun.map_or([0.0, 0.0, 1.0], |sun| sun.towards);
+    let middle = towards.map(|part| part * LENS_FOCUS * LENS);
+    let to_light: [f32; 3] = match scene.lamps.first() {
+        Some(lamp) => std::array::from_fn(|i| lamp.position[i] - floor[i]),
+        None => towards,
+    };
+    let length = to_light.iter().map(|part| part * part).sum::<f32>().sqrt();
+    let to: [f32; 3] = std::array::from_fn(|i| middle[i] - floor[i]);
+    let along = to.iter().zip(to_light).map(|(a, b)| a * b / length).sum::<f32>();
+    let square = to.iter().map(|part| part * part).sum::<f32>() - along * along;
+    along > 0.0 && square < (LENS + 1.0) * (LENS + 1.0)
+}
+
+/// The eye that looks at the floor under the ball of glass of [`lens`].
+fn lens_eye() -> Camera {
+    let from = [-100.0f32, 0.0, 70.0];
+    let length = (from[0] * from[0] + from[2] * from[2]).sqrt();
+    facing(from, [-from[0] / length, 0.0, -from[2] / length], [0.0, -1.0, 0.0], [0.33, 0.19])
+}
+
+/// How far from the middle of the ball of glass of [`lens`] a lamp hangs, in its halves, on the side of the sun (so
+/// that it gathers the lamp's light into a spot beyond the floor, which the floor cuts as a disc); how wide the lamp is,
+/// half of it; and how far a lamp moves at once in [`lamp_moves`].
+const LAMP_FROM_LENS: f32 = 4.0;
+const LAMP_RADIUS: f32 = 1.0;
+const LAMP_MOVES: f32 = 35.0;
+
+/// The ball of glass of [`lens`] with no sun, and a lamp over it, as bright on the floor under it as the sun there.
+fn lens_lamp() -> Lamp {
+    let towards = lens().sun.map_or([0.0, 0.0, 1.0], |sun| sun.towards);
+    let position = towards.map(|part| part * (LENS_FOCUS + LAMP_FROM_LENS) * LENS);
+    let far = (LENS_FOCUS + LAMP_FROM_LENS) * LENS;
+    Lamp { position, radius: LAMP_RADIUS, ..lamp(0.0, 10.0 * far * far) }
+}
+
+/// The light a ball of glass gathers into a spot on the floor, of the sun or a lamp: how much it changes from frame to
+/// frame where nothing moves (its noise), how bright the spot is at its brightest and how much light there is in all,
+/// each beside the slow way, which sends 64 times as many paths and adds all frames up.
+fn gathered(
+    renderer: &mut Renderer,
+    slow: &mut Renderer,
+    scene: Scene,
+    what: &str,
+    say: Say,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let camera = lens_eye();
+    let frames = each_of(renderer, &scene, camera, 120, 16)?;
+    counted(renderer, &format!("a ball of glass, {what}"), say)?;
+    let count = frames.len() as f32;
+    let pixels = frames[0].len();
+    let still: Vec<[f32; 3]> = (0..pixels)
+        .map(|at| std::array::from_fn(|i| frames.iter().map(|one| one[at][i]).sum::<f32>() / count))
+        .collect();
+    let (mut changes, mut all) = (0.0f64, 0.0f64);
+    // (and of that, how much is where the ball is seen, near where it gathers light, and elsewhere: where the noise is;
+    // and how much is where the ball decides the light, seen or in its shade, where paths bring it)
+    let mut parts = [0.0f64; 3];
+    let (mut ball_changes, mut shade_changes, mut shade_all) = (0.0f64, 0.0f64, 0.0f64);
+    let mut apart_each = vec![0.0f32; pixels];
+    for at in 0..pixels {
+        let middle: f32 = still[at].iter().sum();
+        let apart: f32 =
+            frames.iter().map(|one| (one[at].iter().sum::<f32>() - middle).powi(2)).sum::<f32>()
+                / count;
+        changes += f64::from(apart.sqrt());
+        all += f64::from(middle);
+        let part = if sees_lens(camera, at) {
+            0
+        } else if near_spot(camera, at) {
+            1
+        } else {
+            2
+        };
+        parts[part] += f64::from(apart.sqrt());
+        apart_each[at] = apart.sqrt();
+        let shade = part != 0 && in_shade(camera, at, &scene);
+        if shade {
+            shade_changes += f64::from(apart.sqrt());
+            shade_all += f64::from(middle);
+        }
+        if part != 2 || shade {
+            ball_changes += f64::from(apart.sqrt());
+        }
+    }
+    let noise = (changes / all.max(1e-12)) as f32;
+    let by_ball = (ball_changes / all.max(1e-12)) as f32;
+    let shaded = (shade_changes / shade_all.max(1e-12)) as f32;
+    let shares = parts.map(|part| (part / changes.max(1e-12)) as f32);
+    println!(
+        "      {what}: of the noise {:.2} where the ball is seen, {:.2} near its spot, {:.2} elsewhere",
+        shares[0], shares[1], shares[2]
+    );
+    let right = light_over(slow, &scene, camera, 4 * FRAMES)?;
+    // (of the floor only, and only near where the ball gathers light: not where the ball itself is seen, with the sun or
+    // the lamp it mirrors, nor the odd bright pixel of the slow way far from it)
+    let floor = |pixel: usize| !sees_lens(camera, pixel) && near_spot(camera, pixel);
+    let [found, wanted] = [peak(&still, &floor), peak(&right, &floor)];
+    if let Some(folder) = std::env::var_os("SPECTER_PICTURES").map(std::path::PathBuf::from) {
+        let name = what.replace(' ', "_");
+        // (how much each pixel changes from frame to frame, 1 where that is a fifth of the light on the whole)
+        let mean = (all / pixels as f64) as f32;
+        let changing: Vec<[f32; 3]> =
+            apart_each.iter().map(|apart| [apart / (0.2 * mean).max(1e-12); 3]).collect();
+        save(&folder.join(format!("lens_{name}_noise.png")), &changing)?;
+        for (kind, pixels) in [("live", &still), ("slow", &right)] {
+            save(&folder.join(format!("lens_{name}_{kind}.png")), pixels)?;
+            let dim: Vec<[f32; 3]> = pixels.iter().map(|one| one.map(|part| part / 16.0)).collect();
+            save(&folder.join(format!("lens_{name}_{kind}_dim.png")), &dim)?;
+        }
+    }
+    println!(
+        "      {what}: noise {noise:.4} of all light, {by_ball:.4} where the ball decides it, {shaded:.4} of that in its shade; brightest {found:.3?}, the slow way {wanted:.3?}"
+    );
+    // (where the ball decides the light: where it is seen, near its spot and in its shade, as a share of all light. Where
+    // the light falls straight it changes by the plain paths of the eye, which the denoiser takes away, not by these
+    // paths; and in the shade there is light from all round too. 1 less that is to be 1, give or take 0.03)
+    say(
+        &format!("how steady the light a ball of glass decides is from frame to frame, {what}"),
+        [1.0 - by_ball; 3],
+        [1.0; 3],
+        0.03,
+    );
+    say(
+        &format!(
+            "the brightest of the spot a ball of glass gathers {what} into, beside the slow way"
+        ),
+        found,
+        wanted,
+        0.1,
+    );
+    say(
+        &format!("all light seen under a ball of glass, {what}, beside the slow way"),
+        mean(still.iter().copied()),
+        mean(right.iter().copied()),
+        0.02,
+    );
+    Ok(())
+}
+
+/// The last `kept` of `count` frames of what is shown, with the game's lamps.
+fn game_frames(
+    renderer: &mut Renderer,
+    shot: &Shot,
+    lamps: &[Lamp],
+    count: u32,
+    kept: u32,
+) -> Result<Vec<Vec<[f32; 3]>>, Box<dyn std::error::Error>> {
+    let mut all = Vec::new();
+    for frame in 0..count {
+        renderer.still(shot, Game { lamps, ..Game::default() })?;
+        if frame + kept >= count {
+            let pixels = renderer.light()?.1;
+            all.push(pixels.iter().map(|one| [0, 1, 2].map(|i| one[i] / GAME_WHITE)).collect());
+        }
+    }
+    Ok(all)
+}
+
+/// The mean of each pixel over frames.
+fn still_of(frames: &[Vec<[f32; 3]>]) -> Vec<[f32; 3]> {
+    let count = frames.len() as f32;
+    (0..frames[0].len())
+        .map(|at| std::array::from_fn(|i| frames.iter().map(|one| one[at][i]).sum::<f32>() / count))
+        .collect()
+}
+
+/// A lamp of the game moves at once, aside of the ball of glass of [`lens`]: the spot it gathers moves with it. Within
+/// two frames as good as all of its light is at the new place, and as good as none at the old one.
+fn lamp_moves(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let mut scene = lens();
+    scene.sun = None;
+    let loaded = renderer.store().load(&scene)?;
+    renderer.show(Some(loaded));
+    let shot = Shot { camera: lens_eye(), width: WIDTH, height: HEIGHT, view: View::Color };
+    let before = lens_lamp();
+    let mut after = lens_lamp();
+    after.position[1] += LAMP_MOVES;
+    let was = still_of(&game_frames(renderer, &shot, std::slice::from_ref(&before), 120, 16)?);
+    let soon = game_frames(renderer, &shot, std::slice::from_ref(&after), 2, 2)?;
+    let now = still_of(&game_frames(renderer, &shot, std::slice::from_ref(&after), 120, 16)?);
+    let sum = |one: &[f32; 3]| one.iter().sum::<f32>();
+    let most = was.iter().chain(&now).map(sum).fold(0.0, f32::max);
+    // Where the spot was and not now, and where it is now and was not
+    let left: Vec<usize> =
+        (0..was.len()).filter(|&at| sum(&was[at]) - sum(&now[at]) > 0.2 * most).collect();
+    let came: Vec<usize> =
+        (0..was.len()).filter(|&at| sum(&now[at]) - sum(&was[at]) > 0.2 * most).collect();
+    let over = |pixels: &[[f32; 3]], at: &[usize]| {
+        at.iter().map(|&at| f64::from(sum(&pixels[at]))).sum::<f64>()
+    };
+    for (frame, seen) in soon.iter().enumerate() {
+        let stays = (over(seen, &left) - over(&now, &left))
+            / (over(&was, &left) - over(&now, &left)).max(1e-12);
+        let comes = (over(seen, &came) - over(&was, &came))
+            / (over(&now, &came) - over(&was, &came)).max(1e-12);
+        println!(
+            "      {} frame(s) after a lamp moved {LAMP_MOVES} units: {:.3} of its spot's light still at the old \
+             place ({} pixels), {:.3} at the new ({} pixels)",
+            frame + 1,
+            stays,
+            left.len(),
+            comes,
+            came.len()
+        );
+        if frame + 1 == 2 {
+            // (with too few pixels to tell, it is wrong too)
+            let few = left.len().min(came.len()) < 20;
+            let [stays, comes] = if few { [1.0, 0.0] } else { [stays as f32, comes as f32] };
+            say(
+                "light a lamp's spot leaves where it was, 2 frames after the lamp moved",
+                [1.0 - stays; 3],
+                [1.0; 3],
+                0.1,
+            );
+            say("light it brings where it is now, by then", [comes; 3], [1.0; 3], 0.1);
+        }
+    }
+    Ok(())
+}
+
+/// How high a lamp hangs over calm water in [`lamp_calm`], in meters.
+const LAMP_OVER: f32 = 4.0;
+
+/// A lamp straight over calm pure water, and its light on the dark floor under it, right below, seen from within the
+/// water, beside the same in air: through the surface goes what exact Fresnel lets in, as it falls upright, spread as
+/// if the floor were as far under the water as the water is deep over n (the light bends towards upright on the way in,
+/// so it spreads less beyond), less what the water takes on the way down and up to the eye; seen n squared less bright
+/// from within it. The lamp's light that would have come straight through the water is not counted again.
+fn lamp_calm(
+    renderer: &mut Renderer,
+    way: &str,
+    say: Say,
+) -> Result<(), Box<dyn std::error::Error>> {
+    lamp_calm_at(renderer, way, DEEP_FLOOR, EYE_OVER, say)
+}
+
+/// The same, with the floor `deep` metres under the water and the eye `eye` metres over the floor.
+fn lamp_calm_at(
+    renderer: &mut Renderer,
+    way: &str,
+    deep: f32,
+    eye: f32,
+    say: Say,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut dry = Scene { units_per_meter: 40.0, ..Scene::default() };
+    let meter = dry.units_per_meter;
+    let (wide, floor, dark) = (4000.0, -deep * meter, 20);
+    sheet(&mut dry, floor, wide, true, {
+        let (texture, material) = material([dark; 3], 0);
+        (Some(texture), material)
+    });
+    let over = LAMP_OVER * meter;
+    // (as bright on the floor in air as the sun in `calm`)
+    let strength = 10.0 * (over - floor) * (over - floor);
+    dry.lamps = vec![Lamp { radius: LAMP_RADIUS, ..lamp(over, strength) }];
+    let mut wet = dry.clone();
+    water(&mut wet, 0.0, wide, [0.0; 3], 1e9);
+    let from = [0.0, 0.0, floor + eye * meter];
+    let camera = facing(from, [0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [16.0 / 90.0, 0.1]);
+    let [dry, wet] = [dry, wet].map(|scene| light(renderer, &scene, camera));
+    counted(renderer, &format!("a lamp over calm water, {way}"), say)?;
+    let (each_dry, each_wet) = (dry?, wet?);
+    let [dry, wet] = [mean(each_dry.iter().copied()), mean(each_wet.iter().copied())];
+    let white = spectral::light([1.0; 3]);
+    let ground = spectral::surface([linear(dark); 3]);
+    let n = optics::WATER.n[4];
+    let spread = ((LAMP_OVER + deep) / (LAMP_OVER + deep / n)).powi(2);
+    let lets = (1.0 - optics::dielectric(1.0, n)) / (n * n) * spread;
+    let seen = |band: usize| white[band] * ground[band];
+    let through =
+        |band: usize| seen(band) * lets * (-optics::WATER.takes[band] * (deep + eye)).exp();
+    let [right, all] = [
+        spectral::color(&std::array::from_fn(through)),
+        spectral::color(&std::array::from_fn(seen)),
+    ];
+    let found = std::array::from_fn(|i| wet[i] / dry[i].max(1e-12));
+    let right = std::array::from_fn(|i| right[i] / all[i]);
+    let what = format!("a lamp {LAMP_OVER} m over calm water {deep} m deep, under it, {way}");
+    // (pixel by pixel, beside what is right: grey where it is, a quarter brighter for each tenth more)
+    if let Some(folder) = std::env::var_os("SPECTER_PICTURES").map(std::path::PathBuf::from) {
+        let want = (right[0] + right[1] + right[2]) / 3.0;
+        let each: Vec<f32> = each_dry
+            .iter()
+            .zip(&each_wet)
+            .map(|(d, w)| {
+                w.iter().sum::<f32>() / d.iter().sum::<f32>().max(1e-12) / want.max(1e-12)
+            })
+            .collect();
+        let high = each.iter().filter(|&&one| one > 1.05).count();
+        let low = each.iter().filter(|&&one| one < 0.95).count();
+        println!(
+            "      {deep} m, {way}: {high} pixels 5% too bright, {low} 5% too dark, of {}",
+            each.len()
+        );
+        let shown: Vec<[f32; 3]> =
+            each.iter().map(|&one| [((one - 1.0) * 2.5 + 0.5).clamp(0.0, 1.0); 3]).collect();
+        let name = format!("lampwater_{}_{deep}.png", way.replace(' ', "_"));
+        save(&folder.join(name), &shown)?;
+    }
+    say(&what, found, right, 0.02);
+    Ok(())
+}
+
+/// Where a lamp hangs over the floor before the wall of [`lamp_mirrored`], and how bright it is.
+const MIRRORED_LAMP: [f32; 3] = [40.0, 0.0, 60.0];
+const MIRRORED_STRENGTH: f32 = 900_000.0;
+
+/// A lamp over a mirror on the floor before a wall, and the wall beside it, with or without the mirror; or only a lamp
+/// as far under the floor as that one is over it, the one an eye sees in the mirror.
+fn lamp_wall(mirror: bool, under: bool) -> Scene {
+    let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
+    let x = -WALL;
+    let wall = [[x, -400.0, -100.0], [x, 400.0, -100.0], [x, 400.0, 600.0], [x, -400.0, 600.0]];
+    faces(&mut scene, &[(wall, [1.0, 0.0, 0.0])], [180; 3]);
+    if mirror {
+        let (texture, mut material) = material([0; 3], 0);
+        material.gloss = Gloss { reflects: 1.0, rough: 0.0, ..Gloss::MATT };
+        sheet(&mut scene, 0.0, THROWER, true, (Some(texture), material));
+    }
+    let [a, b, c] = MIRRORED_LAMP;
+    let position = [a, b, if under { -c } else { c }];
+    scene.lamps = vec![Lamp { position, radius: LAMP_RADIUS, ..lamp(0.0, MIRRORED_STRENGTH) }];
+    scene
+}
+
+/// What a mirror on the floor throws of a lamp onto a wall, beside the lamp's own light there, is all the light of the
+/// lamp an eye sees in the mirror: of one as far under the floor, where the way from the wall to that one crosses the
+/// mirror.
+fn lamp_mirrored(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let from = [BEFORE_WALL - WALL, 0.0, EYE_HIGH];
+    let camera = facing(from, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], SEES);
+    let with = light(renderer, &lamp_wall(true, false), camera)?;
+    counted(renderer, "a lamp over a mirror before a wall", say)?;
+    let without = light(renderer, &lamp_wall(false, false), camera)?;
+    let under = light(renderer, &lamp_wall(false, true), camera)?;
+    // The pixels whose place on the wall sees the lamp under the floor through the mirror, not near its edges
+    let at = |place: u32, size: u32| (place as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+    let inside = |pixel: usize| {
+        let (x, y) = (pixel as u32 % WIDTH, pixel as u32 / WIDTH);
+        let wall = [
+            -WALL,
+            BEFORE_WALL * SEES[0] * at(x, WIDTH),
+            EYE_HIGH - BEFORE_WALL * SEES[1] * at(y, HEIGHT),
+        ];
+        let image = [MIRRORED_LAMP[0], MIRRORED_LAMP[1], -MIRRORED_LAMP[2]];
+        let part = wall[2] / (wall[2] - image[2]);
+        let cross: [f32; 2] = std::array::from_fn(|i| wall[i] + (image[i] - wall[i]) * part);
+        wall[2] > 0.0 && cross.iter().all(|side| side.abs() < THROWER - 5.0)
+    };
+    let kept: Vec<usize> = (0..with.len()).filter(|&pixel| inside(pixel)).collect();
+    let thrown =
+        mean(kept.iter().map(|&pixel| std::array::from_fn(|i| with[pixel][i] - without[pixel][i])));
+    let seen = mean(kept.iter().map(|&pixel| under[pixel]));
+    println!("      {} pixels see the lamp in the mirror", kept.len());
+    say(
+        "a lamp's light a mirror on the floor throws onto a wall, beside the lamp seen in it",
+        times(thrown, seen),
+        [1.0; 3],
+        0.03,
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = Options::from_env();
     options.model = None;
@@ -1395,8 +2027,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut wrong = 0;
     let mut say = |what: &str, found: [f32; 3], right: [f32; 3], within: f32| {
-        // (by its share, or where there is next to nothing, by what an eye could still tell)
-        let off = found.iter().zip(right).map(|(a, b)| (a - b).abs() / b.max(0.05));
+        // (by its share, or where there is next to nothing, by what an eye could still tell; colours past what screens
+        // show have parts below 0, by their size)
+        let off = found.iter().zip(right).map(|(a, b)| (a - b).abs() / b.abs().max(0.05));
         let good = off.fold(0.0, f32::max) <= within;
         wrong += u32::from(!good);
         println!("{} {what}: {found:.4?}, to be {right:.4?}", if good { "ok   " } else { "WRONG" });
@@ -1411,11 +2044,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         parted(options, &mut say)?;
         return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
     }
+    // (or only lamps over calm water of some depths, with colours parting and not)
+    if std::env::args().nth(1).is_some_and(|only| only == "lampwater") {
+        for parts in [true, false] {
+            let gpu = Gpu::new(specter_testbed::device()?)?;
+            let mut renderer = Renderer::new(gpu, Options { parts, ..options })?;
+            for deep in [0.5f32, 2.0, 6.0] {
+                let way = if parts { "parting" } else { "not parting" };
+                lamp_calm_at(&mut renderer, way, deep, deep / 2.0, &mut say)?;
+            }
+        }
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
+    }
+    // (or only the pipe of mirrors, with pictures where SPECTER_PICTURES says)
+    if std::env::args().nth(1).is_some_and(|only| only == "pipe") {
+        piped(&mut renderer, &mut say)?;
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
+    }
     if std::env::args().nth(1).is_some_and(|only| only == "caustics") {
         calm(&mut renderer, "the fast way", &mut say)?;
         calm(&mut slow, "the slow way", &mut say)?;
         unbent(options, &mut say)?;
         throws(&mut renderer, &mut slow, &mut say)?;
+        gathered(&mut renderer, &mut slow, lens(), "in the sun", &mut say)?;
+        gathered(&mut renderer, &mut slow, lenses(), "behind another", &mut say)?;
+        piped(&mut renderer, &mut say)?;
+        lamped(&mut renderer, &mut slow, &mut say)?;
         return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
     }
     // With white all that comes back is what went in, so nothing is lost but to what shines: a part of 1 over the same
@@ -1654,6 +2308,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     calm(&mut slow, "the slow way", &mut say)?;
     unbent(options, &mut say)?;
     throws(&mut renderer, &mut slow, &mut say)?;
+    gathered(&mut renderer, &mut slow, lens(), "in the sun", &mut say)?;
+    // What a ball of glass gathers that another gathered, and the sun down a pipe of mirrors, however many it takes
+    gathered(&mut renderer, &mut slow, lenses(), "behind another", &mut say)?;
+    piped(&mut renderer, &mut say)?;
+    // And what lamps throw that way
+    lamped(&mut renderer, &mut slow, &mut say)?;
     // Looking straight down through a box of glass 20 cm high at what only shines, white: its faces give back and let through
     // by exact Fresnel at the index its gloss says, light goes back and forth between them, and on the way the glass takes
     // what the game's colour says gets through its mean thickness, or what window glass takes where that is more: glass

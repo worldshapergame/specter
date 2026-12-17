@@ -131,10 +131,10 @@ void main(uint3 id : SV_DispatchThreadID)
         Skin skin = Skin.of(lit.normal, -way.along, gloss, even.brightness() * PI, clear.brightness());
         float mirrored;
         Bands falls = sunOn(lit, skin, random, mirrored, looked);
+        way.found = way.found + falls * (even + clear * mirrored);
+        falls = lampsOn(lit, skin, true, looked, random, mirrored);
+        way.found = way.found + falls * (even + clear * mirrored);
         looked = false;
-        way.found = way.found + falls * (even + clear * mirrored);
-        falls = lampsOn(lit, skin, true, random, mirrored);
-        way.found = way.found + falls * (even + clear * mirrored);
         float glance = skin.clear * part;
         glance /= max(glance + skin.even, 1e-12);
         float3 along;
@@ -168,5 +168,5 @@ void main(uint3 id : SV_DispatchThreadID)
     if (frame->summed > 1)
         all += *sum;
     *sum = all;
-    light[pixel] = float4(clamp(wide(all.rgb) / all.a * frame->held, 0, MOST_HELD), 1);
+    light[pixel] = float4(heldOf(wide(all.rgb) / all.a * frame->held), 1);
 }

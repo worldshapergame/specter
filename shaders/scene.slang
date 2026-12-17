@@ -307,6 +307,31 @@ struct CausticTile
     uint run;    // in how many frames in a row they were
     uint lit;    // the frame a path last laid light down where it is, or 0
     uint mirrors; // the frame something under it was last found to mirror the sun's light onto something else, or 0
+    // Of its 8 by 8 squares, one bit each (the first row in the lowest bits): those a path sent from it this frame met
+    // something that bends or mirrors the sun's light under, and those found so in each of the two frames before
+    uint marksLow;
+    uint marksHigh;
+    uint2 found;
+    uint2 foundBefore;
+    // Of the squares, the same of where it is on the plane: those a path laid light down in, in this frame, since the
+    // last LANDED_EVERY frames began, and in those before
+    uint2 landing;
+    uint2 landed;
+    uint2 landedBefore;
+    // Of a lamp's tile: the squares sent many paths, each decided anew only in the frames it is its turn (so that one
+    // sent one path in turn, standing for the frames until its next turn, is not sent many in those too)
+    uint2 sending;
+};
+
+// A lamp that paths are sent from as from the sun, kept from frame to frame (shaders/caustics_plan.slang).
+struct CausticLamp
+{
+    float3 place;
+    uint lamp;    // its number in the frame's lamps, 1 more; 0: none
+    uint carried; // as the lamp has it
+    uint since;   // in how many frames in a row it was sent paths, this one too
+    uint moved;   // the last frame it moved or turned in
+    uint way;     // where it shines to, packed (`packWay`), to see whether it turns
 };
 
 // The work for passes that find out only on the card, and what is kept from frame to frame.
@@ -316,9 +341,12 @@ struct CausticWork
     uint sent;   // how many tiles they are sent from
     uint3 keep;  // groups of patches to go through
     uint laid;   // how many paths laid their light down
+    uint squares; // how many squares of the tiles are sent many paths, in a grid
+    uint explored; // and how many only one, to find out whether anything under them bends or mirrors the sun's light
     // (kept from frame to frame)
     uint cells;  // how many places are taken
     uint lost;   // how often a patch found no room, ever
+    float lampLight; // what the brightest lamp paths are sent from brings one metre away, on each unit of a surface
 };
 
 struct Caustics
@@ -326,11 +354,15 @@ struct Caustics
     uint* keys;    // for each place: 0, or what the patch kept there is known by
     uint* sums;    // what came to it in this frame of each wavelength, in steps
     Bands* held;   // what is known of the light that falls on each unit of its surface
-    uint* states;  // in how many frames that was found, and CAUSTIC_MOVING
+    uint* states;  // in how many frames that was found, CAUSTIC_MOVING, CAUSTIC_ROSE and CAUSTIC_FELL
     uint* reached; // the frame the eye last looked for light on it
+    float* squared; // what is known of the square of how bright what comes to it is, all wavelengths together
     CausticTile* tiles;
     uint* send;    // for each tile: the frame it is to be sent paths in
     uint* list;    // the tiles sent paths in this frame
+    uint* squares; // and their squares: from the first on, those sent many; from the last back, those sent one
+    CausticLamp* sources; // the lamps paths are sent from
+    uint* lampsLit; // for each place in a coarse grid over the world: the frame a path from a lamp last laid light there
     CausticWork* work;
     float3 towards; // the way to the sun when the tiles were laid out, which their plane faces
     uint paths;    // how many to send in a frame
@@ -553,17 +585,26 @@ float3 narrow(float3 c)
 // the cleaning spreads over all that looks alike.
 static const float MOST_HELD = 60000;
 
-// Light as it goes into the traced picture: no more than a pixel can hold. (What is no number is none.)
+// Light no brighter than a pixel can hold, of the same colour: what is brighter is dimmed as a whole, as it would not
+// be the same colour if only its brightest part were. (What is no number is none, and what is endless very much)
+float3 heldOf(float3 c)
+{
+    c = clamp(select(isnan(c), 0, c), -1e30, 1e30);
+    float most = max(c.r, max(c.g, c.b));
+    return max(most > MOST_HELD ? c * (MOST_HELD / most) : c, 0);
+}
+
+// Light as it goes into the traced picture: no more than a pixel can hold.
 float3 exposed(Bands bands)
 {
-    float3 c = wide(bands.color()) * frame->held;
-    return clamp(select(isnan(c), 0, c), 0, MOST_HELD);
+    float3 c = bands.color();
+    return heldOf(wide(clamp(select(isnan(c), 0, c), -1e30, 1e30)) * frame->held);
 }
 
 // Light added to what a pixel holds already: the sum, too, no more than it can hold.
 void lighten(uint2 pixel, float3 more)
 {
-    light[pixel] = float4(min(light[pixel].rgb + more, MOST_HELD), 1);
+    light[pixel] = float4(heldOf(light[pixel].rgb + more), 1);
 }
 
 float3 unpackDirection(uint packed)

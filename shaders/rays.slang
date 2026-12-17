@@ -1085,7 +1085,7 @@ Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored, bool lo
         covers = causticsCover(lit.place, far, causticAside(mediumEta(m), (m.flags & MATERIAL_SOLID) != 0), looked);
     }
     bool known;
-    Bands bent = causticAt(lit.place, lit.flat, looked, known);
+    Bands bent = causticAt(lit.place, lit.flat, looked, FROM_SUN, wet.medium == 0, known);
     if (wet.medium != 0 && !(covers && known))
         return falls;
     if (wet.medium != 0)
@@ -1185,8 +1185,50 @@ Bands glowOn(Lit lit, Skin skin, uint which, inout Random random, out float mirr
 // How far what the viewer holds is from whatever of them could be in its light, in meters.
 static const float HOLD = 0.4;
 
-// All lamps' light on a surface: one of them, picked by how much it would bring, for all; and so that of what else `glows`.
+// What water and clear solids bent of lamps' light to a surface, or mirrors turned, as the paths shaders/caustics.slang
+// sends from the lamps it picks found; `known`: whether that is known there. If `looked`, patches for it are made where
+// those paths came near of late.
+Bands lampsBent(Lit lit, bool looked, out bool known)
+{
+    known = false;
+    if ((frame->flags & FRAME_CAUSTICS) == 0 || lit.far)
+        return Bands(0);
+    return causticAt(lit.place, lit.flat, looked, FROM_LAMPS, known);
+}
+
+// Whether a lamp's light that went through water or a clear solid on its way to a surface comes from shaders/caustics.slang's
+// paths there, and is to be left out where it comes straight.
+bool lampBentThere(Lit lit, uint which, Wet wet)
+{
+    if (wet.medium == 0 || (frame->flags & FRAME_CAUSTICS) == 0 || lit.far || !lampBends(which))
+        return false;
+    bool known;
+    causticAt(lit.place, lit.flat, false, FROM_LAMPS, known);
+    return known;
+}
+
+// All lamps' light on a surface: one of them, picked by how much it would bring, for all; and so that of what else `glows`;
+// and what water and clear solids bent of it, and mirrors turned. (That is taken as matt: only what came straight is
+// mirrored)
 Bands lampsOn(Lit lit, Skin skin, bool glows, inout Random random, out float mirrored)
+{
+    return lampsOn(lit, skin, glows, false, random, mirrored);
+}
+
+// The same; and if `looked`, patches of the light lamps' paths bring are made there, where they came near of late.
+Bands lampsOn(Lit lit, Skin skin, bool glows, bool looked, inout Random random, out float mirrored)
+{
+    bool known;
+    Bands bent = lampsBent(lit, looked, known);
+    Bands falls = lampsStraight(lit, skin, glows, random, mirrored);
+    if (bent.most() <= 0)
+        return falls;
+    mirrored *= falls.brightness() / max(falls.brightness() + bent.brightness(), 1e-30);
+    return falls + bent;
+}
+
+// The same, of what comes straight from them.
+Bands lampsStraight(Lit lit, Skin skin, bool glows, inout Random random, out float mirrored)
 {
     mirrored = 0;
     float sum = 0;
@@ -1238,7 +1280,7 @@ Bands lampsOn(Lit lit, Skin skin, bool glows, inout Random random, out float mir
     float until = max(picked.distance - lamp.holder, 0);
     Wet wet;
     through *= passage(lit.start(), picked.along, until, lit.layers(), wet);
-    if (through <= 0)
+    if (through <= 0 || lampBentThere(lit, which, wet))
         return Bands(0);
     return picked.light * wet.kept(until) * (through * sum / picks);
 }

@@ -179,7 +179,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // What water and clear solids bent to it, or mirrors turned, all over the patch, where that is known
     bool caustic = (frame->flags & FRAME_CAUSTICS) != 0 && !lit.far;
     bool kept = false;
-    Bands bent = caustic ? causticOver(lit.place, lit.flat, size, kept) : Bands(0);
+    Bands bent = caustic ? causticOver(lit.place, lit.flat, size, FROM_SUN, kept) : Bands(0);
     float upright = dot(frame->sunTowards, lit.normal);
     bool straightOnly = false;
     if (upright > 0 && dot(frame->sunTowards, lit.flat) > 0 && frame->sun.most() > 0)
@@ -220,6 +220,17 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         float bright = bent.brightness();
         direct = direct + bent;
+        aims += bright * lit.normal;
+        straight += bright;
+    }
+    // And what water and clear solids bent of lamps' light to it, or mirrors turned, where that is known: what comes
+    // straight of that is not counted above, as lampOn has it
+    bool lampsKept = false;
+    Bands fromLamps = caustic ? causticOver(lit.place, lit.flat, size, FROM_LAMPS, lampsKept) : Bands(0);
+    if (lampsKept)
+    {
+        float bright = fromLamps.brightness();
+        direct = direct + fromLamps;
         aims += bright * lit.normal;
         straight += bright;
     }

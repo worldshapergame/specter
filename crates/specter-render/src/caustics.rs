@@ -10,13 +10,23 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 
-/// `CAUSTIC_SLOTS` and `TILE_SLOTS` in shaders/caustic_cells.slang.
-const SLOTS: u64 = 1 << 19;
-const TILES: u64 = 16 * 16 * 10;
-/// How many bytes each of the lists in `Caustics` in shaders/scene.slang has for one place, and then for one tile.
-const EACH: [u64; 5] = [4, 32, 32, 4, 4];
-const EACH_TILE: [u64; 3] = [32, 4, 4];
+/// `CAUSTIC_SLOTS` and `ALL_TILE_SLOTS` in shaders/caustic_cells.slang: the sun's tiles, and those of the lamps that
+/// send paths.
+const SLOTS: u64 = 1 << 20;
+const SUN_TILES: u64 = 16 * 16 * 10;
+const TILES: u64 = SUN_TILES + LAMP_SOURCES * LAMP_TILES;
+/// `LAMP_SOURCES`, `LAMP_TILES` and `LAMPS_LIT_SLOTS` there, and how large a `CausticLamp` is.
+const LAMP_SOURCES: u64 = 8;
+const LAMP_TILES: u64 = 8 * 8;
+const LAMPS_LIT: u64 = 1 << 14;
+const SOURCE: u64 = 32;
+/// How many bytes each of the lists in `Caustics` in shaders/scene.slang has for one place, and then for one tile (its
+/// 8 by 8 squares in the last).
+const EACH: [u64; 6] = [4, 32, 32, 4, 4, 4];
+const EACH_TILE: [u64; 4] = [88, 4, 4, 4 * 64];
 const TILE_GROUPS: u32 = TILES.div_ceil(64) as u32;
+/// shaders/caustics_plan.slang picks the lamps with the whole group after the sun's tiles.
+const _: () = assert!(SUN_TILES.is_multiple_of(64) && TILE_GROUPS as u64 * 64 >= SUN_TILES + 64);
 
 /// The sun's way may change by so much, in radians, before the tiles are laid out anew and all that is kept is let go.
 const TURNS: f32 = 1e-3;
@@ -38,17 +48,20 @@ struct Work {
     sent: u32,
     keep: [u32; 3],
     laid: u32,
+    squares: u32,
+    explored: u32,
     cells: u32,
     lost: u32,
+    lamp_light: f32,
 }
 
 /// Where in it the work of each counted pass is, and how much of it is new in each frame; and where it says how many
 /// tiles were sent paths, and how many patches are taken.
 const CAST: u64 = 0;
 const KEEP: u64 = 16;
-const NEW: u64 = 32;
+const NEW: u64 = 40;
 const SENT: u64 = 12;
-const CELLS: u64 = 32;
+const CELLS: u64 = 40;
 
 /// `Caustics` there: where those lists are.
 #[repr(C)]
@@ -59,9 +72,13 @@ pub struct Lists {
     held: u64,
     states: u64,
     reached: u64,
+    squared: u64,
     tiles: u64,
     send: u64,
     list: u64,
+    squares: u64,
+    sources: u64,
+    lamps_lit: u64,
     work: u64,
     towards: [f32; 3],
     paths: u32,
@@ -94,7 +111,10 @@ impl Caustics {
     /// With the kernels made from those four shaders, in that order.
     pub fn new(gpu: &Gpu, [plan, list, cast, keep]: [Kernel; 4]) -> Result<Self> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-        let size = EACH.iter().sum::<u64>() * SLOTS + EACH_TILE.iter().sum::<u64>() * TILES;
+        let size = EACH.iter().sum::<u64>() * SLOTS
+            + EACH_TILE.iter().sum::<u64>() * TILES
+            + SOURCE * LAMP_SOURCES
+            + 4 * LAMPS_LIT;
         let buffer = gpu.buffer("caustics", size, usage, MemoryLocation::GpuOnly)?;
         let usage =
             usage | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
@@ -143,17 +163,23 @@ impl Caustics {
             next += each * count;
             next - each * count
         };
-        let [keys, sums, held, states, reached] = EACH.map(|each| take(each, SLOTS));
-        let [tiles, send, list] = EACH_TILE.map(|each| take(each, TILES));
+        let [keys, sums, held, states, reached, squared] = EACH.map(|each| take(each, SLOTS));
+        let [tiles, send, list, squares] = EACH_TILE.map(|each| take(each, TILES));
+        let sources = take(SOURCE, LAMP_SOURCES);
+        let lamps_lit = take(4, LAMPS_LIT);
         Lists {
             keys,
             sums,
             held,
             states,
             reached,
+            squared,
             tiles,
             send,
             list,
+            squares,
+            sources,
+            lamps_lit,
             work: self.work.address,
             towards: self.towards.unwrap_or([0.0, 0.0, 1.0]),
             paths: if truth { paths.saturating_mul(SLOW) } else { paths },
@@ -167,8 +193,10 @@ impl Caustics {
         self.stale = true;
     }
 
-    /// Records what has to be done before a frame's passes, where the sun is `towards`.
-    pub fn begin(&mut self, gpu: &Gpu, commands: vk::CommandBuffer, towards: [f32; 3]) {
+    /// Records what has to be done before a frame's passes, where the sun is `towards`, if there is one.
+    pub fn begin(&mut self, gpu: &Gpu, commands: vk::CommandBuffer, towards: Option<[f32; 3]>) {
+        // (without a sun, what is kept of the lamps' light stays, and the sun's tiles lie as they did)
+        let towards = towards.or(self.towards).unwrap_or([0.0, 0.0, 1.0]);
         let turned = self.towards.is_none_or(|was| {
             let cosine: f32 = was.iter().zip(towards).map(|(a, b)| a * b).sum();
             cosine < TURNS.cos()
@@ -234,8 +262,9 @@ impl Caustics {
     }
 
     /// What the passes found in the last frame the card is done with: how many tiles were sent paths, how many paths
-    /// laid their light down, how many patches are taken, and how often one found no room, ever. For tests.
-    pub fn counts(&self, gpu: &Gpu) -> Result<[u32; 4]> {
+    /// laid their light down, how many patches are taken, how often one found no room, ever, and how many squares
+    /// were sent many paths and how many one. For tests.
+    pub fn counts(&self, gpu: &Gpu) -> Result<[u32; 6]> {
         let size = size_of::<Work>() as u64;
         let usage = vk::BufferUsageFlags::TRANSFER_DST;
         let mut back = gpu.buffer("caustic work back", size, usage, MemoryLocation::GpuToCpu)?;
@@ -251,7 +280,7 @@ impl Caustics {
             back.bytes().map(|bytes| bytemuck::pod_read_unaligned::<Work>(&bytes[..size as usize]));
         gpu.free(back);
         let found = found.ok_or_else(|| crate::Error("memory the CPU cannot reach".into()))?;
-        Ok([found.sent, found.laid, found.cells, found.lost])
+        Ok([found.sent, found.laid, found.cells, found.lost, found.squares, found.explored])
     }
 
     /// The kernel made from the shader NAME, if it is one of these.
@@ -281,8 +310,8 @@ mod tests {
     /// The records are as large as the shaders have them.
     #[test]
     fn sizes() {
-        assert_eq!(size_of::<Work>(), 40);
-        assert_eq!(size_of::<Lists>(), 9 * 8 + 12 + 3 * 4);
-        assert_eq!(EACH_TILE[0], 32);
+        assert_eq!(size_of::<Work>(), 52);
+        assert_eq!(size_of::<Lists>(), 13 * 8 + 12 + 3 * 4);
+        assert_eq!(EACH_TILE[0], 88);
     }
 }

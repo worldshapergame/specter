@@ -1105,15 +1105,16 @@ impl Renderer {
                 self.summed.0 = 1;
             }
 
-            // Paths from the sun through what bends its light, where there is a sun and a picture with light (and
-            // while nothing near the eye bends or mirrors it, only in some frames)
+            // Paths from the sun and the lamps through what bends their light, where there is a sun or a lamp and a
+            // picture with light (and while nothing near the eye bends or mirrors it, only in some frames). Without a
+            // sun, its tiles keep the way they last had
             let truth = images.sum.is_some() && shot.view == View::Color;
             let caustic = self.options.caustics > 0
                 && shot.view == View::Color
-                && sun.is_some()
+                && (sun.is_some() || lamp_count > 0)
                 && self.caustics.wanted(number, at, truth);
-            if let Some(sun) = sun.filter(|_| caustic) {
-                self.caustics.begin(gpu, commands, sun.towards);
+            if caustic {
+                self.caustics.begin(gpu, commands, sun.map(|sun| sun.towards));
             }
 
             let camera = &shot.camera;
@@ -1406,9 +1407,9 @@ impl Renderer {
     }
 
     /// What the passes that send paths from the sun found in the last frame: how many tiles were sent paths, how many
-    /// paths laid their light down, how many patches of light are taken, and how often one found no room, ever. For
-    /// tests.
-    pub fn caustic_counts(&mut self) -> Result<[u32; 4]> {
+    /// paths laid their light down, how many patches of light are taken, how often one found no room, ever, and how many
+    /// squares of tiles were sent many paths and how many one. For tests.
+    pub fn caustic_counts(&mut self) -> Result<[u32; 6]> {
         self.finish()?;
         self.caustics.counts(&self.store.gpu)
     }

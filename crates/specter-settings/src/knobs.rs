@@ -269,7 +269,7 @@ pub static KNOBS: &[Knob] = &[
     },
     Knob {
         name: "SPECTER_CAUSTICS",
-        label: "Bent sunlight",
+        label: "Bent light",
         section: "Light",
         kind: Kind::Number {
             slider: (0.0, 1_048_576.0),
@@ -280,7 +280,7 @@ pub static KNOBS: &[Knob] = &[
         },
         usual: 131_072.0,
         effect: Effect::Now,
-        help: "Paths from the sun each frame, for the light water and glass gather and spread; 0: none.",
+        help: "Paths from the sun and lamps each frame, for the light water, glass and mirrors gather and spread; 0: none.",
     },
     Knob {
         name: "SPECTER_PARTS",

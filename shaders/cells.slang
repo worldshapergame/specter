@@ -194,6 +194,9 @@ Bands lampOn(Lit lit, uint which, inout Random random, out float through)
     float until = max(a.distance - lamp.holder, 0);
     Wet wet;
     through = passage(lit.start(), a.along, until, lit.layers(), wet);
+    // (what bent of it comes from shaders/caustics.slang's paths, where they are known: none of it gets here straight)
+    if (through > 0 && lampBentThere(lit, which, wet))
+        through = 0;
     if (through <= 0)
         return Bands(0);
     return a.light * wet.kept(until) * (open * through);
@@ -390,6 +393,9 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
         {
             Bands falls = sunOn(lit, skin, random, mirrored);
             given.all = given.all + falls * (matt + clear * mirrored);
+            // (and what water and clear solids bent of lamps' light there, or mirrors turned, as matt: else in `direct`)
+            bool bentKnown;
+            given.all = given.all + lampsBent(lit, false, bentKnown) * matt;
         }
         bool moves;
         Bands lamps = lampsFrom(lit, skin, cell, !direct && !counted, true, 0, random, moves, mirrored);

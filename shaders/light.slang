@@ -33,5 +33,8 @@ void main(uint3 id : SV_DispatchThreadID)
     bool moves;
     falls = lampsFrom(lit, skin, cell, true, true, 0, random, moves, mirrored);
     shows = shows + falls * (even + clear * mirrored);
+    // (and what water and clear solids bent of lamps' light, or mirrors turned: as matt)
+    bool known;
+    shows = shows + lampsBent(lit, true, known) * even;
     lighten(pixel, exposed(shows));
 }

@@ -30,8 +30,8 @@ pub struct Options {
     pub sharp: f32,
     /// How much deeper the reliefs of surfaces are than found: 1 as found, 0 flat.
     pub depth: f32,
-    /// How many paths are sent from the sun in a frame for the light that water and clear solids bend; 0: none, and
-    /// that light goes straight through them.
+    /// How many paths are sent from the sun and the nearest lamps in a frame for the light that water and clear solids
+    /// bend and mirrors turn; 0: none, and that light goes straight through them.
     pub caustics: u32,
     /// Whether the wavelengths part where they go out of what bends them unlike each other (a prism, cut glass, waves):
     /// off, all of them go the way of the one the eye finds most.

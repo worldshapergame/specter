@@ -1,5 +1,8 @@
 // Goes through all patches of light that paths are laid down on (shaders/caustic_cells.slang): what came to each in
-// this frame goes into what is known of it, and those no one looked at for a while are let go.
+// this frame goes into what is known of it, and those no one looked at for a while are let go. Where what came is
+// further from what is known than it changes by of late, the same way two frames in a row, the light there changed
+// (under waves, from a lamp or a thing that moved, anything): what was known of it is let go, so that no light is
+// smeared after what changes, by what it is.
 import scene;
 import spectral;
 import caustic_cells;
@@ -12,11 +15,11 @@ void main(uint3 id : SV_DispatchThreadID)
     Caustics caustics = frame->caustics;
     if (slot >= CAUSTIC_SLOTS || caustics.keys[slot] == 0)
         return;
-    uint* sums = caustics.sums + slot * 8;
+    uint* sums = caustics.sums + slot * CAUSTIC_SUMS;
     uint4 low = uint4(sums[0], sums[1], sums[2], sums[3]), high = uint4(sums[4], sums[5], sums[6], sums[7]);
     if (any(low != 0) || any(high != 0))
     {
-        for (uint i = 0; i < 8; i++)
+        for (uint i = 0; i < CAUSTIC_SUMS; i++)
             sums[i] = 0;
     }
     if (frame->number - caustics.reached[slot] > CAUSTIC_UNREAD)
@@ -24,20 +27,47 @@ void main(uint3 id : SV_DispatchThreadID)
         caustics.keys[slot] = 0;
         caustics.states[slot] = 0;
         caustics.held[slot] = Bands(0);
+        caustics.squared[slot] = 0;
         InterlockedAdd(caustics.work->cells, uint(-1));
         return;
     }
     uint state = caustics.states[slot];
-    // For the slow way, all frames since it began count alike; else what came lately counts most, and over what moves,
-    // what came in the last few frames
     float count = float(state & 0xffff);
-    if (caustics.truth != 0 && frame->summed <= 1)
-        count = 0;
-    float memory = caustics.truth != 0 ? 0xffff
-        : (state & CAUSTIC_MOVING) != 0 ? CAUSTIC_MEMORY_MOVING : CAUSTIC_MEMORY;
-    count = min(count + 1, memory);
+    float squared = caustics.squared[slot];
+    // (where no light came, nor was known of late, nothing changes but that one more frame is known)
+    if (all(low == 0) && all(high == 0) && squared == 0 && caustics.truth == 0)
+    {
+        float memory = (state & CAUSTIC_MOVING) != 0 ? CAUSTIC_MEMORY_MOVING : CAUSTIC_MEMORY;
+        caustics.states[slot] = uint(min(count + 1, memory)) | ((state & CAUSTIC_DENSE) != 0 ? CAUSTIC_DENSE_LAST : 0)
+            | ((state & CAUSTIC_DENSE_LAST) != 0 ? CAUSTIC_DENSE_BEFORE : 0);
+        return;
+    }
     Bands now = Bands(float4(low), float4(high)) * causticStep();
     Bands held = caustics.held[slot];
+    float bright = dot(now.low + now.high, 1);
+    uint went = 0;
+    if (caustics.truth != 0)
+    {
+        // For the slow way, all frames since it began count alike
+        count = frame->summed <= 1 ? 1 : min(count + 1, 0xffff);
+    }
+    else
+    {
+        // Else what came lately counts most, over what moves what came in the last few frames; and where it changed,
+        // what came since
+        float known = dot(held.low + held.high, 1);
+        float swing = sqrt(max(squared - known * known, 0));
+        float further = CAUSTIC_SURE * swing + CAUSTIC_CHANGES * known + 8 * causticStep();
+        went = bright > known + further ? CAUSTIC_ROSE : bright < known - further ? CAUSTIC_FELL : 0;
+        bool dense = (state & (CAUSTIC_DENSE | CAUSTIC_DENSE_LAST | CAUSTIC_DENSE_BEFORE)) != 0;
+        bool changed = dense && count > 0 && went != 0 && (state & went) != 0;
+        float memory = (state & CAUSTIC_MOVING) != 0 ? CAUSTIC_MEMORY_MOVING : CAUSTIC_MEMORY;
+        count = changed ? 1 : min(count + 1, memory);
+        if (changed)
+            went = 0;
+    }
     caustics.held[slot] = held + (now + held * -1) * (1 / count);
-    caustics.states[slot] = uint(count);
+    caustics.squared[slot] = squared + (bright * bright - squared) * (1 / count);
+    caustics.states[slot] = uint(count) | went | ((state & CAUSTIC_DENSE) != 0 ? CAUSTIC_DENSE_LAST : 0)
+        | ((state & CAUSTIC_DENSE_LAST) != 0 ? CAUSTIC_DENSE_BEFORE : 0);
 }
