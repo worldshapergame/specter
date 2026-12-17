@@ -280,11 +280,12 @@ Place look(uint2 at)
         }
         if (job.heights < 0)
             place.high = second.x;
-        // Where a game says that something is polished, it counts as much as what the picture looks like
-        float says = saturate((1 - rough / DULL) * 4) * 0.5;
+        // Where a game says that something is polished, its makers meant it to shine, and that counts more than what the
+        // picture looks like: by half it took the gloss of windows, guns and furniture (the player, 2026-12-17)
+        float says = saturate((1 - rough / DULL) * 4);
         rough = exp(lerp(-log(1 + exp(-first.z)), log(max(rough, 0.02)), says));
         metal = max(metal, 1 / (1 + exp(-first.w - verdict->metal)));
-        float ceiling = smoothstep(0.75, 0.95, job.down()) * (1 - saturate(metal)) * (1 - 2 * says);
+        float ceiling = smoothstep(0.75, 0.95, job.down()) * (1 - saturate(metal)) * (1 - says);
         rough = max(rough, lerp(rough, CEILING, ceiling));
         lift = exp(verdict->light - second.y) * verdict->brighter;
         gaps = gapsAt(at) * (1 - saturate(metal));
