@@ -294,6 +294,50 @@ struct Count
     }
 };
 
+// Light bent or mirrored on its way from the sun, as shaders/caustic_cells.slang keeps it.
+
+// A tile of the plane that faces the sun, as it is kept in its place for its level: the places repeat, so that the
+// tiles around the eye always have one.
+struct CausticTile
+{
+    int2 at;     // which of its level's tiles it is: where it is on the plane, in its widths from the axes' crossing
+    uint wanted; // the frame a surface last asked for light from it, or 0
+    uint asked;  // how many tiles around it light may come from, the most that was asked since it was last sent paths
+    uint reach;  // and as far around it as paths are sent
+    uint run;    // in how many frames in a row they were
+    uint lit;    // the frame a path last laid light down where it is, or 0
+    uint mirrors; // the frame something under it was last found to mirror the sun's light onto something else, or 0
+};
+
+// The work for passes that find out only on the card, and what is kept from frame to frame.
+struct CausticWork
+{
+    uint3 cast;  // groups of paths in this frame
+    uint sent;   // how many tiles they are sent from
+    uint3 keep;  // groups of patches to go through
+    uint laid;   // how many paths laid their light down
+    // (kept from frame to frame)
+    uint cells;  // how many places are taken
+    uint lost;   // how often a patch found no room, ever
+};
+
+struct Caustics
+{
+    uint* keys;    // for each place: 0, or what the patch kept there is known by
+    uint* sums;    // what came to it in this frame of each wavelength, in steps
+    Bands* held;   // what is known of the light that falls on each unit of its surface
+    uint* states;  // in how many frames that was found, and CAUSTIC_MOVING
+    uint* reached; // the frame the eye last looked for light on it
+    CausticTile* tiles;
+    uint* send;    // for each tile: the frame it is to be sent paths in
+    uint* list;    // the tiles sent paths in this frame
+    CausticWork* work;
+    float3 towards; // the way to the sun when the tiles were laid out, which their plane faces
+    uint paths;    // how many to send in a frame
+    uint truth;    // not 0: for the slow way, where all frames since it began are added up
+    uint round;    // how many frames the passes ran in before this one: which tiles are looked under in turn
+};
+
 // What light falls on in a pixel of the traced picture.
 struct Seen
 {
@@ -428,6 +472,7 @@ struct Frame
     uint* looked;
     float deeper; // how much deeper the reliefs of surfaces are than found: 1 as found, 0 flat
     uint unused;
+    Caustics caustics; // read where FRAME_CAUSTICS says so
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
@@ -444,6 +489,8 @@ static const uint FRAME_CLOSED = 1;
 static const uint FRAME_LOOKING = 2;
 // Nothing of a frame before is of this scene: what State keeps of it is not to be read.
 static const uint FRAME_AFRESH = 4;
+// The sun's light that water and clear solids bend, or mirrors turn, comes by paths from the sun: `caustics` has it.
+static const uint FRAME_CAUSTICS = 8;
 
 static const uint VIEW_COLOR = 0;
 static const uint VIEW_NORMAL = 1;

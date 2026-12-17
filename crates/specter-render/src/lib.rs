@@ -1,5 +1,6 @@
 //! Specter's renderer. It works on a Vulkan device someone else made: the game's, or a test's own.
 
+mod caustics;
 mod cells;
 mod clean;
 mod clock;

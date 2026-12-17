@@ -30,6 +30,9 @@ pub struct Options {
     pub sharp: f32,
     /// How much deeper the reliefs of surfaces are than found: 1 as found, 0 flat.
     pub depth: f32,
+    /// How many paths are sent from the sun in a frame for the light that water and clear solids bend; 0: none, and
+    /// that light goes straight through them.
+    pub caustics: u32,
     /// How fast the eye gets used to more light and to less.
     pub eye: Speeds,
 }
@@ -58,6 +61,7 @@ impl Default for Options {
             contrast: CONTRAST,
             sharp: SHARP,
             depth: 1.0,
+            caustics: 1 << 17,
             eye: Speeds::default(),
         }
     }
@@ -120,6 +124,8 @@ impl Options {
         Options {
             sharp: number("SPECTER_SHARP").unwrap_or(usual.sharp),
             depth: number("SPECTER_DEPTH").unwrap_or(usual.depth),
+            caustics: number("SPECTER_CAUSTICS")
+                .map_or(usual.caustics, |paths| paths.round() as u32),
             contrast: number("SPECTER_CONTRAST").unwrap_or(usual.contrast),
             exposure,
             model,
@@ -174,6 +180,7 @@ mod tests {
         assert_eq!(shown("SPECTER_SCALE"), Some(usual.scale));
         assert_eq!(shown("SPECTER_SHARP"), Some(usual.sharp));
         assert_eq!(shown("SPECTER_DEPTH"), Some(usual.depth));
+        assert_eq!(shown("SPECTER_CAUSTICS"), Some(usual.caustics as f32));
         assert_eq!(shown("SPECTER_CONTRAST"), Some(usual.contrast));
         assert_eq!(shown("SPECTER_EYE_BRIGHTER"), Some(usual.eye.nerves[0]));
         assert_eq!(shown("SPECTER_EYE_DARKER"), Some(usual.eye.nerves[1]));

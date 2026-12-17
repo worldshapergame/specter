@@ -73,6 +73,23 @@ bool again(inout Lit lit, inout Way way, inout Random random, out Bands even, ou
     return true;
 }
 
+// The sun's light that what mirrors throws, where a ray that does not come from the eye meets it: as AllGlints has it
+// for the eye's own, but all its bumps are one here, as for every later segment. (Lamps' is still to come; and a mirror
+// that gives back all as from one, of no roughness at all, throws none here: that only caustics.slang's paths find)
+struct SunGlints : Glints
+{
+    Bands shown(Lit lit, Skin skin, inout Random random)
+    {
+        float mirrored;
+        Bands falls = sunOn(lit, skin, random, mirrored);
+        return falls * mirrored;
+    }
+
+    static bool sharp() { return false; }
+
+    static uint places() { return 0; }
+};
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -95,11 +112,14 @@ void main(uint3 id : SV_DispatchThreadID)
     Lit lit;
     Bands even, clear;
     Gloss gloss;
-    // (what shows in a mirror that the eye does not look at, or into, is light that mirrors throw: still to come)
+    // (what shows in a mirror that the eye does not look at, or into, is light that mirrors throw: SunGlints has the
+    // sun's)
     bool sharp = true;
+    // (what the eye sees first keeps the light paths from the sun bring it)
+    bool looked = true;
     while ((!sharp && again(lit, way, random, even, clear, gloss))
         || (sharp ? way.next(AllGlints(), random, lit, even, clear, gloss)
-            : way.next(NoGlints(), random, lit, even, clear, gloss)))
+            : way.next(SunGlints(), random, lit, even, clear, gloss)))
     {
         sharp = false;
         // What is given back evenly, of what is not mirrored, and that as by many tiny mirrors
@@ -107,7 +127,8 @@ void main(uint3 id : SV_DispatchThreadID)
         even = even * ((1 - part) / PI);
         Skin skin = Skin.of(lit.normal, -way.along, gloss, even.brightness() * PI, clear.brightness());
         float mirrored;
-        Bands falls = sunOn(lit, skin, random, mirrored);
+        Bands falls = sunOn(lit, skin, random, mirrored, looked);
+        looked = false;
         way.found = way.found + falls * (even + clear * mirrored);
         falls = lampsOn(lit, skin, true, random, mirrored);
         way.found = way.found + falls * (even + clear * mirrored);

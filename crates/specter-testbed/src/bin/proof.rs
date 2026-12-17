@@ -20,6 +20,10 @@
 //!   light all round: what its surface gives back, and what its depths do of what gets in (two streams of light, by what
 //!   water's particles were measured to send back). A room whose lamp shines on its pool only, so that all else in it is
 //!   lit by what comes back out of the pool, drained and filled: its colours as the slow way shows them.
+//! - The sun through calm water onto a floor under it: what exact Fresnel lets in, bent to water's index, and what the
+//!   water takes over the longer way down, the fast way and the slow; where nothing bends the sun's light, the paths
+//!   sent from it change nothing, to the bit. A mirror and calm water on the floor throw the sun onto a wall: all of
+//!   it and exact Fresnel's share, the mirror's in a patch with sharp edges; a polished floor as the slow way finds.
 //! - Glass that closes round a solid, clear and grey, looked down through over a white light: what its faces give back and
 //!   let through by exact Fresnel, and what it takes on the way, as its gloss and colour say.
 
@@ -902,6 +906,222 @@ fn depths(
     Ok(())
 }
 
+/// How far from straight up the sun is over calm water, and how deep the water is over the floor and the eye over it.
+const SLANT: f32 = 40.0;
+const DEEP_FLOOR: f32 = 2.0;
+const EYE_OVER: f32 = 1.0;
+
+/// Sunlight through calm pure water onto a dark floor under it, seen from within the water, beside the same floor in
+/// air: of the sun's light that falls on the surface, what exact Fresnel lets in, bent to the index of water, over the
+/// longer way down that bending makes, and what the water takes of it there and on the way up to the eye (which sees n
+/// squared less bright in water). (The floor gives back so little that what the surface turns back down of it is lost)
+fn calm(renderer: &mut Renderer, way: &str, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let slant = SLANT.to_radians();
+    let towards = [slant.sin(), 0.0, slant.cos()];
+    let mut dry = Scene { units_per_meter: 40.0, ..Scene::default() };
+    dry.sun = Some(Sun { towards, strength: [10.0; 3], radius: SUN_RADIUS, style: 0 });
+    let (wide, floor, dark) = (4000.0, -DEEP_FLOOR * dry.units_per_meter, 20);
+    sheet(&mut dry, floor, wide, true, {
+        let (texture, material) = material([dark; 3], 0);
+        (Some(texture), material)
+    });
+    let mut wet = dry.clone();
+    water(&mut wet, 0.0, wide, [0.0; 3], 1e9);
+    let from = [0.0, 0.0, floor + EYE_OVER * dry.units_per_meter];
+    let camera = facing(from, [0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [16.0 / 90.0, 0.1]);
+    let [dry, wet] = [dry, wet].map(|scene| light(renderer, &scene, camera));
+    counted(renderer, &format!("calm water, {way}"), say)?;
+    let [dry, wet] = [mean(dry?.iter().copied()), mean(wet?.iter().copied())];
+    // (the sun is as white as light can be; the water bends every wavelength by the same index)
+    let sun = spectral::light([1.0; 3]);
+    let floor = spectral::surface([linear(dark); 3]);
+    let n = optics::WATER.n[4];
+    let upright = slant.cos();
+    let bent = (1.0 - (slant.sin() / n).powi(2)).sqrt();
+    let lets = (1.0 - optics::dielectric(upright, n)) / (n * n);
+    let seen = |band: usize| sun[band] * floor[band];
+    let through = |band: usize| {
+        seen(band) * lets * (-optics::WATER.takes[band] * (DEEP_FLOOR / bent + EYE_OVER)).exp()
+    };
+    let [right, all] = [
+        spectral::color(&std::array::from_fn(through)),
+        spectral::color(&std::array::from_fn(seen)),
+    ];
+    let found = std::array::from_fn(|i| wet[i] / dry[i].max(1e-12));
+    let right = std::array::from_fn(|i| right[i] / all[i]);
+    let what = format!("the sun {SLANT} degrees aside, {DEEP_FLOOR} m under calm water, {way}");
+    say(&what, found, right, 0.02);
+    Ok(())
+}
+
+/// Where nothing bends or mirrors the sun's light, the paths sent from it change nothing: what is seen is the same to
+/// the bit as with none sent, and the card's time for them, which is for the few that look whether anything mirrors
+/// it, is next to nothing.
+fn unbent(options: Options, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let mut scene = room([180; 3], 0, 1);
+    scene.sun =
+        Some(Sun { towards: [0.3, 0.2, 0.93], strength: [10.0; 3], radius: SUN_RADIUS, style: 0 });
+    scene.sky = Some([1.0; 3]);
+    let camera = facing([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [16.0 / 9.0, 1.0]);
+    let mut seen = Vec::new();
+    // (sent as many as chosen, or as usual where none are)
+    let sent = if options.caustics > 0 { options.caustics } else { Options::default().caustics };
+    for caustics in [sent, 0] {
+        let mut renderer =
+            Renderer::new(Gpu::new(specter_testbed::device()?)?, Options { caustics, ..options })?;
+        seen.push(light_over(&mut renderer, &scene, camera, 30)?);
+        let (_, times) = renderer.card_times();
+        let parts = times.iter().filter(|(part, _)| part.starts_with("caustic"));
+        let listed: Vec<_> = parts.clone().map(|(part, ms)| format!("{part} {ms:.3}")).collect();
+        if !listed.is_empty() {
+            let ms: f32 = parts.map(|(_, ms)| ms).sum();
+            let what = "the card's time over 0.02 ms for paths from the sun, where none bend";
+            say(what, [(ms - 0.02).max(0.0); 3], [0.0; 3], 0.0);
+            println!("      {}", listed.join(", "));
+        }
+    }
+    let differ = seen[0].iter().zip(&seen[1]).filter(|(a, b)| a != b).count();
+    say(
+        "pixels not the same as with no paths from the sun, where nothing bends its light",
+        [differ as f32; 3],
+        [0.0; 3],
+        0.0,
+    );
+    Ok(())
+}
+
+/// How far from the middle of a square on the floor a wall stands that the square throws the sun onto, and half as
+/// wide as the square is; how high a canopy is that keeps the sun off that wall; and an eye so far before the wall and
+/// as high, and how far it sees to either side and up, as the tangents of half of that.
+const WALL: f32 = 200.0;
+const THROWER: f32 = 40.0;
+const CANOPY: f32 = 300.0;
+const BEFORE_WALL: f32 = 100.0;
+const EYE_HIGH: f32 = 225.0;
+const SEES: [f32; 2] = [1.28, 0.72];
+
+/// The sun [`SLANT`] degrees aside over a grey wall that faces it as much aside, in the open with nothing else; or with
+/// a square that `lay` lays on the floor before the wall, that throws what it mirrors of the sun onto the wall, where a
+/// black canopy keeps the sun's own light off it.
+fn thrown(lay: Option<&dyn Fn(&mut Scene)>) -> Scene {
+    let slant = SLANT.to_radians();
+    let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
+    let towards = [slant.sin(), 0.0, slant.cos()];
+    scene.sun = Some(Sun { towards, strength: [10.0; 3], radius: SUN_RADIUS, style: 0 });
+    let x = -WALL;
+    let wall = [[x, -400.0, -100.0], [x, 400.0, -100.0], [x, 400.0, 600.0], [x, -400.0, 600.0]];
+    faces(&mut scene, &[(wall, [1.0, 0.0, 0.0])], [180; 3]);
+    if let Some(lay) = lay {
+        lay(&mut scene);
+        let canopy = level([x, -400.0], [-50.0, 400.0], CANOPY);
+        faces(&mut scene, &[(canopy, [0.0, 0.0, -1.0])], [0; 3]);
+    }
+    scene
+}
+
+/// How far the place on the wall that a pixel of a picture of [`thrown`] shows is outside the patch the square throws
+/// the sun onto, by the sun's middle: less than 0 within it, by as much as its nearest edge is away.
+fn beyond(pixel: usize) -> f32 {
+    let at = |place: u32, size: u32| (place as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+    let (x, y) = (pixel as u32 % WIDTH, pixel as u32 / WIDTH);
+    let across = BEFORE_WALL * SEES[0] * at(x, WIDTH);
+    let up = EYE_HIGH - BEFORE_WALL * SEES[1] * at(y, HEIGHT);
+    // (light that leaves the floor at the sun's slant on the far side climbs to the wall as much)
+    let slope = SLANT.to_radians().tan();
+    let [low, high] = [WALL - THROWER, WALL + THROWER].map(|far| far / slope);
+    (across.abs() - THROWER).max(low - up).max(up - high)
+}
+
+/// The mean of the pixels as far beyond the edges of that patch as from `near` to `far`.
+fn between(pixels: &[[f32; 3]], near: f32, far: f32) -> [f32; 3] {
+    let kept = pixels.iter().enumerate().filter(|&(at, _)| (near..=far).contains(&beyond(at)));
+    mean(kept.map(|(_, light)| *light))
+}
+
+/// Each of one light for each of another.
+fn times(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] / b[i].max(1e-12))
+}
+
+/// How many tiles were sent paths from the sun in the last frame, and how many patches hold their light: none of those
+/// may have found no room.
+fn counted(
+    renderer: &mut Renderer,
+    what: &str,
+    say: Say,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let [sent, laid, cells, lost] = renderer.caustic_counts()?;
+    println!(
+        "      {what}: {sent} tiles sent paths, {laid} laid light down, {cells} patches of it"
+    );
+    say(&format!("{what}: patches that found no room"), [lost as f32; 3], [0.0; 3], 0.0);
+    Ok(())
+}
+
+/// What a mirror, calm water and a polished floor throw of the sun onto a wall. Of the mirror and the water, the light
+/// on the wall from them, for each of the sun's own on it, is what they give back at the sun's slant (the wall faces
+/// both the same way): all for the mirror, exact Fresnel for water. The mirror's patch has edges as sharp as the sun's
+/// disc makes them. The polished floor throws as much as the slow way finds.
+fn throws(
+    renderer: &mut Renderer,
+    slow: &mut Renderer,
+    say: Say,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::array::from_fn;
+    let from = [BEFORE_WALL - WALL, 0.0, EYE_HIGH];
+    let camera = facing(from, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], SEES);
+    let core = |pixels: &[[f32; 3]]| between(pixels, f32::MIN, -10.0);
+    let sunlit = core(&light(renderer, &thrown(None), camera)?);
+
+    let mirror = |scene: &mut Scene| {
+        let (texture, mut material) = material([0; 3], 0);
+        material.gloss = Gloss { reflects: 1.0, rough: 0.0, ..Gloss::MATT };
+        sheet(scene, 0.0, THROWER, true, (Some(texture), material));
+    };
+    let seen = light(renderer, &thrown(Some(&mirror)), camera)?;
+    counted(renderer, "a mirror on the floor", say)?;
+    let inside = core(&seen);
+    let what = "the sun a mirror on the floor throws onto a wall, for each of its own";
+    say(what, times(inside, sunlit), [1.0; 3], 0.02);
+    let dark = times(between(&seen, 1.5, 10.0), inside).map(|part| 1.0 - part);
+    say("how dark the wall is 1.5 to 10 units beyond that patch's edges", dark, [1.0; 3], 0.02);
+    let edges = times(between(&seen, -10.0, -1.5), inside);
+    say("and how bright 1.5 to 10 units within them", edges, [1.0; 3], 0.02);
+    // (and of no texture: for what is off, if something is)
+    let bare = |scene: &mut Scene| {
+        let (_, mut material) = material([0; 3], 0);
+        material.gloss = Gloss { reflects: 1.0, rough: 0.0, ..Gloss::MATT };
+        sheet(scene, 0.0, THROWER, true, (None, material));
+    };
+    let found = times(core(&light(renderer, &thrown(Some(&bare)), camera)?), sunlit);
+    counted(renderer, "a mirror of no texture", say)?;
+    println!("      that one throws {:.4?} of the sun's own", found);
+
+    let calm = |scene: &mut Scene| water(scene, 0.0, THROWER, [0.0; 3], 1e9);
+    let found = times(core(&light(renderer, &thrown(Some(&calm)), camera)?), sunlit);
+    counted(renderer, "calm water before a wall", say)?;
+    let sun = spectral::light([1.0; 3]);
+    let wall = spectral::surface([linear(180); 3]);
+    let upright = SLANT.to_radians().cos();
+    let lit = |band: usize| sun[band] * wall[band];
+    // (the water bends every wavelength by the same index, as in `calm`)
+    let back = |band: usize| lit(band) * optics::dielectric(upright, optics::WATER.n[4]);
+    let right = times(spectral::color(&from_fn(back)), spectral::color(&from_fn(lit)));
+    say("the sun calm water throws onto a wall, for each of its own", found, right, 0.02);
+
+    let polished = |scene: &mut Scene| {
+        let (texture, mut material) = material([128; 3], 0);
+        material.gloss = Gloss { reflects: 0.04, rough: 0.2, ..Gloss::MATT };
+        sheet(scene, 0.0, THROWER, true, (Some(texture), material));
+    };
+    let floor = thrown(Some(&polished));
+    let found = mean(light(renderer, &floor, camera)?.iter().copied());
+    counted(renderer, "a polished floor", say)?;
+    let right = mean(light_over(slow, &floor, camera, 4 * FRAMES)?.iter().copied());
+    say("the sun a polished floor throws onto a wall, beside the slow way", found, right, 0.02);
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = Options::from_env();
     options.model = None;
@@ -929,6 +1149,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if std::env::args().nth(1).is_some_and(|only| only == "depth") {
         return depths(&mut renderer, &mut slow, &mut say);
+    }
+    // (or only what paths from the sun bring)
+    if std::env::args().nth(1).is_some_and(|only| only == "caustics") {
+        calm(&mut renderer, "the fast way", &mut say)?;
+        calm(&mut slow, "the slow way", &mut say)?;
+        unbent(options, &mut say)?;
+        throws(&mut renderer, &mut slow, &mut say)?;
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
     }
     // With white all that comes back is what went in, so nothing is lost but to what shines: a part of 1 over the same
     // (the less shines, the more often all the rest goes round, and with it what the table of surfaces is off by)
@@ -1161,6 +1389,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+    // Sunlight bent by calm water, the fast way and the slow; and where nothing bends it, nothing changes
+    calm(&mut renderer, "the fast way", &mut say)?;
+    calm(&mut slow, "the slow way", &mut say)?;
+    unbent(options, &mut say)?;
+    throws(&mut renderer, &mut slow, &mut say)?;
     // Looking straight down through a box of glass 20 cm high at what only shines, white: its faces give back and let through
     // by exact Fresnel at the index its gloss says, light goes back and forth between them, and on the way the glass takes
     // what the game's colour says gets through its mean thickness, or what window glass takes where that is more: glass

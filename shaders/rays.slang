@@ -5,6 +5,7 @@ import random;
 import surface;
 import relief;
 import optics;
+import caustic_cells;
 
 // How much of a place on a triangle's plane is each of its corners'.
 struct Corners
@@ -912,12 +913,10 @@ float3 glanced(Skin skin, float3 flat, float2 random, out float share)
     return above(skin.glance(random, share), flat);
 }
 
-// The sun's light on a surface. `mirrored`: how bright that is for each of it, as from a mirror.
-Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored)
+// The sun's light on a surface straight from it, coming `along`; `wet`: the water or clear solid on the way.
+Bands sunStraight(Lit lit, float3 along, out Wet wet)
 {
-    mirrored = skin.mirrors(frame->sunTowards, frame->sunRadius);
-    float3 along = normalize(frame->sunTowards
-        + mul(float3(onDisc(random.both()) * frame->sunRadius, 0), around(frame->sunTowards)));
+    wet = Wet.dry();
     float upright = dot(along, lit.normal);
     if (frame->sun.most() <= 0 || upright <= 0 || dot(along, lit.flat) <= 0)
         return Bands(0);
@@ -925,11 +924,51 @@ Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored)
     float open = lit.dent.lets(along, lit.flat);
     if (open <= 0)
         return Bands(0);
-    Wet wet;
     float through = lit.far ? passage(from, along, 1e7, LAYER_FAR, wet) : passageOfSky(from, along, lit.layers(), wet);
     if (through <= 0)
         return Bands(0);
     return frame->sun * wet.kept(1e7) * (open * through * upright);
+}
+
+// The sun's light on a surface. `mirrored`: how bright that is for each of it, as from a mirror. `looked`: the eye
+// looks at it, so paths from the sun are sent to it where they are needed, and the light they bring to it is kept from
+// now on.
+Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored, bool looked)
+{
+    mirrored = skin.mirrors(frame->sunTowards, frame->sunRadius);
+    float3 along = normalize(frame->sunTowards
+        + mul(float3(onDisc(random.both()) * frame->sunRadius, 0), around(frame->sunTowards)));
+    Wet wet;
+    Bands falls = sunStraight(lit, along, wet);
+    if ((frame->flags & FRAME_CAUSTICS) == 0 || lit.far)
+        return falls;
+    // And what water and clear solids bent to it, or mirrors turned, as shaders/caustics.slang's paths from the sun
+    // found. Where the way to the sun goes through such a face, it is one or the other: once paths were sent from all
+    // places the sun's light may come from to it by way of the face of it nearest the sun (`far`), and what they
+    // brought is known, that, else the way straight through alone, so that nothing is counted twice. Bent light is
+    // taken as matt: only what came straight is mirrored
+    bool covers = false;
+    if (wet.medium != 0)
+    {
+        Material m = frame->materials[wet.medium - 1];
+        float far = max(wet.leaves < 1e30 ? wet.leaves : 0, wet.enters);
+        covers = causticsCover(lit.place, far, causticAside(mediumEta(m), (m.flags & MATERIAL_SOLID) != 0), looked);
+    }
+    bool known;
+    Bands bent = causticAt(lit.place, lit.flat, looked, known);
+    if (wet.medium != 0 && !(covers && known))
+        return falls;
+    if (wet.medium != 0)
+        falls = Bands(0);
+    if (bent.most() <= 0)
+        return falls;
+    mirrored *= falls.brightness() / max(falls.brightness() + bent.brightness(), 1e-30);
+    return falls + bent;
+}
+
+Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored)
+{
+    return sunOn(lit, skin, random, mirrored, false);
 }
 
 // What falls on a surface from a place in a lamp, if nothing is in between.
@@ -1119,6 +1158,29 @@ struct AllGlints : Glints
     static uint places() { return 256; }
 };
 
+// Where a way met the face of the water it is in, as a Lit gives it back. (Packed: a way keeps this all along, in water
+// or not, and a whole Lit more took the passes that follow ways over 128 registers, so that a quarter fewer of them run
+// at once)
+struct Shore
+{
+    float3 place;
+    uint flat, normal; // packed
+    uint3 which;
+    bool far;
+
+    static Shore of(Lit at, float3 flat, float3 normal)
+    {
+        return { at.place, packDirection(flat), packDirection(normal), at.which, at.far };
+    }
+
+    Lit lit()
+    {
+        Lit lit = litAt(place, flat, normal, far ? LAYER_FAR : 0);
+        lit.which = which;
+        return lit;
+    }
+};
+
 // A ray on its way through the scene, against the light's.
 struct Way
 {
@@ -1222,7 +1284,7 @@ struct Way
         // is picked by what all wavelengths take on the whole, and each counts for as much more or less as it takes less
         // or more: so far along the ray that is (below 0 until it is picked), and so far it is counted yet. What its
         // depths give back of that comes from its surface, as if it lay there: `surfaced` once that is known
-        Lit water = {};
+        Shore water = {};
         uint inWater = 0;
         bool surfaced = false;
         float stuck = -1;
@@ -1235,9 +1297,8 @@ struct Way
         {
             inWater = frame->state->eyeIn;
             water.place = frame->state->eyeAt;
-            water.flat = unpackDirection(frame->state->eyeOut);
+            water.flat = frame->state->eyeOut;
             water.normal = water.flat;
-            water.dent = Dent.none();
             surfaced = true;
             // (and as an eye sees from within it: by what would be as bright in air, which is less by the square of
             // how many times slower light is in it)
@@ -1286,10 +1347,7 @@ struct Way
             // where it goes out; and one that was told so learns there where its surface is)
             if (leaves && (inWater == 0 || !surfaced))
             {
-                water = here;
-                water.flat = -s.flat;
-                water.normal = -s.normal;
-                water.medium = 0;
+                water = Shore.of(here, -s.flat, -s.normal);
                 inWater = hit.surface.material + 1;
                 surfaced = true;
             }
@@ -1310,7 +1368,7 @@ struct Way
                     since = upto;
                     if (stops)
                     {
-                        lit = water;
+                        lit = water.lit();
                         even = carried * takes * (1 / mean) * mediumGivesBack(*w);
                         return true;
                     }
@@ -1365,8 +1423,7 @@ struct Way
                 float3 at = from + along * hit.distance;
                 if (!leaves)
                 {
-                    water = here;
-                    water.medium = 0;
+                    water = Shore.of(here, here.flat, here.normal);
                     inWater = hit.surface.material + 1;
                     surfaced = true;
                 }

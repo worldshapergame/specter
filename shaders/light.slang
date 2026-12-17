@@ -28,7 +28,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Skin skin = Skin.of(lit.normal, unpackDirection(seen.view), Gloss.unpack(seen.gloss), even.brightness() * PI,
         clear.brightness());
     float mirrored;
-    Bands falls = sunOn(lit, skin, random, mirrored);
+    Bands falls = sunOn(lit, skin, random, mirrored, true);
     Bands shows = falls * (even + clear * mirrored);
     bool moves;
     falls = lampsFrom(lit, skin, cell, true, true, 0, random, moves, mirrored);

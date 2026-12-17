@@ -1,5 +1,6 @@
 //! The passes that draw a frame, and the frames on their way to the screen.
 
+use crate::caustics::{self, Caustics};
 use crate::cells::{self, Cells};
 use crate::clean::{Cleaner, resource};
 use crate::clock::{Clock, Times};
@@ -135,6 +136,8 @@ struct Frame {
     /// How much deeper the reliefs of surfaces are than found.
     deeper: f32,
     unused: u32,
+    /// The sun's light that water and clear solids bend, or mirrors turn, where `CAUSTICS` says so.
+    caustics: caustics::Lists,
 }
 
 /// Where in `State` the number of things that glow is.
@@ -148,6 +151,8 @@ const CLOSED: u32 = 1;
 const LOOKING: u32 = 2;
 /// Nothing of a frame before is of this scene: what the card keeps for itself of the scene is not to be read.
 const AFRESH: u32 = 4;
+/// The sun's light that water and clear solids bend, or mirrors turn, comes by paths from the sun: `Frame::caustics`.
+const CAUSTICS: u32 = 8;
 /// Every so many frames, what is seen from near is counted.
 const LOOK_EVERY: u32 = 8;
 /// What that is counted in: a number for each texture.
@@ -320,7 +325,7 @@ macro_rules! built_in {
         [$(($name, include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &[u8])),*]
     };
 }
-const KERNELS: [(&str, &[u8]); 21] = built_in![
+const KERNELS: [(&str, &[u8]); 25] = built_in![
     "sky",
     "hand",
     "primary",
@@ -342,6 +347,10 @@ const KERNELS: [(&str, &[u8]); 21] = built_in![
     "finish",
     "moving_vertices",
     "moving_triangles",
+    "caustics_plan",
+    "caustics_list",
+    "caustics",
+    "caustics_keep",
 ];
 
 /// The code built in for the kernel NAME, which is one of `KERNELS`.
@@ -382,6 +391,7 @@ pub struct Renderer {
     spread: Kernel,
     finish: Kernel,
     cells: Cells,
+    caustics: Caustics,
     glows: Glows,
     /// How bright the lamps that follow each flicker were lately.
     flickers: Vec<f32>,
@@ -515,6 +525,15 @@ impl Renderer {
             let meter = Kernel::new(device, layout, built("eye"))?;
             let spread = Kernel::new(device, layout, built("spread"))?;
             let finish = Kernel::new(device, layout, built("finish"))?;
+            let caustics = Caustics::new(
+                gpu,
+                [
+                    Kernel::new(device, layout, built("caustics_plan"))?,
+                    Kernel::new(device, layout, built("caustics_list"))?,
+                    Kernel::new(device, layout, built("caustics"))?,
+                    Kernel::new(device, layout, built("caustics_keep"))?,
+                ],
+            )?;
             let makers = Makers {
                 layout,
                 vertices: Kernel::new(device, layout, built("moving_vertices"))?.pipeline,
@@ -584,6 +603,7 @@ impl Renderer {
                 spread,
                 finish,
                 cells: Cells::new(gpu)?,
+                caustics,
                 glows: Glows::new(gpu)?,
                 flickers: Vec::new(),
                 state,
@@ -645,6 +665,7 @@ impl Renderer {
         self.maps.forget_still();
         self.before = None;
         self.cells.forget();
+        self.caustics.forget();
         self.summed = (0, None);
         // What stays does so in its own place only
         self.lasting.retire(&mut self.leaving);
@@ -900,7 +921,7 @@ impl Renderer {
             "finish" => &mut self.finish.pipeline,
             "moving_vertices" => &mut self.makers.vertices,
             "moving_triangles" => &mut self.makers.triangles,
-            _ => return None,
+            _ => return self.caustics.pipeline(name),
         })
     }
 
@@ -1071,6 +1092,17 @@ impl Renderer {
                 self.summed.0 = 1;
             }
 
+            // Paths from the sun through what bends its light, where there is a sun and a picture with light (and
+            // while nothing near the eye bends or mirrors it, only in some frames)
+            let truth = images.sum.is_some() && shot.view == View::Color;
+            let caustic = self.options.caustics > 0
+                && shot.view == View::Color
+                && sun.is_some()
+                && self.caustics.wanted(number, at, truth);
+            if let Some(sun) = sun.filter(|_| caustic) {
+                self.caustics.begin(gpu, commands, sun.towards);
+            }
+
             let camera = &shot.camera;
             let before = self.before.as_ref().filter(|_| !cut).map_or(camera, |last| &last.camera);
             let mut frame = Frame {
@@ -1093,7 +1125,8 @@ impl Renderer {
                 summed: self.summed.0,
                 flags: if lights.is_some_and(|lights| lights.closed) { CLOSED } else { 0 }
                     | if looking { LOOKING } else { 0 }
-                    | if self.before.is_none() { AFRESH } else { 0 },
+                    | if self.before.is_none() { AFRESH } else { 0 }
+                    | if caustic { CAUSTICS } else { 0 },
                 lamps,
                 lamp_count,
                 sky_strength: brightness(outside.sky),
@@ -1136,6 +1169,7 @@ impl Renderer {
                 looked: self.looked.address,
                 deeper: self.options.depth,
                 unused: 0,
+                caustics: self.caustics.lists(self.options.caustics, truth),
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -1236,7 +1270,15 @@ impl Renderer {
             if !carried && shiners.ember_count == 0 && glare_count == 0 {
                 gpu::full_barrier(device, commands);
             }
-            if images.sum.is_some() && shot.view == View::Color {
+            if caustic {
+                // (what came since the last mark is not theirs)
+                slot.clock.part(gpu, commands, "before caustics");
+                let clock = &mut slot.clock;
+                let now = (number, at);
+                self.caustics
+                    .record(device, commands, now, ready, |part| clock.part(gpu, commands, part));
+            }
+            if truth {
                 run(&self.truth, traced);
                 slot.clock.part(gpu, commands, "truth");
             } else {
@@ -1347,6 +1389,14 @@ impl Renderer {
         self.wait(self.frame)?;
         let Some(picture) = &self.picture else { return Err(Error("no picture".into())) };
         self.bring_back(picture, 4)
+    }
+
+    /// What the passes that send paths from the sun found in the last frame: how many tiles were sent paths, how many
+    /// paths laid their light down, how many patches of light are taken, and how often one found no room, ever. For
+    /// tests.
+    pub fn caustic_counts(&mut self) -> Result<[u32; 4]> {
+        self.finish()?;
+        self.caustics.counts(&self.store.gpu)
     }
 
     /// The light of the last picture before it is made fit for a screen, with its width: red, green and blue, each 1 in
@@ -1520,7 +1570,7 @@ impl Drop for Renderer {
         gpu.free(std::mem::take(&mut self.state));
         gpu.free(std::mem::take(&mut self.meter_counts));
         gpu.free(std::mem::take(&mut self.looked));
-        for buffer in self.cells.retire() {
+        for buffer in self.cells.retire().into_iter().chain(self.caustics.retire()) {
             gpu.free(buffer);
         }
         // SAFETY: as above; nothing made here is used after this.
@@ -1548,8 +1598,8 @@ impl Drop for Renderer {
                 &self.finish,
             ];
             let kernels = kernels.map(|kernel| kernel.pipeline);
-            for pipeline in kernels.into_iter().chain([self.makers.vertices, self.makers.triangles])
-            {
+            let others = [self.makers.vertices, self.makers.triangles];
+            for pipeline in kernels.into_iter().chain(others).chain(self.caustics.pipelines()) {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_pipeline_layout(self.layout, None);

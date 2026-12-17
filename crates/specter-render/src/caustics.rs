@@ -1,0 +1,288 @@
+//! The sun's light that water and clear solids bend, or mirrors turn: what the card keeps of it, and the passes that
+//! send paths from the sun and keep what they bring. shaders/caustic_cells.slang says how, and works on it with
+//! shaders/caustics_plan.slang, caustics_list.slang, caustics.slang and caustics_keep.slang.
+
+use crate::Result;
+use crate::gpu::{self, Buffer, Gpu};
+use crate::kernel::Kernel;
+use crate::renderer::SLOTS as FRAMES;
+use ash::vk;
+use bytemuck::{Pod, Zeroable};
+use gpu_allocator::MemoryLocation;
+
+/// `CAUSTIC_SLOTS` and `TILE_SLOTS` in shaders/caustic_cells.slang.
+const SLOTS: u64 = 1 << 19;
+const TILES: u64 = 16 * 16 * 10;
+/// How many bytes each of the lists in `Caustics` in shaders/scene.slang has for one place, and then for one tile.
+const EACH: [u64; 5] = [4, 32, 32, 4, 4];
+const EACH_TILE: [u64; 3] = [32, 4, 4];
+const TILE_GROUPS: u32 = TILES.div_ceil(64) as u32;
+
+/// The sun's way may change by so much, in radians, before the tiles are laid out anew and all that is kept is let go.
+const TURNS: f32 = 1e-3;
+
+/// For the slow way, so many times as many paths.
+const SLOW: u32 = 64;
+
+/// Where no tile was sent paths and no light was kept for so many frames, the passes run only in one frame in so many:
+/// enough for the paths that look for what mirrors the sun to find it, and for surfaces under water to ask for light.
+/// So where nothing bends or mirrors the sun near the eye, they take next to nothing of the card's time.
+const QUIET_AFTER: u32 = 32;
+const QUIET_EVERY: u32 = 4;
+
+/// `CausticWork` there.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Work {
+    cast: [u32; 3],
+    sent: u32,
+    keep: [u32; 3],
+    laid: u32,
+    cells: u32,
+    lost: u32,
+}
+
+/// Where in it the work of each counted pass is, and how much of it is new in each frame; and where it says how many
+/// tiles were sent paths, and how many patches are taken.
+const CAST: u64 = 0;
+const KEEP: u64 = 16;
+const NEW: u64 = 32;
+const SENT: u64 = 12;
+const CELLS: u64 = 32;
+
+/// `Caustics` there: where those lists are.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Lists {
+    keys: u64,
+    sums: u64,
+    held: u64,
+    states: u64,
+    reached: u64,
+    tiles: u64,
+    send: u64,
+    list: u64,
+    work: u64,
+    towards: [f32; 3],
+    paths: u32,
+    truth: u32,
+    round: u32,
+}
+
+pub struct Caustics {
+    buffer: Buffer,
+    work: Buffer,
+    pub plan: Kernel,
+    pub list: Kernel,
+    pub cast: Kernel,
+    pub keep: Kernel,
+    /// The way to the sun the tiles were laid out for.
+    towards: Option<[f32; 3]>,
+    /// Nothing in it is of use any more.
+    stale: bool,
+    /// For each frame that may be on its way: how many tiles its passes sent paths, and how many patches were taken
+    /// after them; and which frame that was, 0: none.
+    heard: Buffer,
+    asked: [u32; FRAMES],
+    /// The last frame in which tiles were sent paths, or light was kept; 0: none yet.
+    busy: u32,
+    /// In how many frames the passes ran.
+    round: u32,
+}
+
+impl Caustics {
+    /// With the kernels made from those four shaders, in that order.
+    pub fn new(gpu: &Gpu, [plan, list, cast, keep]: [Kernel; 4]) -> Result<Self> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let size = EACH.iter().sum::<u64>() * SLOTS + EACH_TILE.iter().sum::<u64>() * TILES;
+        let buffer = gpu.buffer("caustics", size, usage, MemoryLocation::GpuOnly)?;
+        let usage =
+            usage | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        let work =
+            gpu.buffer("caustic work", size_of::<Work>() as u64, usage, MemoryLocation::GpuOnly)?;
+        let usage = vk::BufferUsageFlags::TRANSFER_DST;
+        let heard =
+            gpu.buffer("caustics heard", 8 * FRAMES as u64, usage, MemoryLocation::GpuToCpu)?;
+        Ok(Caustics {
+            buffer,
+            work,
+            plan,
+            list,
+            cast,
+            keep,
+            towards: None,
+            stale: true,
+            heard,
+            asked: [0; FRAMES],
+            busy: 0,
+            round: 0,
+        })
+    }
+
+    /// Whether the passes run in frame `number`, which is on its way as the `at`th of those that may be: the card is
+    /// done with the frame that was that one before. Always for the slow way, which is to send as many paths in each.
+    pub fn wanted(&mut self, number: u32, at: usize, truth: bool) -> bool {
+        let was = std::mem::take(&mut self.asked[at]);
+        if was != 0
+            && let Some(bytes) = self.heard.bytes()
+        {
+            let [sent, cells]: [u32; 2] = bytemuck::pod_read_unaligned(&bytes[at * 8..at * 8 + 8]);
+            if sent > 0 || cells > 0 {
+                self.busy = was;
+            }
+        }
+        truth
+            || (self.busy != 0 && number.wrapping_sub(self.busy) <= QUIET_AFTER)
+            || number.is_multiple_of(QUIET_EVERY)
+    }
+
+    /// Where the lists are, for a frame that sends `paths` paths (or for the slow way, so many times as many).
+    pub fn lists(&self, paths: u32, truth: bool) -> Lists {
+        let mut next = self.buffer.address;
+        let mut take = |each: u64, count: u64| {
+            next += each * count;
+            next - each * count
+        };
+        let [keys, sums, held, states, reached] = EACH.map(|each| take(each, SLOTS));
+        let [tiles, send, list] = EACH_TILE.map(|each| take(each, TILES));
+        Lists {
+            keys,
+            sums,
+            held,
+            states,
+            reached,
+            tiles,
+            send,
+            list,
+            work: self.work.address,
+            towards: self.towards.unwrap_or([0.0, 0.0, 1.0]),
+            paths: if truth { paths.saturating_mul(SLOW) } else { paths },
+            truth: truth.into(),
+            round: self.round,
+        }
+    }
+
+    /// Another scene: nothing of this one is to be remembered.
+    pub fn forget(&mut self) {
+        self.stale = true;
+    }
+
+    /// Records what has to be done before a frame's passes, where the sun is `towards`.
+    pub fn begin(&mut self, gpu: &Gpu, commands: vk::CommandBuffer, towards: [f32; 3]) {
+        let turned = self.towards.is_none_or(|was| {
+            let cosine: f32 = was.iter().zip(towards).map(|(a, b)| a * b).sum();
+            cosine < TURNS.cos()
+        });
+        if turned {
+            self.towards = Some(towards);
+            self.stale = true;
+        }
+        let fresh = Work { cast: [0, 1, 1], keep: [0, 1, 1], ..Work::zeroed() };
+        // SAFETY: both buffers are as large as that, and the renderer keeps them until the card is done with every
+        // frame.
+        unsafe {
+            if std::mem::take(&mut self.stale) {
+                gpu::full_barrier(&gpu.device, commands);
+                gpu.device.cmd_fill_buffer(commands, self.buffer.raw, 0, vk::WHOLE_SIZE, 0);
+                gpu.device.cmd_fill_buffer(commands, self.work.raw, 0, vk::WHOLE_SIZE, 0);
+            }
+            let bytes = &bytemuck::bytes_of(&fresh)[..NEW as usize];
+            gpu.device.cmd_update_buffer(commands, self.work.raw, 0, bytes);
+        }
+    }
+
+    /// Records the passes of frame `number`, the `at`th of those that may be on their way, each kernel made ready by
+    /// `ready`; they read what the frame says of the sun and the eye. `done` is told when the tiles, the paths and what
+    /// is kept of them are done, by the part of the card's time they took.
+    pub fn record(
+        &mut self,
+        device: &ash::Device,
+        commands: vk::CommandBuffer,
+        (number, at): (u32, usize),
+        ready: impl Fn(&Kernel),
+        mut done: impl FnMut(&'static str),
+    ) {
+        self.round = self.round.wrapping_add(1);
+        self.asked[at] = number;
+        // SAFETY: the caller records `commands` now, with the frame's bindings.
+        unsafe {
+            // (after what `begin` wrote)
+            gpu::full_barrier(device, commands);
+            for kernel in [&self.plan, &self.list] {
+                ready(kernel);
+                device.cmd_dispatch(commands, TILE_GROUPS, 1, 1);
+                gpu::full_barrier(device, commands);
+            }
+            done("caustic tiles");
+            for (kernel, offset, part) in
+                [(&self.cast, CAST, "caustic paths"), (&self.keep, KEEP, "caustic keep")]
+            {
+                ready(kernel);
+                device.cmd_dispatch_indirect(commands, self.work.raw, offset);
+                gpu::full_barrier(device, commands);
+                done(part);
+            }
+            // (what the CPU reads once the card is done with the frame)
+            let copies = [SENT, CELLS].map(|from| {
+                let to = at as u64 * 8 + if from == SENT { 0 } else { 4 };
+                vk::BufferCopy::default().src_offset(from).dst_offset(to).size(4)
+            });
+            device.cmd_copy_buffer(commands, self.work.raw, self.heard.raw, &copies);
+            // (before surfaces seen take patches, which counts them)
+            gpu::full_barrier(device, commands);
+        }
+    }
+
+    /// What the passes found in the last frame the card is done with: how many tiles were sent paths, how many paths
+    /// laid their light down, how many patches are taken, and how often one found no room, ever. For tests.
+    pub fn counts(&self, gpu: &Gpu) -> Result<[u32; 4]> {
+        let size = size_of::<Work>() as u64;
+        let usage = vk::BufferUsageFlags::TRANSFER_DST;
+        let mut back = gpu.buffer("caustic work back", size, usage, MemoryLocation::GpuToCpu)?;
+        gpu.once(|work| {
+            gpu::full_barrier(&gpu.device, work.commands);
+            let copy = vk::BufferCopy::default().size(size);
+            // SAFETY: both are as large as that, and live until `once` returns.
+            unsafe { gpu.device.cmd_copy_buffer(work.commands, self.work.raw, back.raw, &[copy]) };
+            gpu::full_barrier(&gpu.device, work.commands);
+            Ok(())
+        })?;
+        let found =
+            back.bytes().map(|bytes| bytemuck::pod_read_unaligned::<Work>(&bytes[..size as usize]));
+        gpu.free(back);
+        let found = found.ok_or_else(|| crate::Error("memory the CPU cannot reach".into()))?;
+        Ok([found.sent, found.laid, found.cells, found.lost])
+    }
+
+    /// The kernel made from the shader NAME, if it is one of these.
+    pub fn pipeline(&mut self, name: &str) -> Option<&mut vk::Pipeline> {
+        Some(match name {
+            "caustics_plan" => &mut self.plan.pipeline,
+            "caustics_list" => &mut self.list.pipeline,
+            "caustics" => &mut self.cast.pipeline,
+            "caustics_keep" => &mut self.keep.pipeline,
+            _ => return None,
+        })
+    }
+
+    pub fn pipelines(&self) -> [vk::Pipeline; 4] {
+        [&self.plan, &self.list, &self.cast, &self.keep].map(|kernel| kernel.pipeline)
+    }
+
+    pub fn retire(&mut self) -> [Buffer; 3] {
+        [&mut self.buffer, &mut self.work, &mut self.heard].map(std::mem::take)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The records are as large as the shaders have them.
+    #[test]
+    fn sizes() {
+        assert_eq!(size_of::<Work>(), 40);
+        assert_eq!(size_of::<Lists>(), 9 * 8 + 12 + 3 * 4);
+        assert_eq!(EACH_TILE[0], 32);
+    }
+}

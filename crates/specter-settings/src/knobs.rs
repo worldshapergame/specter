@@ -265,6 +265,21 @@ pub static KNOBS: &[Knob] = &[
         effect: Effect::Restart,
         help: "Real: the sun and lamps as strong as outside; the game's: the balance the map was made with.",
     },
+    Knob {
+        name: "SPECTER_CAUSTICS",
+        label: "Bent sunlight",
+        section: "Light",
+        kind: Kind::Number {
+            slider: (0.0, 1_048_576.0),
+            limits: (0.0, 16_777_216.0),
+            log: false,
+            unit: "paths",
+            unset: None,
+        },
+        usual: 131_072.0,
+        effect: Effect::Now,
+        help: "Paths from the sun each frame, for the light water and glass gather and spread; 0: none.",
+    },
     // The eye
     Knob {
         name: "SPECTER_EYE_BRIGHTER",
