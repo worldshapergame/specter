@@ -37,9 +37,9 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     if (all(sum <= 0))
         return;
-    float3 more = min(wide(sum) * frame->held, 60000);
+    float3 more = min(wide(sum) * frame->held, MOST_HELD);
     if (whole)
-        clean[pixel] = float4(clean[pixel].rgb + more, 1);
+        clean[pixel] = float4(min(clean[pixel].rgb + more, MOST_HELD), 1);
     else
-        light[pixel] = float4(light[pixel].rgb + more, 1);
+        lighten(pixel, more);
 }

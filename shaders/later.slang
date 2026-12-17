@@ -20,5 +20,5 @@ void main(uint3 id : SV_DispatchThreadID)
     Given given = giving(lit, unpackDirection(later.view), Gloss.unpack(later.gloss), unpackBands(later.color),
         unpackBands(later.clear), away, false,
         (later.layer & LATER_MOVING) != 0, float(later.layer >> LATER_GLANCES & 15) / 15, random);
-    light[pixel].rgb += exposed(given.all);
+    lighten(pixel, exposed(given.all));
 }

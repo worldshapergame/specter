@@ -24,5 +24,5 @@ void main(uint3 id : SV_DispatchThreadID)
     float away = distance(lit.place, frame->seen[number].place);
     Given given = giving(lit, unpackDirection(later.view), Gloss.unpack(later.gloss), unpackBands(later.color),
         unpackBands(later.clear), away, true, false, 0, random);
-    light[pixel].rgb += exposed(given.all);
+    lighten(pixel, exposed(given.all));
 }

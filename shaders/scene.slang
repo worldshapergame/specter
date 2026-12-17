@@ -471,10 +471,21 @@ float3 narrow(float3 c)
         dot(c, float3(-0.018151, -0.100579, 1.118730)));
 }
 
-// Light as it goes into the traced picture: no more than a pixel can hold.
+// The most a pixel of the traced picture holds: a half float ends at 65504, and past that it is no number at all, which
+// the cleaning spreads over all that looks alike.
+static const float MOST_HELD = 60000;
+
+// Light as it goes into the traced picture: no more than a pixel can hold. (What is no number is none.)
 float3 exposed(Bands bands)
 {
-    return clamp(wide(bands.color()) * frame->held, 0, 60000);
+    float3 c = wide(bands.color()) * frame->held;
+    return clamp(select(isnan(c), 0, c), 0, MOST_HELD);
+}
+
+// Light added to what a pixel holds already: the sum, too, no more than it can hold.
+void lighten(uint2 pixel, float3 more)
+{
+    light[pixel] = float4(min(light[pixel].rgb + more, MOST_HELD), 1);
 }
 
 float3 unpackDirection(uint packed)

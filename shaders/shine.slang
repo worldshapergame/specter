@@ -83,7 +83,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (any(later.color != 0) || gloss.reflects > 0)
             frame->later[frame->size.x * frame->size.y + Count.add(frame->counts + 3)] = later;
     }
-    light[pixel].rgb += exposed(found + way.found);
+    lighten(pixel, exposed(found + way.found));
 
     // Where what is mirrored seems to be, behind the surface, and was a frame ago
     if ((seen.layer & SEEN_TURNED) != 0)

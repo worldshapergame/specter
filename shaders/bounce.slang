@@ -51,7 +51,7 @@ void main(uint3 id : SV_DispatchThreadID)
         // (a half of all light comes flatter than by this much)
         Bands back = even * PI + clear * givenBack(gloss, 0.7);
         back = Bands(min(back.low, 0.95), min(back.high, 0.95));
-        light[pixel].rgb += exposed(way.carried * back * frame->cells.gists[cell].all * (1 / PI));
+        lighten(pixel, exposed(way.carried * back * frame->cells.gists[cell].all * (1 / PI)));
         return;
     }
     Lit there;
@@ -96,5 +96,5 @@ void main(uint3 id : SV_DispatchThreadID)
                 frame->later[Count.add(frame->counts + 1)] = later;
         }
     }
-    light[pixel].rgb += exposed(way.found);
+    lighten(pixel, exposed(way.found));
 }
