@@ -9,6 +9,10 @@ import relief;
 
 // And for what comes from lamps that move, so many
 static const float SHORT = 8;
+// The most looks what comes over other surfaces is remembered for, as long as no light changes and nothing it comes from
+// moves: so many that what is found there seldom, as sunlit spots or the sky through small windows, does not seem to come
+// and go
+static const float STEADY = 512;
 
 // How bright a lamp could be anywhere on the patch, about.
 float reachAround(Lit lit, uint which)
@@ -189,11 +193,17 @@ void main(uint3 id : SV_DispatchThreadID)
             rest = lampOn(lit, other, random, through) * frame->lampsFixed;
     }
     Way way = Way.on(lit, above(leaving(lit.normal, random.both()), lit.flat));
+    way.follows = true;
     Lit there;
     Bands even, clear;
     Gloss gloss;
     if (way.next(NoGlints(), random, there, even, clear, gloss))
     {
+        // (light that comes over something that moves, or was not there a frame ago, is soon another: what was found
+        // before is to count for little soon)
+        if (frame->instances[there.which.x].parts[there.which.y].shift == NOT_SEEN
+            || (way.met && any(abs(way.places.now - way.places.before) > 0.01)))
+            known.count = min(known.count, MEMORY);
         there.dent = Dent.none();
         given = giving(there, -way.along, gloss, even, clear * PI, distance(there.place, lit.place), false, false, 0,
             random);
@@ -203,7 +213,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // Where a light just changed, what was found before soon counts for nothing. That news goes from patch to patch, and
     // gets old on the way
-    known.count = min(known.count + 1, MEMORY);
+    known.count = min(known.count + 1, STEADY);
     float trend = 0.98 * given.change / max(rest.brightness() + given.moving.brightness(), 1e-9);
     known.trend += (saturate(trend) - known.trend) * 0.5;
     if (known.trend < 0.001)
