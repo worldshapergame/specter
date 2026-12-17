@@ -1053,14 +1053,14 @@ impl Cache {
 
     /// Records the making of what was asked for in this frame, and lets go of what nobody has asked for in a long time.
     /// `slot` is the number of the frame's part of the store's lists. The network does about `most` multiplications: as
-    /// many as it did come back. `finest`: what is left of those may draw textures finer still.
+    /// many as it did come back. `finest`: what is left of those, up to `spare`, may draw textures finer still.
     pub fn make(
         &mut self,
         work: &mut Work,
         store: &Store,
         slot: u32,
         mut still: Option<&mut Still>,
-        (most, finest): (u64, bool),
+        (most, spare, finest): (u64, u64, bool),
     ) -> Result<u64> {
         let (mut jobs, mut places) = (0, 0);
         let open = still.as_ref().map_or(0, |still| still.open());
@@ -1106,10 +1106,10 @@ impl Cache {
                     .as_ref()
                     .and_then(|better| better.now.as_ref())
                     .is_some_and(thinking);
-            let first = if refining { most - most / 4 } else { most };
+            let first = if refining { most - spare / 4 } else { most };
             self.think(work, store, net, slot, (&wishes, still.as_deref_mut()), first)?;
             if finest {
-                self.refine(work, store, net, slot, (&wishes, still), most)?;
+                self.refine(work, store, net, slot, (&wishes, still), (most, spare))?;
             }
         }
         // (what the network said of something is worth some memory)
@@ -1395,8 +1395,8 @@ impl Cache {
         Ok(())
     }
 
-    /// Draws what SPAN drew finer still with DAT, in what is left of `most`, what was seen from nearest lately first; or
-    /// brings that from the shelf.
+    /// Draws what SPAN drew finer still with DAT, in what is left of `most` but no more than `spare`, what was seen from
+    /// nearest lately first; or brings that from the shelf.
     fn refine(
         &mut self,
         work: &mut Work,
@@ -1404,7 +1404,7 @@ impl Cache {
         net: &Net,
         slot: u32,
         (wishes, mut still): (&[Wish], Option<&mut Still>),
-        most: u64,
+        (most, spare): (u64, u64),
     ) -> Result<()> {
         let Some(dat) = net.finest() else { return Ok(()) };
         self.finest_bring(work, store, dat, wishes, still.as_deref_mut());
@@ -1428,7 +1428,7 @@ impl Cache {
                 }
                 now.waits = if thought.waiting() { now.waits + 1 } else { 0 };
                 // (its quarter, though what was thought about first took more than its share by doing a whole row)
-                let left = most.saturating_sub(self.spent).max(most / 4);
+                let left = most.saturating_sub(self.spent).min(spare).max(spare / 4);
                 if left > 0 && !thought.done() && !thought.waiting() {
                     full_barrier(&work.gpu.device, work.commands);
                     self.spent +=

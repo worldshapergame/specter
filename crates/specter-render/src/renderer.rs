@@ -232,6 +232,12 @@ pub struct Game<'a> {
 pub const SLOTS: usize = 4;
 /// About so many multiplications the networks do in a frame where nobody says what the card leaves unused.
 const THOUGHTS: u64 = 600 << 20;
+/// What the recogniser of materials and SPAN do in each frame at least, while there is something new to think about,
+/// whether the card leaves room or not: with none at all (a game whose card is what it waits for, as the usual one at
+/// full size) nothing would ever be recognised, and no surface would have depth or grain. Each texture is thought about
+/// once and then kept on the shelf, so this costs only in the first frames something new is seen. Only DAT waits for
+/// room the frames leave.
+const THINKING: u64 = 256 << 20;
 /// One frame may be the last to show what stayed before, and each one after it bring something else that stays.
 pub const TURNS: u32 = SLOTS as u32 + 1;
 
@@ -971,8 +977,12 @@ impl Renderer {
             let all =
                 self.resting.show(number, game.kept, &around, &mut moving, &mut resting, both);
             slot.clock.part(gpu, commands, "moving");
-            let most = if self.spare.told() { self.spare.multiplications() } else { THOUGHTS };
-            let budget = (most, self.spare.told());
+            let budget = if self.spare.told() {
+                let spare = self.spare.multiplications();
+                (THINKING + spare, spare, true)
+            } else {
+                (THOUGHTS, THOUGHTS, false)
+            };
             slot.thought = maps.make(&mut work, &store, at as u32, self.still.as_mut(), budget)?;
             self.lost |= !all;
             slot.clock.part(gpu, commands, "thinking");
