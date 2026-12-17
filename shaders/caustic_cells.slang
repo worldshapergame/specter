@@ -125,12 +125,15 @@ bool causticsCover(float3 place, float far, float aside, bool asks)
         return false;
     CausticTile* tile = frame->caustics.tiles + slot;
     float around = ceil(far * aside / tileWidth(level));
-    uint reach = uint(min(around, float(REACH_MOST)));
+    // (from further than paths are sent from, what comes straight through is taken: none are asked for it)
+    if (around > REACH_MOST)
+        return false;
+    uint reach = uint(around);
     if (asks && tile.wanted != frame->number)
         tile.wanted = frame->number;
     if (asks && reach > tile.reach && reach > tile.asked)
         InterlockedMax(tile.asked, reach);
-    return around <= REACH_MOST && tile.reach >= reach && tile.run >= TRUSTED_AFTER;
+    return tile.reach >= reach && tile.run >= TRUSTED_AFTER;
 }
 
 // Says that under a tile there is something that mirrors the sun's light onto something else: it is sent paths for a
