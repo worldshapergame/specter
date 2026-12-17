@@ -1,5 +1,5 @@
 // Puts the lamps the viewer holds where a hand would: past their own arms and what else they hold, which would stand in
-// the light, and back towards them where a wall is in the way.
+// the light, and back towards them where a wall is in the way. And before that finds what the eye is in.
 import scene;
 import random;
 import surface;
@@ -39,10 +39,62 @@ float pastBody(Lamp lamp, float3 eye, float3 along, float least)
     return most;
 }
 
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void main()
+// How many ways round the eye it looks at once for what it is in
+static const uint ROUND_EYE = 32;
+
+groupshared uint nearestFace;
+
+// What the eye is in. Of the faces of media that the eye sees first in any of so many ways evenly round it, the nearest
+// says: from the side such a face is met on, a ray goes out of its medium or into it, and so the eye is in it or not.
+// Found anew each frame from nothing kept, so the first frame of a map knows it as well as any. (An eye in water that
+// sees no face of it in any of those ways, as in a flooded tunnel under rock, is taken to be in air: must be made
+// universal)
+void findEyeIn(uint lane)
 {
+    if (lane == 0)
+        nearestFace = 0xffffffff;
+    GroupMemoryBarrierWithGroupSync();
+    float3 eye = frame->eye.position;
+    float up = 1 - (2 * lane + 1) / float(ROUND_EYE);
+    float wide = sqrt(max(1 - up * up, 0));
+    float angle = lane * 2.39996323;
+    float3 along = float3(wide * cos(angle), wide * sin(angle), up);
+    StopsAtAll passing = {};
+    Hit hit = find(eye, along, 0, LAYER_WORLD, 0, passing);
+    uint material = 0;
+    float3 flat = 0;
+    bool leaves = false;
+    uint key = 0xffffffff;
+    if (hit.any)
+    {
+        material = materialOf(hit.instance, hit.part);
+        uint flags = frame->materials[material].flags;
+        if ((flags & MATERIAL_MEDIUM) != 0)
+        {
+            flat = hit.flat();
+            leaves = leavesMedium(flags, hit.triangle, flat, along);
+            key = asuint(hit.distance) & ~(ROUND_EYE - 1) | lane;
+        }
+    }
+    InterlockedMin(nearestFace, key);
+    GroupMemoryBarrierWithGroupSync();
+    uint nearest = nearestFace;
+    if (nearest == 0xffffffff ? lane != 0 : (nearest & (ROUND_EYE - 1)) != lane)
+        return;
+    State* state = frame->state;
+    state->eyeIn = leaves ? material + 1 : 0;
+    state->eyeAt = eye + along * hit.distance;
+    // (the ray met the side that faces it)
+    state->eyeOut = packDirection(dot(flat, along) < 0 ? -flat : flat);
+}
+
+[shader("compute")]
+[numthreads(ROUND_EYE, 1, 1)]
+void main(uint lane : SV_GroupIndex)
+{
+    findEyeIn(lane);
+    if (lane != 0)
+        return;
     for (uint i = frame->lampsFixed; i < frame->lampCount; i++)
     {
         if (frame->lamps[i].carried == 0)

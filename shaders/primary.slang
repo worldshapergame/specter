@@ -6,6 +6,7 @@ import surface;
 import rays;
 import relief;
 import grain;
+import optics;
 
 // What a pixel shows most of. What is seen in a mirror is where it seems to be, behind the mirror.
 struct Guide
@@ -39,6 +40,19 @@ struct Turn
         by = float4(by.w * flat + cross(by.xyz, flat), -dot(by.xyz, flat));
         way = -way;
     }
+
+    // One more face that light went through, from going `was` to going `now`: what is seen that way seems to be on the
+    // way it came, as far off as the whole way is long. (Turned by the smallest angle that does it)
+    [mutating]
+    void bend(float3 was, float3 now)
+    {
+        float4 r = float4(cross(now, was), 1 + dot(now, was));
+        float size = length(r);
+        if (size < 1e-6)
+            return;
+        r /= size;
+        by = float4(by.w * r.xyz + r.w * by.xyz + cross(by.xyz, r.xyz), by.w * r.w - dot(by.xyz, r.xyz));
+    }
 };
 
 // What a ray has gathered, and how much of what lies further on still reaches the eye. All of this stays in the card's
@@ -49,6 +63,7 @@ struct Sight
     float3 from;
     float3 along;
     float spread;
+    float grown; // how wide the ray was where it was last turned or bent, as wide as `spread` says it grows from there
     Bands found;
     Bands clear;
     // What comes from flames, and how bright that is on the game's screen
@@ -57,9 +72,9 @@ struct Sight
     Random random;
     // LAYER_OWN, once it has been turned back
     uint own;
-    // The water the ray is in, if half is not 0, how far along the ray it began, and where
-    float3 within;
-    float half;
+    // The water the ray is in, if `medium` is not 0: its material, 1 more; how far along the ray it is counted yet, and
+    // its surface
+    uint medium;
     float since;
     Seen water;
     // The one surface in the pixel that light is gathered for, picked by how much of the pixel it is, for all there are
@@ -141,13 +156,30 @@ struct Sight
         clear = clear * (1 - mirrors);
     }
 
-    // Looks through so much of the water: what does not get through comes from its surface, as if it lay there
+    // Looks through so much of the water: what does not get through comes from its surface, as if it lay there. How much
+    // that is depends on the wavelength: pure water takes red far sooner than blue
     [mutating]
     void fade(float length)
     {
-        float gone = 1 - exp2(-length / half);
-        offer(water, Dent.none(), within, 0, Bands(1), gone);
-        clear = clear * (1 - gone);
+        Material* m = frame->materials + (medium - 1);
+        Bands through = keptOver(waterTakes(m.more, frame->unitsPerMeter), length);
+        Bands gone = Bands(1 - through.low, 1 - through.high);
+        float3 within = m.glow;
+        if (frame->view != VIEW_COLOR)
+            found = found + clear * lightBands(within) * gone;
+        else
+        {
+            Bands part = clear * surfaceBands(within) * gone;
+            float weight = part.brightness();
+            weights += weight;
+            if (weight > 0 && random.next() * weights < weight)
+            {
+                lit = water;
+                this.share = part * (1 / weight);
+                shareClear = Bands(0);
+            }
+        }
+        clear = clear * through;
     }
 
     // What is nearly hidden is left out by chance, and counts for more when it is not.
@@ -177,14 +209,41 @@ struct Sight
             Material m = {};
             if (hit.any)
                 m = frame->materials[hit.surface.material];
-            if (!hit.any || (m.flags & MATERIAL_OPENING) != 0)
-            {
-                if (half > 0)
-                    fade(1e9);
-                return hit.any || (layer & LAYER_WORLD) == 0 || (frame->flags & FRAME_CLOSED) == 0;
-            }
+            bool open = !hit.any || (m.flags & MATERIAL_OPENING) != 0;
             Surface s = hit.surface;
+            bool face = !open && (m.flags & MATERIAL_MEDIUM) != 0;
+            bool leaves = false;
+            if (face)
+                leaves = leavesMedium(m.flags, hit.triangle, s.flat, along);
+            // In water up to here: as the ray was, or as the face it goes out of says, where shaders/hand.slang did not
+            // find the eye in it
+            bool wet = medium != 0 || leaves;
+            if (face && medium == 0)
+            {
+                // (or going into it: its surface is on the side the ray comes from)
+                medium = hit.surface.material + 1;
+                float side = leaves ? -1 : 1;
+                water.place = reached(from, along, hit.distance);
+                water.flat = packDirection(s.flat * side);
+                water.normal = packDirection(s.normal * side);
+                water.layer = layer & ~LAYER_OPENING | (own != 0 ? SEEN_TURNED : 0);
+                water.view = packDirection(-along);
+                water.gloss = 0;
+            }
+            // Through the water up to here. (Past what is held, the world is looked for from the same place)
+            if (wet)
+            {
+                float upto = !open ? hit.distance : (layer & LAYER_HELD) != 0 ? since : 1e9;
+                if (upto > since)
+                    fade(upto - since);
+                since = upto;
+            }
+            if (open)
+                return hit.any || (layer & LAYER_WORLD) == 0 || (frame->flags & FRAME_CLOSED) == 0;
             nearest = hit.distance * 1.000001 + 1e-4;
+            // (into the water it is in: another face of it in the same place)
+            if (face && !leaves && wet)
+                continue;
             Seen here;
             here.place = reached(from, along, hit.distance);
             here.flat = packDirection(s.flat);
@@ -195,35 +254,58 @@ struct Sight
             here.view = packDirection(-along);
             here.gloss = 0;
             float upright = max(dot(s.normal, -along), 0.002);
-            if ((m.flags & MATERIAL_MEDIUM) != 0)
+            if (face)
             {
-                bool leaves = (m.flags & MATERIAL_LEAVING) != 0;
-                Gloss gloss = glossAt(m, s, 0);
-                if (!leaves && gloss.reflects > 0 && frame->view == VIEW_COLOR)
-                {
-                    here.gloss = gloss.pack();
-                    float mirrors = givenBack(gloss, upright);
-                    see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors);
-                    mirror(here, Dent.none(), mirrors, mirrors, Bands(1), gloss.rough);
-                    here.gloss = 0;
-                }
-                water = here;
-                within = m.glow;
-                half = m.half;
+                float3 at = from + along * hit.distance;
+                float3 was = along;
+                grown += hit.distance * spread;
+                gone += hit.distance;
                 if (leaves)
                 {
-                    water.flat = packDirection(-s.flat);
-                    water.normal = packDirection(-s.normal);
-                    fade(hit.distance - since);
-                    half = 0;
+                    // From within, the face gives back more the more aslant it is met, and beyond a cone round its
+                    // normal all of it: by chance the ray is the one or the other, as much of the time as each is
+                    float on;
+                    if (random.next() < dielectric(upright, 1 / WATER_ETA, on))
+                    {
+                        from = outOf(here.place, s.flat);
+                        along = reflect(along, s.normal);
+                        turn.mirror(s.normal);
+                        own = LAYER_OWN;
+                    }
+                    else
+                    {
+                        bent(was, s.normal, 1 / WATER_ETA, along);
+                        turn.bend(was, along);
+                        from = outOf(at, -s.flat);
+                        spread *= WATER_ETA;
+                        medium = 0;
+                    }
                 }
-                since = hit.distance;
+                else
+                {
+                    if (frame->view == VIEW_COLOR)
+                    {
+                        Gloss gloss = faceOfMedium(m, s);
+                        here.gloss = gloss.pack();
+                        float mirrors = givenBack(gloss, upright);
+                        see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors);
+                        mirror(here, Dent.none(), mirrors, mirrors, Bands(1), gloss.rough);
+                        here.gloss = 0;
+                    }
+                    // What gets in goes on bent towards the normal, and spreads less
+                    bent(was, s.normal, WATER_ETA, along);
+                    turn.bend(was, along);
+                    from = outOf(at, -s.flat);
+                    spread /= WATER_ETA;
+                }
+                nearest = 0;
+                plane = {};
+                since = 0;
+                if (hidden())
+                    return false;
                 continue;
             }
-            if (half > 0)
-                fade(hit.distance - since);
-            since = hit.distance;
-            Slant wide = hit.print(along, (gone + hit.distance) * spread);
+            Slant wide = hit.print(along, grown + hit.distance * spread);
             Dent dent;
             if (!hit.sink(m, from, along, spread, wide.even(), layer | own, 32, dent))
             {
@@ -274,6 +356,7 @@ struct Sight
                 from = outOf(here.place, s.flat);
                 along = reflect(along, s.flat);
                 turn.mirror(s.flat);
+                grown += hit.distance * spread;
                 gone += hit.distance;
                 nearest = 0;
                 plane = {};
@@ -380,6 +463,17 @@ void main(uint3 id : SV_DispatchThreadID)
     sight.clear = Bands(1);
     sight.random = Random(pixel, frame->number, 0);
     sight.turn = Turn();
+    // (an eye in water sees through it from the start)
+    State* state = frame->state;
+    if (state->eyeIn != 0)
+    {
+        sight.medium = state->eyeIn;
+        sight.water.place = state->eyeAt;
+        sight.water.flat = state->eyeOut;
+        sight.water.normal = state->eyeOut;
+        sight.water.layer = LAYER_WORLD;
+        sight.water.view = packDirection(-along);
+    }
     if (sight.look(LAYER_HELD) && sight.look(LAYER_WORLD | LAYER_OPENING) && sight.look(LAYER_FAR))
     {
         sight.found = sight.found + sight.clear

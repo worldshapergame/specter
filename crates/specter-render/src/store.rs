@@ -16,6 +16,7 @@ use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
 use specter_core::clues::{Clue, Clues, Shape};
 use specter_core::levels::Levels;
+use specter_core::optics;
 use specter_core::say;
 use specter_core::scene::{
     Blend, Gloss, Glow, Layer, Leans, Material, Polish, Says, Scene, Texture,
@@ -35,8 +36,9 @@ pub struct GpuMaterial {
     base: i32,
     base2: i32,
     flags: u32,
-    /// How far into what begins at this surface half of the light gets.
-    half: f32,
+    /// In what begins at this surface: how much more it takes of light over each unit of length than pure water does, of
+    /// every wavelength alike (`optics::dissolved`).
+    more: f32,
     /// What the two above have more where the texture's alpha is full.
     tint_by_alpha: [f32; 3],
     /// How it mirrors, a byte each: how rough, how much it reflects, how much of it is metal.
@@ -302,7 +304,7 @@ impl GpuMaterial {
             maps_before: worn.before,
             maps2_before: Maps::NONE,
             since: worn.since,
-            half: 0.0,
+            more: 0.0,
             detail: -1,
             often: 0.0,
             detailed: 0.0,
@@ -852,6 +854,9 @@ impl Store {
                 (_, Glow::ByAlpha) => (tint, none, tint),
                 _ => (tint, none, none),
             };
+            let more = material
+                .medium
+                .map_or(0.0, |medium| optics::dissolved(medium.half, scene.units_per_meter));
             still.materials.push(self.name_material(GpuMaterial {
                 tint,
                 alpha: material.alpha,
@@ -860,7 +865,7 @@ impl Store {
                 base: place(material.base),
                 base2: place(material.base2),
                 flags: flags(material),
-                half: material.medium.map_or(0.0, |medium| medium.half),
+                more,
                 tint_by_alpha: glow_by_alpha.map(|glow| -glow),
                 glow_by_alpha,
                 gloss: pack_gloss(&Gloss { rough: polished_all_over(material), ..material.gloss }),
@@ -877,11 +882,14 @@ impl Store {
             })?);
             still.maps.push([maps, maps2]);
         }
+        // (light goes into a medium and out of it again: its faces are met from both sides, and looked at where met)
         let part_material = |number: u32| {
+            let gpu_number = *still.materials.get(number as usize)?;
+            let material = &scene.materials[number as usize];
             Some(PartMaterial {
-                number: *still.materials.get(number as usize)?,
-                solid: scene.materials[number as usize].blend == Blend::None,
-                two_sided: scene.materials[number as usize].two_sided,
+                number: gpu_number,
+                solid: material.blend == Blend::None && material.medium.is_none(),
+                two_sided: material.two_sided || material.medium.is_some(),
             })
         };
         for meshes in scene.meshes.chunks(256) {

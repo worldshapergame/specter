@@ -105,3 +105,46 @@ float windowKeptAbout(float upright, float eta)
     float on = sqrt(saturate(1 - (1 - c * c) / (eta * eta)));
     return exp(-Bands(WINDOW_TAKES_LOW, WINDOW_TAKES_HIGH).brightness() * WINDOW_THICK / max(on, 0.05));
 }
+
+// The way light goes on through a smooth face, coming `along` to it where its `normal` faces where it comes from; `eta`:
+// how many times slower light is beyond the face than before it. False where none gets out: then `on` is the way all of
+// it comes back.
+bool bent(float3 along, float3 normal, float eta, out float3 on)
+{
+    float c = -dot(along, normal);
+    float sideways = (1 - c * c) / (eta * eta);
+    if (sideways >= 1)
+    {
+        on = reflect(along, normal);
+        return false;
+    }
+    on = normalize(along / eta + normal * (c / eta - sqrt(1 - sideways)));
+    return true;
+}
+
+// Pure water at 20 C (optics.rs's WATER): how many times slower light is in it (Daimon and Masumura 2007), and what it
+// takes over a metre (Hale and Querry 1973), as e to the power of minus this, at each wavelength.
+static const float4 WATER_N_LOW = float4(1.34201, 1.34050, 1.33876, 1.33677);
+static const float4 WATER_N_HIGH = float4(1.33497, 1.33344, 1.33245, 1.33142);
+static const float4 WATER_TAKES_LOW = float4(0.0390, 0.0281, 0.0204, 0.0236);
+static const float4 WATER_TAKES_HIGH = float4(0.0509, 0.1191, 0.2849, 0.3657);
+
+// Until the wavelengths go their own ways through it, all of them take the way of the one the eye finds most: 542.5 nm.
+static const float WATER_ETA = WATER_N_HIGH.x;
+
+// What water takes of light over each unit of length, at each wavelength: what pure water takes, and `more` of all of
+// them alike for what is in it (a medium's Material.more).
+Bands waterTakes(float more, float unitsPerMeter)
+{
+    float per = 1 / max(unitsPerMeter, 1e-6);
+    return Bands(WATER_TAKES_LOW * per + more, WATER_TAKES_HIGH * per + more);
+}
+
+// How much of light falling straight on water from air it gives back.
+static const float WATER_BACK = ((WATER_ETA - 1) / (WATER_ETA + 1)) * ((WATER_ETA - 1) / (WATER_ETA + 1));
+
+// What gets so far through something that takes so much over each unit of length.
+Bands keptOver(Bands takes, float length)
+{
+    return Bands(exp(-takes.low * length), exp(-takes.high * length));
+}

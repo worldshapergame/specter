@@ -1164,9 +1164,7 @@ impl Renderer {
             if sky.is_some() {
                 run(&self.sky, [1, 1]);
             }
-            if game.lamps.iter().any(|lamp| lamp.carried) {
-                run(&self.hand, [1, 1]);
-            }
+            run(&self.hand, [1, 1]);
             if shiners.ember_count > 0 {
                 for (kernel, count) in
                     [(&self.glow, shiners.ember_count), (&self.gather, glow::GROUPS)]

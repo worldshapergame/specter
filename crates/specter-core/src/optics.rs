@@ -3,7 +3,7 @@
 //! of them gives back (Fresnel). Nothing here is shaped to look nice; every number is a measurement, or follows from one.
 //! Air is taken to slow light not at all (it does by 3 parts in 10 000, which no eye sees).
 
-use crate::spectral::Bands;
+use crate::spectral::{Bands, brightness, color};
 
 /// Something light goes through.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,6 +145,19 @@ pub fn bend(way: [f32; 3], normal: [f32; 3], eta: f32) -> Option<[f32; 3]> {
     }
     let toward = upright / eta - (1.0 - sideways).sqrt();
     Some(std::array::from_fn(|i| way[i] / eta + toward * normal[i]))
+}
+
+/// How much more than pure water some water takes of light over each unit of length, of every wavelength alike, where
+/// half of daylight's brightness gets `half` units deep in it and a metre is so many units. Nothing in it makes it
+/// clearer than pure water: where that alone lets less than half get so deep, nothing more is in it. `half` 0: pure
+/// water.
+pub fn dissolved(half: f32, units_per_meter: f32) -> f32 {
+    if half <= 0.0 {
+        return 0.0;
+    }
+    let per = 1.0 / units_per_meter.max(1e-6);
+    let left = brightness(color(&WATER.takes.map(|takes| (-takes * per * half).exp())));
+    ((2.0 * left).max(1e-30).ln() / half).max(0.0)
 }
 
 /// From how steep inside something light must leave it for none to be held back (as the angle from its face's normal):
@@ -411,6 +424,27 @@ mod tests {
     }
 
     #[test]
+    fn water_lets_half_of_daylight_as_deep_as_the_game_says() {
+        let units = 40.0;
+        let kept = |more: f32, deep: f32| {
+            let takes = WATER.takes.map(|takes| takes / units + more);
+            brightness(color(&takes.map(|takes| (-takes * deep).exp())))
+        };
+        for half in [10.0, 40.0, 100.0] {
+            let more = dissolved(half, units);
+            assert!(
+                more > 0.0 && (kept(more, half) - 0.5).abs() < 1e-4,
+                "{half}: {}",
+                kept(more, half)
+            );
+        }
+        // Not clearer than pure water, which lets less than half of it get 10 m deep
+        assert!(kept(0.0, 400.0) < 0.5);
+        assert_eq!(dissolved(400.0, units), 0.0);
+        assert_eq!(dissolved(0.0, units), 0.0);
+    }
+
+    #[test]
     fn light_inside_water_is_held_beyond_48_6_degrees() {
         let degrees = critical(WATER.n[5]).to_degrees();
         assert!((degrees - 48.6).abs() < 0.05, "{degrees}");
@@ -559,6 +593,8 @@ mod tests {
             let [e, f, g, h] = four(&format!("{name}_HIGH"));
             [a, b, c, d, e, f, g, h]
         };
+        assert_eq!(eight("WATER_N"), WATER.n);
+        assert_eq!(eight("WATER_TAKES"), WATER.takes);
         assert_eq!(eight("WINDOW_TAKES"), WINDOW.takes);
         assert_eq!(four("FIT_HOFFMAN"), FIT_HOFFMAN);
         assert_eq!(four("FIT_BESIDES"), FIT_BESIDES);

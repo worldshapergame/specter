@@ -75,7 +75,9 @@ struct Material
     int base;
     int base2;
     uint flags;
-    float half; // how far into a medium half of the light gets
+    // In a medium: how much more it takes of light over each unit of length than pure water does, of every wavelength
+    // alike (optics.rs's dissolved)
+    float more;
     float3 tintByAlpha; // how much more of both there is where the texture's alpha is full
     uint gloss; // how it mirrors, a byte each: how rough, how much it reflects, how much of it is bare metal
     float3 glowByAlpha;
@@ -332,6 +334,12 @@ struct State
     uint2 used;    // how many patches were asked for, in frames of even and of odd number
     float held[HANDS]; // how far from the eye the lamps are that the viewer holds
     uint glows;    // how many of them there are now
+    // What the eye is in, as shaders/hand.slang finds it anew each frame before anything looks from there: 0 air, else
+    // the material of the medium's nearest face, 1 more; where that face is, and its packed normal on the side away from
+    // the medium
+    uint eyeIn;
+    float3 eyeAt;
+    uint eyeOut;
 };
 
 static const uint HANDS = 8;

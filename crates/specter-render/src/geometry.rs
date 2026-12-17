@@ -165,7 +165,8 @@ pub struct Pending {
 pub struct PartMaterial {
     pub number: u32,
     pub solid: bool,
-    /// It is seen from behind too: rays only meet the fronts of triangles, so there it needs them both ways round.
+    /// It is seen from behind too: rays only meet the fronts of triangles, so there it needs them both ways round, each
+    /// turned copy right after its triangle (`turnedCopy` in shaders/rays.slang).
     pub two_sided: bool,
 }
 
@@ -206,13 +207,17 @@ pub fn send(
         let first = all_indices.len() as u32;
         parts.push(GpuPart { first_index: first, material: material.number, shift: 0, lies: 1.0 });
         let own = &mesh.indices[part.first_index as usize..][..part.indices as usize];
-        all_indices.extend_from_slice(own);
         let faces = face_sizes(&mesh.vertices, own);
-        sizes.extend_from_slice(&faces);
         if material.two_sided {
+            // (each triangle's turned copy comes right after it: so a kernel tells the copy by its odd number)
+            for (corner, size) in own.chunks_exact(3).zip(&faces) {
+                all_indices.extend_from_slice(corner);
+                all_indices.extend([corner[0], corner[2], corner[1]]);
+                sizes.extend([*size; 2]);
+            }
+        } else {
+            all_indices.extend_from_slice(own);
             sizes.extend_from_slice(&faces);
-            all_indices
-                .extend(own.chunks_exact(3).flat_map(|corner| [corner[0], corner[2], corner[1]]));
         }
         ranges.push(
             vk::AccelerationStructureBuildRangeInfoKHR::default()

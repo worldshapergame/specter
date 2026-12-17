@@ -177,8 +177,12 @@ Bands lampOn(Lit lit, uint which, inout Random random, out float through)
         through = -1;
         return Bands(0);
     }
-    through = passage(lit.start(), a.along, max(a.distance - lamp.holder, 0), lit.layers());
-    return a.light * (open * through);
+    float until = max(a.distance - lamp.holder, 0);
+    Wet wet;
+    through = passage(lit.start(), a.along, until, lit.layers(), wet);
+    if (through <= 0)
+        return Bands(0);
+    return a.light * wet.kept(until) * (open * through);
 }
 
 // A lamp that was hidden whenever it was looked for is still looked for this often, beside one that never was.

@@ -13,6 +13,10 @@
 //!   `SPECTER_PICTURES=folder` keeps the pictures).
 //! - Rooms that shine, mirror and have panes in them: as the slow way shows them.
 //! - A clear pane in the white room: all comes back or through but what window glass takes on the way.
+//! - Water: white water in the white room stays white, from above and from under it; pure water over a white light takes
+//!   red sooner than blue, as measured; and from under its surface the sky is seen only within a cone, beyond which the
+//!   surface gives back all (Snell's window), as exact Fresnel and the measured index say. An eye under water that sees
+//!   no surface of it knows from the first frame that it is in water.
 
 use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
@@ -346,16 +350,26 @@ fn light(
     scene: &Scene,
     camera: Camera,
 ) -> Result<Vec<[f32; 3]>, Box<dyn std::error::Error>> {
+    light_over(renderer, scene, camera, FRAMES)
+}
+
+/// The same over so many frames, from the first after the scene is loaded.
+fn light_over(
+    renderer: &mut Renderer,
+    scene: &Scene,
+    camera: Camera,
+    frames: u32,
+) -> Result<Vec<[f32; 3]>, Box<dyn std::error::Error>> {
     let scene = renderer.store().load(scene)?;
     renderer.show(Some(scene));
     let shot = Shot { camera, width: WIDTH, height: HEIGHT, view: View::Color };
     let mut sum = vec![[0.0f32; 3]; (WIDTH * HEIGHT) as usize];
-    let from = FRAMES / 4;
-    for frame in 0..FRAMES {
+    let from = frames / 4;
+    for frame in 0..frames {
         renderer.still(&shot, Game::default())?;
         if frame >= from {
             for (sum, one) in sum.iter_mut().zip(renderer.light()?.1) {
-                let count = (FRAMES - from) as f32 * GAME_WHITE;
+                let count = (frames - from) as f32 * GAME_WHITE;
                 *sum = std::array::from_fn(|i| sum[i] + one[i] / count);
             }
         }
@@ -381,6 +395,61 @@ const DEEP: f32 = 1.6;
 /// How many triangles stand for a place.
 const FINE: usize = 3;
 const TOP: f32 = -90.0;
+
+/// A level sheet as wide as `half` both ways at `height`, facing up or down, of a material of its own and maybe a texture.
+fn sheet(
+    scene: &mut Scene,
+    height: f32,
+    half: f32,
+    up: bool,
+    (texture, mut material): (Option<Texture>, Material),
+) {
+    if let Some(texture) = texture {
+        material.base = Some(scene.textures.len() as u32);
+        scene.textures.push(texture);
+    }
+    let number = scene.meshes.len() as u32;
+    let normal = [0.0, 0.0, if up { 1.0 } else { -1.0 }];
+    let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let vertices = corners.map(|(a, b)| Vertex {
+        position: [a * half, b * half, height],
+        normal,
+        uv: [0.5; 2],
+        second: 0.0,
+    });
+    let indices = if up { vec![0, 1, 2, 0, 2, 3] } else { vec![0, 2, 1, 0, 3, 2] };
+    let material_number = scene.materials.len() as u32;
+    scene.meshes.push(Mesh {
+        name: "sheet".into(),
+        vertices: vertices.to_vec(),
+        indices,
+        parts: vec![Part { material: material_number, first_index: 0, indices: 6 }],
+        ..Mesh::default()
+    });
+    scene.instances.push(Instance { mesh: number, transform: IN_PLACE, layer: Layer::World });
+    scene.materials.push(material);
+}
+
+/// Water with its surface at `height`, as wide as `half` both ways: seen from above, and from under it. What is seen where
+/// nothing gets through any more, and how deep half of daylight gets (pure water where that is far).
+fn water(scene: &mut Scene, height: f32, half: f32, color: [f32; 3], deep: f32) {
+    for leaving in [false, true] {
+        let material = Material {
+            name: "water".into(),
+            medium: Some(Medium { color, half: deep, leaving }),
+            gloss: if leaving { Gloss::MATT } else { Gloss::WATER },
+            ..Material::default()
+        };
+        sheet(scene, height, half, !leaving, (None, material));
+    }
+}
+
+/// A camera at `from` looking along `forward`, with `right` to its right.
+fn facing(from: [f32; 3], forward: [f32; 3], right: [f32; 3], tangent: [f32; 2]) -> Camera {
+    let [f, r] = [forward, right];
+    let up = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    Camera { position: from, forward, right, up, tangent }
+}
 
 /// Bricks with sunken mortar, and soft hills: from 0 at the deepest to 1, by the place among all that repeats.
 fn bricks(x: usize, y: usize) -> f32 {
@@ -757,6 +826,106 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (back, through) = optics::WINDOW.pane(upright, 0.004);
         let right = spectral::color(&std::array::from_fn(|band| back[band] + through[band]));
         say(&format!("a clear pane in it, looked at by {upright}"), found, right, within);
+    }
+    // White water in the white room stays white, looked at from above it and from under it: what its surface gives back,
+    // what gets through bent, what it takes and what it gives instead all add up to what there was
+    let slant = std::f32::consts::FRAC_1_SQRT_2;
+    for (name, from, forward) in [
+        ("above", [-50.0, 10.0, 0.0], [slant, 0.0, -slant]),
+        ("under", [-50.0, 10.0, -70.0], [slant, 0.0, slant]),
+    ] {
+        let mut white = room([255; 3], 128, 6);
+        water(&mut white, -40.0, HALF, [1.0; 3], 120.0);
+        let camera = facing(from, forward, [0.0, -1.0, 0.0], [16.0 / 9.0, 1.0]);
+        let mean = mean(light(&mut renderer, &white, camera)?.iter().copied());
+        say(&format!("white water in the white room, from {name} it"), mean, [1.0; 3], 0.02);
+    }
+    // Looking straight down through 1.5 m of pure water at what only shines, white: its surface gives back the white above,
+    // and of what gets in, pure water takes what was measured of each wavelength
+    {
+        let mut lit = room([255; 3], 255, 6);
+        water(&mut lit, -40.0, HALF, [0.0; 3], 1e9);
+        let camera =
+            facing([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [16.0 / 90.0, 0.1]);
+        let seen = light(&mut renderer, &lit, camera)?;
+        let found = mean(seen.iter().copied());
+        let back = Gloss::WATER.reflects;
+        let right = spectral::color(&std::array::from_fn(|band| {
+            back + (1.0 - back) * (-optics::WATER.takes[band] * 1.5).exp()
+        }));
+        say("1.5 m of pure water over white light, looked down through", found, right, 0.01);
+    }
+    // From 1 m under the surface of pure water, looking straight up at a white light above it: along the middle row the
+    // light gets out only within the cone that the measured index makes, by exact Fresnel, and beyond all comes back from
+    // what is black under the water
+    {
+        let mut pool = Scene { units_per_meter: 40.0, ..Scene::default() };
+        let wide = 4000.0;
+        sheet(&mut pool, 20.0, wide, false, {
+            let (texture, material) = material([255; 3], 255);
+            (Some(texture), material)
+        });
+        sheet(&mut pool, -60.0, wide, true, {
+            let (texture, material) = material([0; 3], 0);
+            (Some(texture), material)
+        });
+        water(&mut pool, 0.0, wide, [0.0; 3], 1e9);
+        let tangent = [16.0 / 9.0, 1.0];
+        let camera = facing([0.0, 0.0, -40.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0], tangent);
+        let seen = &light(&mut renderer, &pool, camera)?;
+        let eta = 1.0 / optics::WATER.n[4];
+        let rows = [HEIGHT / 2 - 1, HEIGHT / 2];
+        let found = mean(
+            rows.iter().flat_map(|&y| (0..WIDTH).map(move |x| seen[(y * WIDTH + x) as usize])),
+        );
+        let right = mean(rows.iter().flat_map(|&y| {
+            (0..WIDTH).map(move |x| {
+                let at = [
+                    (x as f32 + 0.5) / WIDTH as f32 * 2.0 - 1.0,
+                    (y as f32 + 0.5) / HEIGHT as f32 * 2.0 - 1.0,
+                ];
+                let [a, b] = [at[0] * tangent[0], at[1] * tangent[1]];
+                let upright = 1.0 / (1.0 + a * a + b * b).sqrt();
+                let out = 1.0 - optics::dielectric(upright, eta);
+                spectral::color(&std::array::from_fn(|band| {
+                    out * (-optics::WATER.takes[band] / upright).exp()
+                }))
+            })
+        }));
+        say("from under pure water, the sky within its cone", found, right, 0.01);
+    }
+    // From under pure water, looking level at a wall that only shines, with no surface in view: the eye knows it is in
+    // water before its rays meet anything, in the first frame after the scene is loaded as in all others, and pure water
+    // takes what was measured of each wavelength on the way to the wall
+    {
+        let mut lit = room([255; 3], 255, 6);
+        water(&mut lit, 0.0, HALF, [0.0; 3], 1e9);
+        let tangent = [16.0 / 90.0, 0.1];
+        let from = [-50.0, 0.0, -60.0];
+        let camera = facing(from, [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], tangent);
+        let far = (HALF - from[0]) / lit.units_per_meter;
+        let right = mean((0..HEIGHT).flat_map(|y| {
+            (0..WIDTH).map(move |x| {
+                let at = [
+                    (x as f32 + 0.5) / WIDTH as f32 * 2.0 - 1.0,
+                    (y as f32 + 0.5) / HEIGHT as f32 * 2.0 - 1.0,
+                ];
+                let [a, b] = [at[0] * tangent[0], at[1] * tangent[1]];
+                let way = far * (1.0 + a * a + b * b).sqrt();
+                spectral::color(&std::array::from_fn(|band| {
+                    (-optics::WATER.takes[band] * way).exp()
+                }))
+            })
+        }));
+        for (frames, when) in [(1, "in the first frame"), (FRAMES, "over many frames")] {
+            let found = mean(light_over(&mut renderer, &lit, camera, frames)?.iter().copied());
+            say(
+                &format!("level under pure water at a wall, no surface seen, {when}"),
+                found,
+                right,
+                0.01,
+            );
+        }
     }
 
     // Looking down from beside the lamp at the spot below it, which is 120 away
