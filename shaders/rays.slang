@@ -524,19 +524,23 @@ bool laid(float3 along, float distance, float3 flat)
     return distance * abs(dot(along, flat)) < 0.25;
 }
 
-// Whether a triangle of a medium is the turned copy the renderer makes of each of its triangles, for the side the game
-// does not draw: store.rs makes every medium two-sided, and geometry.rs puts each copy right after its triangle. (No
-// drawing that the capture moves is a medium yet; when one is, shaders/moving_triangles.slang must lay its copies so too)
+// Whether a triangle of a medium in the still scene is the turned copy the renderer makes of each of its triangles, for
+// the side the game does not draw: store.rs makes every medium two-sided, and geometry.rs puts each copy right after its
+// triangle. (shaders/moving_triangles.slang lays the copies of a drawing the capture moves after all its triangles; where
+// that is a medium, its material says which way is into it instead)
 bool turnedCopy(uint triangle)
 {
     return (triangle & 1) != 0;
 }
 
-// Whether a ray going `along` that meets a face of a medium there goes out of it. What the game draws of a medium is
-// the side it is seen from: its surface from outside it, or from within as MATERIAL_LEAVING says; where a ray meets that
-// side, or the turned copy of the other, it is on the same side as such an eye.
-bool leavesMedium(uint flags, uint triangle, float3 flat, float3 along)
+// Whether a ray going `along` that meets a face of a medium there goes out of it: by the way into the medium where its
+// material says that (`inward`, Material.tintByAlpha), else by the side met. What the game draws of a medium is the side
+// it is seen from: its surface from outside it, or from within as MATERIAL_LEAVING says; where a ray meets that side, or
+// the turned copy of the other, it is on the same side as such an eye.
+bool leavesMedium(uint flags, float3 inward, uint triangle, float3 flat, float3 along)
 {
+    if (any(inward != 0))
+        return dot(along, inward) < 0;
     bool drawnSide = (dot(flat, along) < 0) != turnedCopy(triangle);
     return drawnSide == ((flags & MATERIAL_LEAVING) != 0);
 }
@@ -581,15 +585,16 @@ struct Wet
 }
 
 // How much gets through what a shadow ray may have met so far from its start, and what has no holes for light stops it.
-float lets(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld, float3 along, float distance)
+float lets(uint instance, uint part, uint triangle, bool front, float2 corner, float3x4 toWorld, float3 along,
+    float distance)
 {
     Wet wet = Wet.dry();
-    return lets(instance, part, triangle, corner, toWorld, along, distance, wet);
+    return lets(instance, part, triangle, front, corner, toWorld, along, distance, wet);
 }
 
 // The same, and the water it goes through.
-float lets(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld, float3 along, float distance,
-    inout Wet wet)
+float lets(uint instance, uint part, uint triangle, bool front, float2 corner, float3x4 toWorld, float3 along,
+    float distance, inout Wet wet)
 {
     Material* m = frame->materials + materialOf(instance, part);
     uint flags = m.flags;
@@ -609,13 +614,14 @@ float lets(uint instance, uint part, uint triangle, float2 corner, float3x4 toWo
     if ((flags & (MATERIAL_ALPHA | MATERIAL_MULTIPLY | MATERIAL_MEDIUM)) == 0)
         return 0;
     bool medium = (flags & MATERIAL_MEDIUM) != 0;
-    // (the turned copy of a medium's face lies where the face does: it is the same crossing)
-    if (medium && turnedCopy(triangle))
+    // (the turned copy of a medium's face lies where the face does: it is the same crossing, and of the two only one faces
+    // the ray, the one a ray that stops at what faces it meets)
+    if (medium && !front)
         return 1;
     Surface s = surfaceAt(instance, part, triangle, corner, toWorld);
     if (medium)
     {
-        if (leavesMedium(flags, triangle, s.flat, along))
+        if (leavesMedium(flags, m.tintByAlpha, triangle, s.flat, along))
             wet.leaves = min(wet.leaves, distance);
         else
             wet.enters = max(wet.enters, distance);
@@ -687,8 +693,8 @@ float passage(float3 from, float3 along, float distance, uint layers, out Wet we
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
         through *= lets(query.CandidateInstanceID(), query.CandidateGeometryIndex(), query.CandidatePrimitiveIndex(),
-            query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), along,
-            query.CandidateTriangleRayT(), wet);
+            query.CandidateTriangleFrontFace(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(),
+            along, query.CandidateTriangleRayT(), wet);
         thins(through, from, along);
         if (through <= 0)
             query.CommitNonOpaqueTriangleHit();
@@ -724,8 +730,8 @@ float passageOfSky(float3 from, float3 along, uint layers, out Wet wet)
         if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
             continue;
         through *= lets(query.CandidateInstanceID(), query.CandidateGeometryIndex(), query.CandidatePrimitiveIndex(),
-            query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(), along,
-            query.CandidateTriangleRayT(), wet);
+            query.CandidateTriangleFrontFace(), query.CandidateTriangleBarycentrics(), query.CandidateObjectToWorld3x4(),
+            along, query.CandidateTriangleRayT(), wet);
         thins(through, from, along);
         if (through <= 0)
             query.Abort();
@@ -1149,7 +1155,7 @@ struct Way
             here.dent = Dent.none();
             here.which = uint3(hit.instance, hit.part, hit.triangle);
             bool face = hit.any && (m.flags & MATERIAL_MEDIUM) != 0;
-            bool leaves = face && leavesMedium(m.flags, hit.triangle, s.flat, along);
+            bool leaves = face && leavesMedium(m.flags, m.tintByAlpha, hit.triangle, s.flat, along);
             // (a ray that began under water, and not straight from the eye, only knows it did where it goes out)
             if (leaves && inWater == 0)
             {

@@ -72,7 +72,7 @@ void findEyeIn(uint lane)
         if ((flags & MATERIAL_MEDIUM) != 0)
         {
             flat = hit.flat();
-            leaves = leavesMedium(flags, hit.triangle, flat, along);
+            leaves = leavesMedium(flags, frame->materials[material].tintByAlpha, hit.triangle, flat, along);
             key = asuint(hit.distance) & ~(ROUND_EYE - 1) | lane;
         }
     }

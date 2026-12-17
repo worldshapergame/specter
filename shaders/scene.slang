@@ -78,7 +78,10 @@ struct Material
     // In a medium: how much more it takes of light over each unit of length than pure water does, of every wavelength
     // alike (optics.rs's dissolved)
     float more;
-    float3 tintByAlpha; // how much more of both there is where the texture's alpha is full
+    // How much more of both there is where the texture's alpha is full. A medium has neither: there, the way into it, one
+    // long, where that is one way for all its triangles (a draw the capture found to be the face of one, store.rs's
+    // GpuMaterial::moving); else 0, and its triangles' sides and MATERIAL_LEAVING say it (rays.slang's leavesMedium)
+    float3 tintByAlpha;
     uint gloss; // how it mirrors, a byte each: how rough, how much it reflects, how much of it is bare metal
     float3 glowByAlpha;
     Maps maps;

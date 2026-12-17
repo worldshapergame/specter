@@ -7,6 +7,7 @@ use crate::gpu::{Buffer, Held, Work, full_barrier};
 use crate::matter::{Cache, Wish, Worn};
 use crate::renderer::SLOTS;
 use crate::store::{Finish, GpuMaterial, MOVING_FREE, MOVING_MATERIALS, Store};
+use crate::through::Medium;
 use crate::{Error, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
@@ -90,11 +91,23 @@ pub struct Drawn {
 }
 
 impl Drawn {
-    /// Whether it has light of its own.
+    /// Whether it has light of its own. (The face of a medium has none: what is dissolved in it is lit)
     pub fn shines(&self) -> bool {
         let Finish { glow, glow_by_alpha, .. } = &self.finish;
         let some = glow.iter().zip(glow_by_alpha).any(|(a, b)| *a > 0.0 || a + b > 0.0);
-        some && !matches!(self.blend, Blend::Multiply(_))
+        some && !matches!(self.blend, Blend::Multiply(_)) && self.medium().is_none()
+    }
+
+    /// The medium it is the face of, as the way it is drawn says ([`crate::Through::medium`]): only in the world.
+    // must be made universal: water in the surroundings far away is no medium yet, for its fog is in their own units
+    pub(crate) fn medium(&self) -> Option<Medium> {
+        (self.layer == Layer::World).then(|| self.finish.through.medium()).flatten()
+    }
+
+    /// Whether its triangles are written twice, once each way round: where it has no outside, and where it is the face
+    /// of a medium, for light goes in and out of that.
+    pub(crate) fn two_sided(&self) -> bool {
+        self.clockwise.is_none() || self.medium().is_some()
     }
 
     /// How many triangles there are to it; none where it could not be captured.
@@ -121,7 +134,7 @@ impl Drawn {
             (captured.painted & 1 != 0, PAINTED),
             (captured.painted & 2 != 0 && self.finish.second.is_none(), PAINTED_ALPHA),
             (self.finish.linear_paint, LINEAR),
-            (self.clockwise.is_none(), TWO_SIDED),
+            (self.two_sided(), TWO_SIDED),
         ] {
             if on {
                 flags |= bit;
@@ -174,7 +187,7 @@ pub struct To {
 
 /// How often its triangles are written.
 pub fn sides(draw: &Drawn) -> u32 {
-    if draw.clockwise.is_none() { 2 } else { 1 }
+    if draw.two_sided() { 2 } else { 1 }
 }
 
 /// Records the making of the vertices and triangles of draws, whose records are at this address.
@@ -218,8 +231,9 @@ pub fn geometry(
     vk::AccelerationStructureGeometryKHR::default()
         .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
         .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
+        // (light goes through the face of a medium, however the game blends it)
         .flags(match draw.blend {
-            Blend::None => vk::GeometryFlagsKHR::OPAQUE,
+            Blend::None if draw.medium().is_none() => vk::GeometryFlagsKHR::OPAQUE,
             _ => vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION,
         })
 }
@@ -415,6 +429,8 @@ pub struct Around {
     pub camera: Camera,
     /// The surroundings are this much larger here than where the game draws them.
     pub far_scale: f32,
+    /// How many of the world's units make a metre.
+    pub units_per_meter: f32,
 }
 
 /// How far the `number`th draw that lies on something else is moved out of it, as a share of how far it is from the eye,
@@ -562,7 +578,9 @@ impl Moving {
             }
             let worn = wish.and_then(|wish| cache.ask(&wish).0);
             let bare = worn.as_deref().unwrap_or(&Worn::BARE);
-            materials.push(GpuMaterial::moving(shown, bare, draw, store.levels));
+            let material =
+                GpuMaterial::moving(shown, bare, draw, store.levels, around.units_per_meter);
+            materials.push(material);
             self.worn.extend(worn);
             let material = Store::moving_material(slot, number as u32);
             let shines = draw.shines() && !draw.glare;

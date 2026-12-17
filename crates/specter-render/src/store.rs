@@ -39,7 +39,9 @@ pub struct GpuMaterial {
     /// In what begins at this surface: how much more it takes of light over each unit of length than pure water does, of
     /// every wavelength alike (`optics::dissolved`).
     more: f32,
-    /// What the two above have more where the texture's alpha is full.
+    /// What the two above have more where the texture's alpha is full. Of a medium, which has neither: the way into it, one
+    /// long, where one way is it for all its triangles (a draw the capture found to be the face of one); else nothing,
+    /// and its triangles' sides and `flag::LEAVING` say it.
     tint_by_alpha: [f32; 3],
     /// How it mirrors, a byte each: how rough, how much it reflects, how much of it is metal.
     gloss: u32,
@@ -262,21 +264,25 @@ fn strength(blend: Blend) -> f32 {
 }
 
 impl GpuMaterial {
-    /// Of something the game draws, with a texture of its own.
+    /// Of something the game draws, with a texture of its own, in a world of so many units to a metre.
     pub fn moving(
         [texture, second]: [Option<u32>; BASES],
         worn: &Worn,
         draw: &Drawn,
         levels: Levels,
+        units_per_meter: f32,
     ) -> Self {
         let Drawn { finish, blend, .. } = draw;
+        let medium = draw.medium();
         let mut flags = blend_flags(*blend);
         for (on, bit) in [
             (finish.even, flag::EVEN),
             (finish.shape, flag::SHAPE),
             (finish.clamped[0], flag::CLAMPED_U),
             (finish.clamped[1], flag::CLAMPED_V),
-            (finish.mirror, flag::MIRROR),
+            // (the face of a medium mirrors as such a face does)
+            (finish.mirror && medium.is_none(), flag::MIRROR),
+            (medium.is_some(), flag::MEDIUM),
             // (the surroundings are too far away, and too small, to bother)
             (draw.shines() && draw.layer != Layer::Far, flag::FOUND),
             (draw.shines() && *blend == Blend::Alpha, flag::DRIFTS),
@@ -285,16 +291,22 @@ impl GpuMaterial {
                 flags |= bit;
             }
         }
+        // A medium is clear itself, its glow the colour of what is dissolved in it, as in the still scene
+        let none = [0.0; 3];
+        let (tint, glow, tint_by_alpha, glow_by_alpha) = match medium {
+            Some(medium) => (none, medium.color, medium.inward, none),
+            None => (finish.tint, finish.glow, finish.tint_by_alpha, finish.glow_by_alpha),
+        };
         GpuMaterial {
-            tint: finish.tint,
+            tint,
             alpha: finish.alpha,
-            glow: finish.glow,
+            glow,
             cutout: strength(*blend),
             base: texture.map_or(-1, |number| number as i32),
             base2: second.filter(|_| finish.second.is_some()).map_or(-1, |number| number as i32),
             flags,
-            tint_by_alpha: finish.tint_by_alpha,
-            glow_by_alpha: finish.glow_by_alpha,
+            tint_by_alpha,
+            glow_by_alpha,
             gloss: pack_gloss(&finish.gloss),
             maps: worn.maps,
             // (what is in the eye is as bright as the game has it on the screen)
@@ -304,7 +316,7 @@ impl GpuMaterial {
             maps_before: worn.before,
             maps2_before: Maps::NONE,
             since: worn.since,
-            more: 0.0,
+            more: medium.map_or(0.0, |medium| optics::dissolved(medium.half, units_per_meter)),
             detail: -1,
             often: 0.0,
             detailed: 0.0,
@@ -866,6 +878,7 @@ impl Store {
                 base2: place(material.base2),
                 flags: flags(material),
                 more,
+                // (of a medium, nothing: in the still scene its triangles' sides say which way is into it)
                 tint_by_alpha: glow_by_alpha.map(|glow| -glow),
                 glow_by_alpha,
                 gloss: pack_gloss(&Gloss { rough: polished_all_over(material), ..material.gloss }),

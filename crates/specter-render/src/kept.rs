@@ -107,7 +107,8 @@ impl Resting {
         }
     }
 
-    /// Records the making of what is kept from now on, each with the number it is known by.
+    /// Records the making of what is kept from now on, each with the number it is known by, in a world of so many units
+    /// to a metre.
     pub fn make(
         &mut self,
         work: &mut Work,
@@ -115,6 +116,7 @@ impl Resting {
         store: &Store,
         cache: &mut Cache,
         keep: &[(u32, Drawn)],
+        units_per_meter: f32,
     ) -> Result<()> {
         let gpu = work.gpu;
         let some: Vec<&(u32, Drawn)> =
@@ -178,7 +180,7 @@ impl Resting {
                 Dress { wish: (!full).then(|| Box::new(wish)), worn }
             });
             let worn = dress.worn.as_deref().unwrap_or(&Worn::BARE);
-            let material = GpuMaterial::moving(shown, worn, drawn, store.levels);
+            let material = GpuMaterial::moving(shown, worn, drawn, store.levels, units_per_meter);
             wardrobe.push(dress);
             let material = store.name_material(material)?;
             materials.push(material);
@@ -320,7 +322,8 @@ mod tests {
             up: [0.0, 0.0, 1.0],
             tangent: [1.0; 2],
         };
-        let around = Around { camera: eye([100.0, 200.0, 300.0]), far_scale: 16.0 };
+        let around =
+            Around { camera: eye([100.0, 200.0, 300.0]), far_scale: 16.0, units_per_meter: 40.0 };
         let mut kept = Kept { number: 1, camera: eye([5.0, 6.0, 7.0]), layer: Layer::Far };
         let far = place(&kept, &around);
         let at = |p: [f32; 3]| -> [f32; 3] {

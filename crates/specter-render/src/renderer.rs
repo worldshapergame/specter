@@ -945,7 +945,7 @@ impl Renderer {
             device.begin_command_buffer(commands, &begin)?;
             slot.clock.start(gpu, commands);
             let mut work = Work { gpu, commands, held: &mut slot.held };
-            let around = Around { camera: shot.camera, far_scale };
+            let around = Around { camera: shot.camera, far_scale, units_per_meter };
             let (trail, maps) = (&mut self.trail, &mut self.maps);
             let looking = shot.view == View::Color && number.is_multiple_of(LOOK_EVERY);
             maps.begin(number, time, looking);
@@ -962,7 +962,7 @@ impl Renderer {
                     self.lasting.make(&mut work, &self.makers, part, drawn, &around, trail)?;
             }
             self.resting.let_go(game.gone, work.held);
-            self.resting.make(&mut work, &self.makers, &store, maps, game.keep)?;
+            self.resting.make(&mut work, &self.makers, &store, maps, game.keep, units_per_meter)?;
             let mut resting = Vec::new();
             let both = (&*store, &mut *maps);
             let all =
@@ -1164,7 +1164,15 @@ impl Renderer {
             if sky.is_some() {
                 run(&self.sky, [1, 1]);
             }
-            run(&self.hand, [1, 1]);
+            // The lamps the viewer holds, which what follows reads, and what the eye is in, which only primary and those
+            // after it read: without such lamps nothing waits for it here, and it runs beside what follows until a
+            // barrier before primary
+            let carried = game.lamps.iter().any(|lamp| lamp.carried);
+            ready(&self.hand);
+            device.cmd_dispatch(commands, 1, 1, 1);
+            if carried {
+                gpu::full_barrier(device, commands);
+            }
             if shiners.ember_count > 0 {
                 for (kernel, count) in
                     [(&self.glow, shiners.ember_count), (&self.gather, glow::GROUPS)]
@@ -1180,6 +1188,9 @@ impl Renderer {
                 device.cmd_dispatch(commands, glare_count.div_ceil(8), 1, 1);
                 gpu::full_barrier(device, commands);
                 slot.clock.part(gpu, commands, "dazzle");
+            }
+            if !carried && shiners.ember_count == 0 && glare_count == 0 {
+                gpu::full_barrier(device, commands);
             }
             if images.sum.is_some() && shot.view == View::Color {
                 run(&self.truth, traced);

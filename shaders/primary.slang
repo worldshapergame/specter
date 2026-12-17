@@ -214,7 +214,7 @@ struct Sight
             bool face = !open && (m.flags & MATERIAL_MEDIUM) != 0;
             bool leaves = false;
             if (face)
-                leaves = leavesMedium(m.flags, hit.triangle, s.flat, along);
+                leaves = leavesMedium(m.flags, m.tintByAlpha, hit.triangle, s.flat, along);
             // In water up to here: as the ray was, or as the face it goes out of says, where shaders/hand.slang did not
             // find the eye in it
             bool wet = medium != 0 || leaves;
