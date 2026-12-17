@@ -139,15 +139,19 @@ struct Sight
     }
 
     // A surface that mirrors by itself, so much of evenly bright surroundings; `once`: so much of it one face gives back,
-    // which is all the shining pass knows of (a pane's far face gives back the same way)
+    // which is all the shining pass knows of (a pane's far face gives back the same way). `surface`: it is water's own,
+    // met from above
     [mutating]
-    void mirror(Seen here, Dent dent, float mirrors, float once, Bands sheen, float rough)
+    void mirror(Seen here, Dent dent, float mirrors, float once, Bands sheen, float rough, bool surface)
     {
         float weight = clear.brightness() * mirrors;
         shineWeights += weight;
         if (weight > 0 && random.next() * shineWeights < weight)
         {
             shine = here;
+            // (over its colour, which a shine's record has no use for, the water it lies in, or that it is water's own
+            // surface: for shaders/shine.slang)
+            shine.color = uint2(surface ? 0 : medium, surface ? 1 : 0);
             if (dent.any())
                 frame->dents[frame->size.x * frame->size.y + number] = dent.pack();
             shineClear = clear * sheen * (mirrors / max(once, 1e-6) / weight);
@@ -324,7 +328,7 @@ struct Sight
                         here.gloss = gloss.pack();
                         float mirrors = givenBack(gloss, upright);
                         see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors);
-                        mirror(here, Dent.none(), mirrors, mirrors, Bands(1), gloss.rough);
+                        mirror(here, Dent.none(), mirrors, mirrors, Bands(1), gloss.rough, true);
                         here.gloss = 0;
                     }
                     // What gets in goes on bent towards the normal, and spreads less; and light from there is
@@ -463,7 +467,7 @@ struct Sight
                 see(hit, shown.color, mirrors, sheen, gloss.rough, mirrors + (1 - mirrors) * a);
             if (mirrors > 0 && gloss.rough < POLISHED && frame->view == VIEW_COLOR)
             {
-                mirror(here, dent, mirrors, once, sheen, gloss.rough);
+                mirror(here, dent, mirrors, once, sheen, gloss.rough, false);
                 here.gloss = 0;
                 mirrors = 0;
             }

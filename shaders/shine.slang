@@ -48,9 +48,10 @@ void main(uint3 id : SV_DispatchThreadID)
     uint number = seen.layer >> 8;
     uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
     Random random = Random(pixel, frame->number, 7);
-    // (not yet what water it lies in, as primary tells bounce.slang, for the patch KnownGlints wants. Must be made
-    // universal)
     Lit lit = litAt(seen);
+    // (and what primary says over its colour: the water it lies in, or that it is water's own surface)
+    lit.medium = seen.color.x;
+    lit.depths = seen.color.y != 0;
     uint dents = number + frame->size.x * frame->size.y;
     if ((seen.layer & SEEN_DENTED) != 0)
         lit.dent = Dent.unpack(frame->dents[dents]);
@@ -61,6 +62,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float share;
     Way way = Way.on(lit, glanced(skin, lit.flat, random.both(), share));
+    way.within = lit.medium;
     way.spread = max(skin.lean, frame->spread);
     way.carried = clear * share;
     way.glows = true;
@@ -76,10 +78,11 @@ void main(uint3 id : SV_DispatchThreadID)
         later.flat = packDirection(there.flat);
         later.color = pack(even * (1 / PI), random.next());
         later.normal = packDirection(there.normal);
-        // (Not yet: what water it lies in, nor that it stands for water's depths, as bounce.slang tells its own: so
-        // that shaders/mirrored.slang looks at its patch, and not at one of what lies out of water there. Must be made
-        // universal)
-        later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | number << 8;
+        later.layer = (there.far ? LAYER_FAR : LAYER_WORLD) | (there.medium != 0 ? LATER_WET : 0)
+            | (there.depths ? SEEN_DEPTHS : 0) | number << 8;
+        // (in water its patch is to be kept: shaders/mirrored.slang finds what water it is by that)
+        if (there.medium != 0)
+            wantCell(there);
         if (there.dent.any())
         {
             later.layer |= SEEN_DENTED;

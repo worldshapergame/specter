@@ -15,10 +15,14 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     uint pixels = frame->size.x * frame->size.y;
     Seen later = frame->later[pixels + id.x];
-    uint number = later.layer >> 8;
+    uint number = (later.layer & ~SEEN_DEPTHS) >> 8;
     uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
     Random random = Random(pixel, frame->number, 8);
     Lit lit = litAt(later.place, later.flat, later.normal, later.layer);
+    // (what water it lies in, as shaders/later.slang has it)
+    lit.depths = (later.layer & SEEN_DEPTHS) != 0;
+    if ((later.layer & LATER_WET) != 0)
+        lit.medium = waterOf(lit);
     if ((later.layer & SEEN_DENTED) != 0)
         lit.dent = Dent.unpack(frame->dents[2 * pixels + number]);
     float away = distance(lit.place, frame->seen[number].place);

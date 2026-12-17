@@ -994,8 +994,8 @@ struct Lit
     uint3 which; // the triangle, if that is known
     // The water it lies in, if this is not 0: its material, 1 more. (Read only where it is known to be said: Way.within)
     uint medium;
-    // It stands for the depths of water, under the surface where it is: what they give back of the light that falls on
-    // that (Shore)
+    // It is water's surface, met from above: as what stands for the depths under it, which give back of the light that
+    // falls on that (Shore), or as itself where it mirrors. Its patch is of what falls there
     bool depths;
 
     float3 start()
@@ -1555,7 +1555,9 @@ struct Way
                 s.normal = faceNormal(along, hit.surface.normal, smooth, s.flat, leaves ? 1 / eta : eta);
                 here.normal = s.normal;
                 bool ends = false;
-                if (!leaves && mirrors(here, faceOfMedium(m, s), false, false, Bands(1), glints, random, ends))
+                Lit surface = here;
+                surface.depths = true;
+                if (!leaves && mirrors(surface, faceOfMedium(m, s), false, false, Bands(1), glints, random, ends))
                 {
                     meet(hit);
                     if (ends)
