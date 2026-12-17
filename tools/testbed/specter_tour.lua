@@ -3,7 +3,10 @@
 -- A stop with `film` saves so many pictures more, one frame after the other; with `to` the camera goes there meanwhile.
 -- A stop with `turn` turns so many degrees a frame, and one with `from` comes from there, to end as the others stand.
 -- A stop with `outside` is wherever the map shows most of its sky over open ground, the same in every run.
--- A stop with `changes` does something to its things at given frames after settling: moves, turns, colours or takes away.
+-- A thing of kind `lamp` is the lamp tool's: `texture`, `fov`, `far` and `brightness` as it has them.
+-- A stop with `changes` does something to its things at given frames after settling: moves, turns, colours or takes away;
+-- or `fire`s an input at the map's own things of a `class` (doors by default) `within` so far of `near`.
+-- A thing with `material` is painted with it, as the game's material tool does.
 -- A stop with `play` is seen through the player's own eyes, hands and panels included, and `press` holds keys down there.
 local PLAN = "specter/tour.json"
 if not file.Exists(PLAN, "DATA") then return end
@@ -18,12 +21,13 @@ if SERVER then
     local function place(thing)
         local pos, ang = Vector(unpack(thing.pos)), Angle(thing.pitch or 0, thing.yaw or 0, 0)
         if thing.kind == "decal" then return util.Decal(thing.name, pos, Vector(unpack(thing.to))) end
-        local class = ({ prop = "prop_physics", ragdoll = "prop_ragdoll", fire = "env_fire", sprite = "env_sprite", walker = "prop_dynamic" })[thing.kind]
+        local class = ({ prop = "prop_physics", ragdoll = "prop_ragdoll", fire = "env_fire", sprite = "env_sprite", walker = "prop_dynamic", lamp = "gmod_lamp" })[thing.kind]
         local ent = ents.Create(class or thing.class)
         if thing.model then ent:SetModel(thing.model) end
         ent:SetPos(pos)
         ent:SetAngles(ang)
         if thing.color then ent:SetColor(Color(unpack(thing.color))) end
+        if thing.material then ent:SetMaterial(thing.material) end
         for key, value in pairs(thing.keys or {}) do ent:SetKeyValue(key, tostring(value)) end
         if thing.kind == "fire" then
             for key, value in pairs({ health = 1000, firesize = 64, fireattack = 1, damagescale = 0, StartDisabled = 0, spawnflags = 1 + 2 + 4 + 128 }) do
@@ -35,8 +39,20 @@ if SERVER then
             end
         elseif thing.kind == "npc" then
             ent:SetKeyValue("spawnflags", tostring(SF_NPC_WAIT_FOR_SCRIPT + SF_NPC_GAG))
+        elseif thing.kind == "lamp" then
+            -- As the lamp tool makes one: a map's projected texture underneath, with its `texture`
+            ent:SetModel(thing.model or "models/lamps/torch.mdl")
+            ent:SetFlashlightTexture(thing.texture or "effects/flashlight001")
+            ent:SetLightFOV(thing.fov or 90)
+            ent:SetDistance(thing.far or 1024)
+            ent:SetBrightness(thing.brightness or 4)
+            ent:Switch(true)
         end
         ent:Spawn()
+        if thing.kind == "lamp" then
+            local body = ent:GetPhysicsObject()
+            if IsValid(body) then body:EnableMotion(false) end
+        end
         ent:Activate()
         placed[#placed + 1] = ent
         if thing.kind == "prop" then
@@ -101,6 +117,13 @@ if SERVER then
     net.Receive("specter_change", function()
         if not game.SinglePlayer() then return end
         local change = plan.stops[net.ReadUInt(16)].changes[net.ReadUInt(16)]
+        if change.fire then
+            -- The map's own things of a class near a place get an input, as doors `Open`
+            for _, ent in ipairs(ents.FindInSphere(Vector(unpack(change.near)), change.within or 128)) do
+                if ent:GetClass() == (change.class or "prop_door_rotating") then ent:Fire(change.fire) end
+            end
+            return
+        end
         local ent = placed[change.thing]
         if not IsValid(ent) then return end
         if change.move then ent:SetPos(ent:GetPos() + Vector(unpack(change.move))) end

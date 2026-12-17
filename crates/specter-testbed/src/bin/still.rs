@@ -8,6 +8,9 @@
 //! `<name>.light`: width and height, then three numbers for each pixel. tools/testbed/same_light.py compares such files.
 //!
 //! With `SPECTER_POLISH=<rough> <metal>` every solid surface is like that, for finding out what mirrors cost at most.
+//!
+//! With `SPECTER_FILM=<count>` the last so many frames of each place are written too, as `<name>_<number>.png`, for
+//! finding out what flickers when nothing moves.
 
 use game_gmod::{files::Files, world};
 use specter_core::scene::Gloss;
@@ -103,6 +106,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     renderer.show(Some(scene));
     println!("scene on the card in {:?}, {found} textures seen before", start.elapsed());
     let sum = std::env::var_os("SPECTER_SUM").is_some();
+    let film: u32 =
+        std::env::var("SPECTER_FILM").ok().and_then(|count| count.parse().ok()).unwrap_or(0);
     for stop in stops(&std::fs::read_to_string(list)?) {
         let mut picture = Vec::new();
         let (mut wide, mut added, mut light, mut squares) = (0, 0.0, Vec::new(), Vec::new());
@@ -111,6 +116,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let angles = [down, across - degrees * left as f32, roll];
             let camera = world::camera(stop.position, angles, 90.0, width, height);
             picture = renderer.still(&Shot { camera, width, height, view }, Game::default())?;
+            if left < film {
+                let path = Path::new(out).join(format!("{}_{:02}.png", stop.name, film - left));
+                specter_testbed::save_png(&path, width, height, &picture)?;
+            }
             // (the first ones make the images and the network ready)
             if left == frames / 2 && frames > 2 {
                 renderer.card_times();
