@@ -1727,7 +1727,13 @@ fn walk(
     seen: &mut dyn FnMut(usize, &[Value; 4]),
 ) -> Option<Ran> {
     let mut powers = Vec::new();
-    let mut registers: HashMap<(u32, usize), [Value; 4]> = HashMap::new();
+    // (few registers, each looked up for every part read: a list is quicker to look through than a map is to hash)
+    let mut registers: Vec<((u32, usize), [Value; 4])> = Vec::with_capacity(16);
+    fn held(registers: &[((u32, usize), [Value; 4])], at: (u32, usize)) -> Option<&[Value; 4]> {
+        registers.iter().find(|(of, _)| *of == at).map(|(_, values)| values)
+    }
+    // (and its own constants, as few)
+    let own: Vec<(usize, [f32; 4])> = code.own.iter().map(|(at, row)| (*at, *row)).collect();
     let mut place = None;
     let mut depth = 0;
     let mut zeroed = 0;
@@ -1748,7 +1754,7 @@ fn walk(
             let value = match source.kind {
                 _ if source.odd => Value::default(),
                 register::CONSTANT => {
-                    let own = code.own.get(&source.number);
+                    let own = own.iter().find(|(at, _)| *at == source.number).map(|(_, row)| row);
                     let value = own.or_else(|| constants.get(source.number));
                     value.map_or(Value::default(), |value| Value::known(value[i]))
                 }
@@ -1772,7 +1778,7 @@ fn walk(
                         (None, None) => Value::default(),
                     }
                 }
-                kind => registers.get(&(kind, source.number)).map_or(Value::default(), |r| r[i]),
+                kind => held(&registers, (kind, source.number)).map_or(Value::default(), |r| r[i]),
             };
             let value = match (source.absolute, value.span) {
                 (true, Some((least, most))) if most <= 0.0 => {
@@ -1869,7 +1875,9 @@ fn walk(
             }
             _ => Value::default(),
         };
-        let mut values: [Value; 4] = std::array::from_fn(value);
+        // (only the parts it writes: no other is kept, nor looked at)
+        let mut values: [Value; 4] =
+            std::array::from_fn(|i| if step.mask[i] { value(i) } else { Value::default() });
         // A colour of the texture times a constant that is nothing: the shader shows none of that colour
         if matches!(step.op, op::MUL | op::MAD) {
             for i in (0..4).filter(|i| step.mask[*i]) {
@@ -1905,13 +1913,20 @@ fn walk(
             place = code.meaning(at.kind, at.number);
         }
         seen(number, &values);
-        let held = registers.entry((step.kind, step.number)).or_default();
+        let at = (step.kind, step.number);
+        let held = match registers.iter().position(|(of, _)| *of == at) {
+            Some(found) => &mut registers[found].1,
+            None => {
+                registers.push((at, Default::default()));
+                &mut registers.last_mut().expect("just pushed").1
+            }
+        };
         for i in (0..4).filter(|i| step.mask[*i]) {
             held[i] = if depth > 0 { values[i].or(held[i]) } else { values[i] };
         }
     }
 
-    Some(Ran { out: *registers.get(&to)?, place, powers, zeroed })
+    Some(Ran { out: *held(&registers, to)?, place, powers, zeroed })
 }
 
 /// How many times as small a number counts as none.

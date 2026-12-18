@@ -168,8 +168,10 @@ pub fn face(eye: &Camera, mirrored: &Camera) -> Option<[f32; 4]> {
 pub type Vertex<'a> = (&'a [(Meaning, u16)], &'a [[f32; 4]]);
 
 /// What the way a surface is drawn now says of light through it: `code` and its `readings` are its pixel shader's,
-/// `constants` the pixel shader's as they are now, `camera` the one it is drawn with. The fog of the air is not told
+/// `constants` the pixel shader's as they are now, `camera` the one it is drawn with; `behind_of` is [`behind`] of them
+/// for the copies of the picture it reads (which may be kept from before for the same). The fog of the air is not told
 /// here.
+#[allow(clippy::too_many_arguments)]
 pub fn through(
     code: &Code,
     readings: &[Reading],
@@ -178,6 +180,7 @@ pub fn through(
     camera: &Camera,
     textures: &Textures,
     means: &mut Means,
+    behind_of: &mut dyn FnMut(&[Copied]) -> Option<Behind>,
 ) -> Through {
     let mut found = Through::default();
     if readings.is_empty() {
@@ -207,7 +210,7 @@ pub fn through(
             }
         }
     }
-    found.behind = behind(code, readings, constants, &copies);
+    found.behind = behind_of(&copies);
     let painting = |texture: Option<usize>| texture.and_then(|texture| textures.painting(texture));
     if found.behind.is_some() {
         found.kept_copy = painting(drawn).and_then(Painting::kept);

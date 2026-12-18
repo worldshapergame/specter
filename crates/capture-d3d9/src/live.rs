@@ -5,6 +5,7 @@ use crate::com::{self, ADD_REF, Com, Guid, QUERY_INTERFACE, SURFACE_GET_DESC, Un
 use crate::mean::Part;
 use crate::scene::Scene;
 use crate::sky::Sky;
+use crate::spent::{self, On};
 use crate::{dxvk, trace};
 use ash::vk;
 use specter_core::carried::Carried;
@@ -749,8 +750,10 @@ impl Live {
                 self.mark(self.target);
             }
             if self.on {
-                self.textures.seen(self.target_whole, &self.catcher.matrix());
-                self.catcher.painted(&mut self.textures, self.target_whole);
+                spent::timed(On::Elsewhere, || {
+                    self.textures.seen(self.target_whole, &self.catcher.matrix());
+                    self.catcher.painted(&mut self.textures, self.target_whole);
+                });
             }
             return false;
         }
@@ -788,7 +791,7 @@ impl Live {
             // picture shows what lies behind it instead, and is caught as that or left out)
             let shows_copy = from_copy && self.shows_copy();
             if (self.catcher.behind() || self.at_back) && !self.in_front && !shows_copy {
-                self.draw_sky(&call, &matrix);
+                spent::timed(On::Sky, || self.draw_sky(&call, &matrix));
                 return self.on;
             }
             let drawing = self.game.as_ref().map_or(Drawing::Usual, |game| game.drawing());
@@ -801,7 +804,10 @@ impl Live {
                 .fold(0, |bits, (stage, copied)| bits | u32::from(copied) << stage);
             self.textures.copied = copied;
             let known = self.known.as_deref();
-            match self.catcher.catch(&call, known, &self.textures, self.in_front, drawing) {
+            let caught = spent::timed(On::Catching, || {
+                self.catcher.catch(&call, known, &self.textures, self.in_front, drawing)
+            });
+            match caught {
                 Ok(true) => {
                     self.counted.caught += 1;
                     trace::note(|| format!("caught {drawing:?}"));
@@ -898,7 +904,11 @@ impl Live {
         }
         self.counted.frames += 1;
         if self.frame % self.tell_every == self.tell_every - 1 {
+            let frames = self.counted.frames;
             say!("{}", std::mem::take(&mut self.counted));
+            if let Some(spent) = spent::told(u64::from(frames)) {
+                say!("{spent}");
+            }
         }
         if self.frame % self.tell_every == self.tell_every - 1
             && self.shared.ready.load(Relaxed)
@@ -929,6 +939,10 @@ impl Live {
 
     /// Puts Specter's picture over the game's, if the world was drawn since the last time.
     fn put_down(&mut self) {
+        spent::timed(On::Picture, || self.laying());
+    }
+
+    fn laying(&mut self) {
         let seen = self.game.as_ref().filter(|_| self.on).and_then(|game| game.view());
         // (what was drawn last may have been the surroundings, with a camera of their own)
         let Some(matrix) = seen.or(self.world.map(|(matrix, _)| matrix)) else { return };
@@ -974,6 +988,12 @@ impl Live {
     /// The menu, if it is open: what it lies on goes through a surface of its own, so that the back buffer's format
     /// and samples are DXVK's business.
     fn draw_menu(&mut self) {
+        if self.menu.is_some() {
+            spent::timed(On::Menu, || self.menu_now());
+        }
+    }
+
+    fn menu_now(&mut self) {
         let Some(menu) = &mut self.menu else { return };
         let Some(paint) = menu.present(self.size, &self.parts) else { return };
         if self.back == 0 {

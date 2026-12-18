@@ -3,6 +3,7 @@
 use crate::catch::Call;
 use crate::com::Viewport;
 use crate::live::{Live, Stretch};
+use crate::spent::{self, On};
 use crate::{E_FAIL, trace};
 use specter_core::say;
 use specter_core::vtable;
@@ -142,8 +143,10 @@ macro_rules! seen {
             use super::*;
             pub type Function = unsafe extern "system" fn(*mut c_void, $($type),*) -> i32;
             pub static REAL: OnceLock<Function> = OnceLock::new();
+            /// (draws: Direct3D 9's DrawPrimitive, DrawIndexedPrimitive and their UP forms)
+            const ON: On = if $slot >= 81 && $slot <= 84 { On::Draws } else { On::Others };
             pub unsafe extern "system" fn call(device: *mut c_void, $($arg: $type),*) -> i32 {
-                if look(device, |$live| $look).is_some_and(Verdict::ends_here) {
+                if spent::timed(ON, || look(device, |$live| $look)).is_some_and(Verdict::ends_here) {
                     return 0;
                 }
                 match REAL.get() {
@@ -490,7 +493,7 @@ unsafe extern "system" fn present_ex(
 
 /// The game shows a frame.
 fn frame(device: *mut c_void, show: impl FnOnce() -> i32) -> i32 {
-    look(device, Live::present);
+    spent::timed(On::Ends, || look(device, Live::present));
     if INSIDE.replace(true) {
         return show();
     }

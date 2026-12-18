@@ -14,6 +14,7 @@ mod rest;
 mod scene;
 mod shader;
 mod sky;
+mod spent;
 mod sun;
 mod through;
 mod trace;

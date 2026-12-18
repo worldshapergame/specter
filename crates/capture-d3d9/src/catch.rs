@@ -8,6 +8,7 @@ use crate::shader::{
     Alpha, Code, Fade, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike,
     bends_by, fades, layer, look, scales, vertex_alpha, vertex_dye,
 };
+use crate::spent::{self, On};
 use crate::sun::{self, Suns};
 use crate::through::{self, CLIP_PLANES, Painting};
 use crate::{dxvk, trace};
@@ -584,6 +585,12 @@ pub struct Catcher {
     check: Check,
     /// Pixel shaders found to make clear surfaces, told once each.
     composed: HashSet<usize>,
+    /// Pixel shaders whose draws show a copy of the picture and were left out, said in the log once each.
+    copies_left: HashSet<usize>,
+    /// What lies behind draws that show copies of the picture ([`through::behind`]), and what bends it
+    /// ([`bends_by`]): by pixel shader, the constants it reads and the copies, worked out once for each.
+    behinds: HashMap<(u64, u64), Option<Behind>>,
+    bends: HashMap<(u64, u64, u32), Option<(usize, bool)>>,
     /// Pixel shaders found to be dyed by their vertices' colours, told once each.
     dyed: HashSet<usize>,
     /// And those found to show their textures' colours crossed.
@@ -818,6 +825,9 @@ impl Catcher {
             light: (std::time::Instant::now(), 0, 0, 0.0),
             check: Check::new(),
             composed: HashSet::new(),
+            copies_left: HashSet::new(),
+            behinds: HashMap::new(),
+            bends: HashMap::new(),
             dyed: HashSet::new(),
             crossed: HashSet::new(),
             slices: HashMap::new(),
@@ -1209,7 +1219,9 @@ impl Catcher {
             check.left -= 1;
             check.again += 1;
             let constants = &self.pixel_constants[..];
-            let again = looks(shader, constants, paints, &means, &mut self.traits);
+            let again = spent::timed(On::LooksAnew, || {
+                looks(shader, constants, paints, &means, &mut self.traits)
+            });
             if again == *found {
                 return again;
             }
@@ -1259,7 +1271,9 @@ impl Catcher {
                 return self.look(textures);
             }
         }
-        let found = looks(shader, constants, paints, &means, &mut self.traits);
+        let found = spent::timed(On::LooksAnew, || {
+            looks(shader, constants, paints, &means, &mut self.traits)
+        });
         // Of the parts that are not as they were the last time, each not let go of nor kept yet is tried alone, as it
         // was then, at most once a second: what that changes nothing of in so many tries is let go of
         if self.learned.len() >= MOST {
@@ -1301,7 +1315,9 @@ impl Catcher {
             let probe = probe.get_or_insert_with(|| self.pixel_constants.clone());
             let Some(row) = reads.get(at / 4).and_then(|row| probe.get_mut(*row)) else { continue };
             row[at % 4] = f32::from_bits(last[at]);
-            let other = looks(shader, &probe[..], paints, &means, &mut self.traits);
+            let other = spent::timed(On::LooksAnew, || {
+                looks(shader, &probe[..], paints, &means, &mut self.traits)
+            });
             probe[reads[at / 4]][at % 4] = f32::from_bits(now[at]);
             learned.parts[at] = match other == found {
                 true if passes + 1 >= PASSES => Piece::LetGo,
@@ -1486,13 +1502,14 @@ impl Catcher {
             Some(at) => std::array::from_fn(|row| self.constants[(at + row) % CONSTANTS]),
             None => UNMOVED,
         };
-        if known.is_some_and(|known| self.known(known, &place, &wanted)) {
+        if known.is_some_and(|known| spent::timed(On::Known, || self.known(known, &place, &wanted)))
+        {
             return Ok(false);
         }
         // Games name many more vertices than a draw has corners, and write the same indices somewhere else each time
         let mut indices = call.first_index.into();
         let mut named_all = !indexed;
-        if let Some(named) = self.named(&wanted) {
+        if let Some(named) = spent::timed(On::Indices, || self.named(&wanted)) {
             let last = wanted.first_vertex + wanted.vertices;
             if named.lowest >= wanted.first_vertex && named.highest < last {
                 wanted.first_vertex = named.lowest;
@@ -1501,7 +1518,7 @@ impl Catcher {
             indices = named.number;
             named_all = true;
         }
-        let (look, over, traits) = self.look(textures);
+        let (look, over, traits) = spent::timed(On::Looks, || self.look(textures));
         let look = look.map(|look| self.dyed_by_vertices(look));
         let bound = |stage: Option<usize>| {
             stage.and_then(|at| textures.bound.get(at)).copied().unwrap_or(0)
@@ -1511,11 +1528,19 @@ impl Catcher {
         // read where the pixel is in the picture: a noise, or the depth there. With no shader of its own, the first.
         // What it shows of a copy of the picture is what lies behind it, seen through it, never a colour of its own:
         // the colour it shows that with is what gets through ([`Through::behind`]), and the texture it is laid with.
+        // (nor one that only says where a copy is read: which way it leans, as glass that bends what is behind it is told)
         let copy = |stage: Option<usize>| stage.is_some_and(|at| textures.copied >> at & 1 != 0);
-        let laid = self.shaders.get(&self.pixel_shader).map(|it| it.code.laid());
+        let pixel = self.shaders.get(&self.pixel_shader);
+        let laid = pixel.map(|it| it.code.laid());
+        let readings = pixel.map_or(&[][..], |it| &it.readings[..]);
+        let copy_movers = readings
+            .iter()
+            .filter(|reading| copy(Some(reading.sampler)))
+            .fold(0_u32, |bits, reading| bits | reading.moved_by);
         let colours = laid.clone().unwrap_or_else(|| (0..textures.bound.len()).collect());
-        let mut colours =
-            colours.into_iter().filter(|at| Some(*at) != traits.bumps && !copy(Some(*at)));
+        let mut colours = colours.into_iter().filter(|at| {
+            Some(*at) != traits.bumps && !copy(Some(*at)) && copy_movers >> (at & 31) & 1 == 0
+        });
         let colour = colours.find(|at| bound(Some(*at)) != 0);
         // A see-through draw like that which lays no texture shows what the game works out from what is there already,
         // as a shade by the depth: as a surface it would come out as something else
@@ -1562,7 +1587,8 @@ impl Catcher {
         // else would show Specter's own picture, which is not in the copy. Of that, clear matter is caught unless
         // `SPECTER_CLEAR=0`, and the face of a medium only with `SPECTER_THROUGH=1`. (Many only ask a copy how far away
         // things are there, to end softly before them: they show none of it)
-        let (mirror, mut through, bent_by) = self.light_through(textures);
+        let (mirror, mut through, bent_by) =
+            spent::timed(On::Through, || self.light_through(textures));
         let shows_copy = (0..textures.bound.len())
             .any(|stage| textures.copied >> stage & 1 != 0 && self.shows(stage));
         let wanted_through = match (through.behind, through.medium()) {
@@ -1571,6 +1597,14 @@ impl Catcher {
             (Some(_), Some(_)) => through_wanted(),
         };
         if shows_copy && !wanted_through {
+            if self.copies_left.insert(self.pixel_shader) {
+                say!(
+                    "pixel shader {:x} shows a copy of the picture and is left out: behind {:?}, medium {:?}",
+                    self.pixel_shader,
+                    through.behind,
+                    through.medium().is_some()
+                );
+            }
             return Ok(false);
         }
         // Once more over the same triangles is the game's way of adding light
@@ -1599,6 +1633,21 @@ impl Catcher {
             addresses.copied().unwrap_or_default().map(|address| matches!(address, CLAMP | BORDER))
         };
         let mut finish = self.finish(look.as_ref());
+        // Clear matter shows nothing of its own, only what gets through it. Where the game shows the copy of what lies
+        // behind it as light of its own (it lights none of it), that light is what gets through: the copy is the light
+        if through.behind.is_some()
+            && through.medium().is_none()
+            && look.as_ref().is_some_and(|look| copy(look.texture))
+            && !finish.lit()
+            && finish.glows()
+        {
+            let most = (0..3)
+                .map(|i| finish.glow[i].max(finish.glow[i] + finish.glow_by_alpha[i]))
+                .fold(1.0, f32::max);
+            finish.tint = finish.glow.map(|n| n / most);
+            finish.tint_by_alpha = finish.glow_by_alpha.map(|n| n / most);
+            (finish.glow, finish.glow_by_alpha) = ([0.0; 3], [0.0; 3]);
+        }
         // How solid it is by its texture's alpha, where that alpha is the same all over, is as much all over: a thing that
         // is see-through by as much everywhere, as glass is. So where the vertices' alpha also goes into it, if the
         // vertex shader gives all of them the same, as a material's own see-through handed to it is (that alpha still
@@ -1826,7 +1875,8 @@ impl Catcher {
         trace::note(|| format!("as {blend:?}, {finish:?}, painted by {paint:?}, {paint_alpha:?}"));
         let mut shown = wanted.textures.iter();
         let may_rest = named_all && shown.all(|at| !textures.painted.contains(&(*at as usize)));
-        match if may_rest { self.rest(call, indices, &wanted, &caught) } else { Rest::Moves } {
+        let rest = || self.rest(call, indices, &wanted, &caught);
+        match if may_rest { spent::timed(On::Resting, rest) } else { Rest::Moves } {
             Rest::Kept(number) => self.haul.kept.push((number, caught.camera)),
             rest => {
                 self.capture(&wanted)?;
@@ -1990,6 +2040,10 @@ impl Catcher {
     }
 
     fn capture(&self, wanted: &Wanted) -> Result<(), String> {
+        spent::timed(On::Captures, || self.capture_now(wanted))
+    }
+
+    fn capture_now(&self, wanted: &Wanted) -> Result<(), String> {
         type Capture = unsafe extern "system" fn(*mut c_void, *const Wanted) -> i32;
         let capture = dxvk::function("specter_capture\0").ok_or("not Specter's DXVK")?;
         // SAFETY: the device is live in its own calls, and the function has this signature.
@@ -2012,17 +2066,52 @@ impl Catcher {
         {
             let mut shown = shader.code.textures().iter().filter_map(|at| textures.bound.get(*at));
             mirror = shown.any(|texture| textures.mirror(*texture, camera));
+            const MOST: usize = 1 << 12;
             let constants = &self.pixel_constants[..];
             let (code, readings) = (&shader.code, &shader.readings[..]);
             let ways =
                 self.shaders.get(&self.vertex_shader).map_or(&[][..], |vertex| &vertex.apart);
             let vertex = (ways, &self.constants[..]);
             let means = &mut self.means;
-            found = through::through(code, readings, constants, vertex, camera, textures, means);
+            // (what they are worked out of: the constants it reads)
+            let rows =
+                code.reads().iter().map(|at| constants.get(*at).copied().unwrap_or_default());
+            let read = hash(rows.flatten().map(|n| u64::from(n.to_bits())));
+            let behinds = &mut self.behinds;
+            if behinds.len() >= MOST {
+                behinds.clear();
+            }
+            let mut behind_of = |copies: &[through::Copied]| {
+                let shown = copies.iter().flat_map(|(at, (width, height))| {
+                    [*at as u64, u64::from(*width), u64::from(*height)]
+                });
+                let key = (shader.number, hash(std::iter::once(read).chain(shown)));
+                *behinds.entry(key).or_insert_with(|| {
+                    spent::timed(On::ThroughAnew, || {
+                        through::behind(code, readings, constants, copies)
+                    })
+                })
+            };
+            found = through::through(
+                code,
+                readings,
+                constants,
+                vertex,
+                camera,
+                textures,
+                means,
+                &mut behind_of,
+            );
             if found.behind.is_some_and(|behind| behind.bent) {
                 let on_screen = readings.iter().filter(|reading| reading.on_screen);
                 let movers = on_screen.fold(0, |bits, reading| bits | reading.moved_by);
-                bent_by = bends_by(code, constants, movers);
+                if self.bends.len() >= MOST {
+                    self.bends.clear();
+                }
+                let key = (shader.number, read, movers);
+                bent_by = *self.bends.entry(key).or_insert_with(|| {
+                    spent::timed(On::ThroughAnew, || bends_by(code, constants, movers))
+                });
             }
         }
         let model = self.shaders.get(&self.pixel_shader).map(|shader| shader.code.model());

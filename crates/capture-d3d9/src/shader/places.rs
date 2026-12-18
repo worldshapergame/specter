@@ -31,7 +31,8 @@ struct Roots {
     varying: bool,
     /// Where the pixel is in the picture.
     screen: bool,
-    /// One over the w of a value between the shaders: what divides a place in the picture by its depth.
+    /// One over the w of a value between the shaders: what divides a place in the picture by its depth. (Games that
+    /// hand over only x, y and w of that place put its w in z)
     over_w: bool,
     facing: bool,
     /// A constant was taken from, or added to, something that changes: that constant.
@@ -161,7 +162,7 @@ impl Code {
                     let source = step.sources.first();
                     let made = union(source, 0..1);
                     let over_w = source.is_some_and(|source| {
-                        source.from[0] == 3
+                        matches!(source.from[0], 2 | 3)
                             && matches!(source.kind, register::INPUT | register::ADDRESS)
                     });
                     [Roots { over_w: made.over_w || over_w && step.op == op::RCP, ..made }; 4]
@@ -374,6 +375,7 @@ mod tests {
     const XY: u32 = 3;
     const PLAIN: u32 = 0xe4;
     const WWWW: u32 = 0xff;
+    const ZZZZ: u32 = 0xaa;
     const ZWZW: u32 = 0xee;
 
     fn sampler(number: u32) -> Vec<u32> {
@@ -586,6 +588,50 @@ mod tests {
         let behind = crate::through::behind(&code, &readings, &constants, &[(2, (512, 256))])
             .expect("behind");
         assert!((behind.spread - 2.0 * size).abs() < 1e-7, "{behind:?}");
+    }
+
+    /// Glass that bends what is behind it, as games draw it: the place in the picture handed over as x, y and w alone,
+    /// with w in z, over that w, moved by a bump map.
+    #[test]
+    fn a_copy_read_over_a_w_handed_in_z_is_behind() {
+        use register::*;
+        let code = shader(
+            PIXEL,
+            &[
+                input(5 /* TEXCOORD */, 0),
+                input(5 | 1 << 16, 1),
+                sampler(0),
+                sampler(1),
+                step(
+                    op::TEX,
+                    &[to(TEMPORARY, 0, ALL), from(INPUT, 0, PLAIN), from(SAMPLER, 0, PLAIN)],
+                ),
+                step(op::RCP, &[to(TEMPORARY, 1, ALL), from(INPUT, 1, ZZZZ)]),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 2, XY), from(INPUT, 1, PLAIN), from(TEMPORARY, 1, PLAIN)],
+                ),
+                step(
+                    op::MAD,
+                    &[
+                        to(TEMPORARY, 2, XY),
+                        from(TEMPORARY, 0, PLAIN),
+                        from(CONSTANT, 2, PLAIN),
+                        from(TEMPORARY, 2, PLAIN),
+                    ],
+                ),
+                read(3, 2, PLAIN, 1),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 3, PLAIN)]),
+            ],
+        );
+        let readings = code.readings();
+        assert_eq!(readings.len(), 2);
+        assert!(!readings[0].on_screen);
+        assert!(readings[1].on_screen && readings[1].moved_by == 1, "{readings:?}");
+        let constants = [[0.0; 4], [0.0; 4], [0.05; 4]];
+        let behind = crate::through::behind(&code, &readings, &constants, &[(1, (512, 512))])
+            .expect("behind");
+        assert!(behind.bent, "{behind:?}");
     }
 
     /// A thin film: a strip read by the dot product of the normal and the way to the eye.
