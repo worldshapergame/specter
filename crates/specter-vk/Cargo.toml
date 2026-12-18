@@ -9,3 +9,4 @@ repository.workspace = true
 [dependencies]
 ash = { workspace = true }
 specter-core = { workspace = true }
+specter-present = { workspace = true }

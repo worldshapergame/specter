@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 specter-core = { workspace = true }
 specter-vk = { workspace = true }
+specter-present = { workspace = true }
 specter-render = { workspace = true }
 specter-settings = { workspace = true }
 specter-ui = { workspace = true }

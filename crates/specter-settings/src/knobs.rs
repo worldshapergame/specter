@@ -248,6 +248,96 @@ pub static KNOBS: &[Knob] = &[
         effect: Effect::Now,
         help: "Moves each picture by part of a pixel even when it is not cleaned, for adding many up.",
     },
+    // The frames shown
+    Knob {
+        name: "SPECTER_VSYNC",
+        label: "Vertical sync",
+        section: "Frames",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "Each frame waits for the screen to be ready for it, so none is torn; off shows each as soon as it is done.",
+    },
+    Knob {
+        name: "SPECTER_FRAMECAP",
+        label: "Frame cap",
+        section: "Frames",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "No more frames are shown each second than the cap, so the card makes none that are never seen.",
+    },
+    Knob {
+        name: "SPECTER_CAP_RATE",
+        label: "Cap",
+        section: "Frames",
+        kind: Kind::Number {
+            slider: (30.0, 360.0),
+            limits: (1.0, 1000.0),
+            log: true,
+            unit: "frames a second",
+            unset: Some("the screen's rate"),
+        },
+        usual: 60.0,
+        effect: Effect::Now,
+        help: "How many frames a second are shown at most; not set, as many as the screen shows.",
+    },
+    Knob {
+        name: "SPECTER_LOW_LATENCY",
+        label: "Low latency",
+        section: "Frames",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "Each frame starts as late as it is still done in time (NVIDIA Reflex, AMD Anti-Lag 2), so it shows the newest input.",
+    },
+    Knob {
+        name: "SPECTER_WARP",
+        label: "Frame warp",
+        section: "Frames",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "Each frame is turned to where the mouse points just before it is shown, so turning answers sooner.",
+    },
+    Knob {
+        name: "SPECTER_FRAMEGEN",
+        label: "Frame generation",
+        section: "Frames",
+        kind: Kind::Choice(&[
+            (None, "auto: fill to the cap"),
+            (OFF, "off"),
+            (Some("2x"), "2x"),
+            (Some("3x"), "3x"),
+            (Some("4x"), "4x"),
+        ]),
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "Frames made between the game's own; auto makes only as many as reach the cap, and none while the game does.",
+    },
+    Knob {
+        name: "SPECTER_FRAMEGEN_BY",
+        label: "Frames made by",
+        section: "Frames",
+        kind: Kind::Choice(&[
+            (None, "auto"),
+            (Some("dlss"), "NVIDIA DLSS"),
+            (Some("fsr"), "AMD FSR"),
+            (Some("specter"), "Specter's own"),
+        ]),
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "Who makes the frames between: auto takes DLSS where the card has it, else FSR, else Specter's own.",
+    },
+    Knob {
+        name: "SPECTER_PRESENT",
+        label: "Specter presents",
+        section: "Frames",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Restart,
+        help: "Specter shows the frames itself, which the warp and frame generation need; off leaves it to DXVK.",
+    },
     // The light
     Knob {
         name: "SPECTER_LIGHT",
@@ -503,5 +593,17 @@ mod tests {
         let jitter = knob("SPECTER_JITTER").unwrap();
         assert!(jitter.is_on(Some("1")) && !jitter.is_on(None));
         assert!(knob("SPECTER_LIVE").unwrap().accept("a\nb").is_err());
+        // The frames: on where not set, and turned off by the one word
+        for name in ["SPECTER_VSYNC", "SPECTER_FRAMECAP", "SPECTER_LOW_LATENCY", "SPECTER_WARP"] {
+            let toggle = knob(name).unwrap();
+            assert!(toggle.is_on(None) && !toggle.is_on(Some("off")), "{name}");
+        }
+        let generate = knob("SPECTER_FRAMEGEN").unwrap();
+        assert_eq!(generate.accept("3x"), Ok("3x".into()));
+        assert!(generate.accept("5x").is_err());
+        assert_eq!(
+            knob("SPECTER_CAP_RATE").unwrap().fit("2000"),
+            Ok(("1000".into(), Some("This value doesn't do anything, the maximum is 1000".into())))
+        );
     }
 }

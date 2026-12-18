@@ -1,0 +1,340 @@
+//! Specter's presenter. DXVK draws the game's frames as before, but into a stand-in swapchain whose images are
+//! Specter's; Specter's own thread shows them on the real one. That one seam is where the frame cap, vertical sync,
+//! the late warp and frame generation all live, so they work together, on any card that has Vulkan, and under Wine.
+//!
+//! The game's thread is paced where its frames start ([`frame_done`], called once the game's Present returns): by
+//! NVIDIA's Reflex where the driver has it, by AMD's Anti-Lag 2 where that is there, else by Specter's own timer.
+//! `SPECTER_PRESENT=off` leaves presenting to DXVK, as before; the cap still holds then.
+
+mod chain;
+mod latency;
+pub mod pace;
+pub mod screen;
+mod timer;
+
+use ash::vk;
+use specter_core::say;
+use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub use chain::{device_proc, instance_proc};
+pub use latency::{ANTI_LAG, ANTI_LAG_FEATURES, AntiLagFeatures};
+
+/// What the device was made with, for the presenter.
+pub struct Made {
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub device: ash::Device,
+    /// The Vulkan loader's own `vkGetInstanceProcAddr`.
+    pub loader: vk::PFN_vkGetInstanceProcAddr,
+    /// The family of the game's queue, which draws and presents.
+    pub game_family: u32,
+    /// The queue made for the presenter alone: its family and its place in it.
+    pub queue: Option<(u32, u32)>,
+    pub have: Have,
+}
+
+/// What the device was made able to do for presenting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Have {
+    pub present_id: bool,
+    pub present_wait: bool,
+    /// NVIDIA's Reflex.
+    pub low_latency: bool,
+    /// AMD's Anti-Lag 2.
+    pub anti_lag: bool,
+}
+
+/// Extensions kept from the game (from DXVK): the presenter uses them itself, on the real swapchain, and DXVK's
+/// stand-in has nothing they could do.
+pub const HIDDEN: &[&CStr] = &[
+    c"VK_KHR_present_id",
+    c"VK_KHR_present_id2",
+    c"VK_KHR_present_wait",
+    c"VK_KHR_present_wait2",
+    c"VK_KHR_swapchain_maintenance1",
+    c"VK_EXT_swapchain_maintenance1",
+    c"VK_EXT_present_timing",
+    c"VK_GOOGLE_display_timing",
+    c"VK_NV_low_latency2",
+    c"VK_AMD_anti_lag",
+    c"VK_EXT_full_screen_exclusive",
+    c"VK_EXT_hdr_metadata",
+    c"VK_KHR_incremental_present",
+    c"VK_NV_present_barrier",
+];
+
+/// Whether Specter presents: read once, at the start, since it decides how the device is made.
+pub fn wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let off = specter_settings::var("SPECTER_PRESENT").is_some_and(|value| value == "off");
+        if off {
+            say!("SPECTER_PRESENT=off: DXVK presents, as before");
+        }
+        !off
+    })
+}
+
+/// Whether an extension is kept from the game.
+pub fn hidden(name: &CStr) -> bool {
+    wanted() && HIDDEN.contains(&name)
+}
+
+/// The device the game draws with was made; the presenter starts on it.
+pub fn device_made(made: Made) {
+    if !wanted() {
+        return;
+    }
+    chain::start(made);
+}
+
+/// The window the game shows its frames in, where the game's side knows it first.
+pub fn window(window: isize) {
+    WINDOW.store(window, Relaxed);
+}
+
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+fn surface_window(_surface: vk::SurfaceKHR, window: isize) {
+    WINDOW.store(window, Relaxed);
+}
+
+/// Who makes the frames between the game's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Auto,
+    Dlss,
+    Fsr,
+    Specter,
+}
+
+/// How many frames are made between the game's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Generate {
+    /// As many as fill up to the cap.
+    Auto,
+    /// This many between each two of the game's (0: none).
+    Fixed(u32),
+}
+
+/// What the player chose of the frames shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Choices {
+    pub vsync: bool,
+    pub cap: bool,
+    /// Frames a second; `None`: the screen's rate.
+    pub rate: Option<f64>,
+    pub low_latency: bool,
+    pub warp: bool,
+    pub generate: Generate,
+    pub by: By,
+}
+
+impl Choices {
+    fn read() -> Self {
+        let var = specter_settings::var;
+        let on = |name: &str| var(name).is_none_or(|value| value != "off");
+        let rate = var("SPECTER_CAP_RATE")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|rate| rate.is_finite() && *rate >= 1.0);
+        let generate = match var("SPECTER_FRAMEGEN").as_deref().map(str::trim) {
+            Some("off") => Generate::Fixed(0),
+            Some(count) => match count.trim_end_matches('x').parse::<u32>() {
+                Ok(times @ 2..=4) => Generate::Fixed(times - 1),
+                _ => Generate::Auto,
+            },
+            None => Generate::Auto,
+        };
+        let by = match var("SPECTER_FRAMEGEN_BY").as_deref().map(str::trim) {
+            Some("dlss") => By::Dlss,
+            Some("fsr") => By::Fsr,
+            Some("specter") => By::Specter,
+            _ => By::Auto,
+        };
+        Choices {
+            vsync: on("SPECTER_VSYNC"),
+            cap: on("SPECTER_FRAMECAP"),
+            rate,
+            low_latency: on("SPECTER_LOW_LATENCY"),
+            warp: on("SPECTER_WARP"),
+            generate,
+            by,
+        }
+    }
+
+    /// As chosen now; read again only when a knob may have changed.
+    pub fn now() -> Self {
+        static KNOWN: Mutex<Option<(u64, Choices)>> = Mutex::new(None);
+        let generation = specter_settings::generation();
+        let mut known = KNOWN.lock().unwrap_or_else(|broken| broken.into_inner());
+        match *known {
+            Some((seen, choices)) if seen == generation => choices,
+            _ => {
+                let choices = Choices::read();
+                if known.is_some_and(|(_, before)| before != choices) || known.is_none() {
+                    say!("frames: {choices:?}");
+                }
+                *known = Some((generation, choices));
+                choices
+            }
+        }
+    }
+}
+
+/// The screen's rate as last read, and when.
+struct Screen {
+    rate: f64,
+    read: Option<Instant>,
+}
+
+/// How often the screen's rate is read again: the window may move to another screen, or the mode change.
+const REREAD: Duration = Duration::from_secs(2);
+
+/// The refresh rate of the screen the game is on.
+pub fn refresh() -> f64 {
+    static SCREEN: Mutex<Screen> = Mutex::new(Screen { rate: screen::GUESS, read: None });
+    let mut known = SCREEN.lock().unwrap_or_else(|broken| broken.into_inner());
+    let now = Instant::now();
+    if known.read.is_none_or(|read| now.duration_since(read) >= REREAD) {
+        let (rate, source) = screen::refresh(WINDOW.load(Relaxed));
+        if known.read.is_none() || (rate - known.rate).abs() > 0.001 {
+            say!("the screen shows {rate:.3} frames a second ({source:?})");
+        }
+        *known = Screen { rate, read: Some(now) };
+    }
+    known.rate
+}
+
+/// The game's frames, counted at its Present.
+static FRAME: AtomicU64 = AtomicU64::new(0);
+/// How many frames are made between two of the game's now, as the presenter makes them.
+static BETWEEN: AtomicU32 = AtomicU32::new(0);
+/// The most the generator in use can make between two (0: none runs).
+static MOST: AtomicU32 = AtomicU32::new(0);
+/// The game's own frames a second, uncapped, as `f64` bits.
+static RATE: AtomicU64 = AtomicU64::new(0);
+static PACING_SAID: AtomicBool = AtomicBool::new(false);
+
+/// How many frames are made between two of the game's now.
+pub fn between() -> u32 {
+    BETWEEN.load(Relaxed)
+}
+
+/// The game's frames a second as it could make them, uncapped.
+pub fn game_rate() -> f64 {
+    f64::from_bits(RATE.load(Relaxed))
+}
+
+/// What paces the game's frames.
+struct Pacing {
+    limiter: pace::Limiter,
+    work: pace::Smooth,
+    auto: pace::Auto,
+    /// When the game's frame began, after any wait.
+    began: Option<Instant>,
+}
+
+static PACING: Mutex<Option<Pacing>> = Mutex::new(None);
+
+/// The game's Present is about to be handed on: the frame's work is in.
+pub fn frame_submitting() {
+    let frame = FRAME.load(Relaxed);
+    chain::marker(frame, vk::LatencyMarkerNV::SIMULATION_END);
+    chain::marker(frame, vk::LatencyMarkerNV::RENDERSUBMIT_START);
+}
+
+/// The game's Present returned: waits, where the cap or low latency ask it, before the next frame starts.
+pub fn frame_done() {
+    let frame = FRAME.fetch_add(1, Relaxed);
+    chain::marker(frame, vk::LatencyMarkerNV::RENDERSUBMIT_END);
+    let choices = Choices::now();
+    let mut pacing = PACING.lock().unwrap_or_else(|broken| broken.into_inner());
+    let pacing = pacing.get_or_insert_with(|| Pacing {
+        limiter: pace::Limiter::default(),
+        work: pace::Smooth::default(),
+        auto: pace::Auto::default(),
+        began: None,
+    });
+    let now = Instant::now();
+    if let Some(began) = pacing.began {
+        let work = pacing.work.add(now.duration_since(began).as_secs_f64(), 16.0);
+        RATE.store((1.0 / work.max(1e-4)).to_bits(), Relaxed);
+    }
+    let screen = refresh();
+    let cap = choices.rate.unwrap_or(screen);
+    // How many frames between: the knob's, or as many as fill to the cap (to the screen's rate where nothing caps)
+    let most = MOST.load(Relaxed);
+    let between = match choices.generate {
+        Generate::Fixed(count) => count.min(most),
+        Generate::Auto => {
+            let target = if choices.cap { cap } else { screen };
+            pacing.auto.follow(game_rate(), target, most, now)
+        }
+    };
+    BETWEEN.store(between, Relaxed);
+    // The game's own frames come at the cap's rate shared by those made between them
+    let own = cap / f64::from(between + 1);
+    let presenting = chain::presenting();
+    // (where the screen itself sets the pace, a timer could only fall out of step with it)
+    let screen_paces = presenting && choices.vsync && between == 0 && cap >= screen * 0.995;
+    let interval = (choices.cap && !screen_paces).then(|| Duration::from_secs_f64(1.0 / own));
+    let next = frame + 1;
+    let reflex = chain::reflex(choices.low_latency, interval, next);
+    if !reflex {
+        match interval {
+            Some(interval) => {
+                let until = pacing.limiter.deadline(now, interval);
+                timer::sleep_until(until);
+            }
+            None => pacing.limiter.reset(),
+        }
+    }
+    chain::anti_lag(choices.low_latency, next);
+    if !PACING_SAID.swap(true, Relaxed) {
+        let how = match (reflex, interval) {
+            (true, _) => "NVIDIA Reflex",
+            (false, Some(_)) => "Specter's timer",
+            (false, None) => "nothing (the screen or the game)",
+        };
+        say!("frames paced by {how}; the screen shows {screen:.3} a second");
+    }
+    chain::marker(next, vk::LatencyMarkerNV::SIMULATION_START);
+    chain::marker(next, vk::LatencyMarkerNV::INPUT_SAMPLE);
+    pacing.began = Some(Instant::now());
+}
+
+/// What the presenter tells of itself, for the menu.
+pub fn status() -> String {
+    chain::status()
+}
+
+/// A device function as the presenter answers it, or `None` for those it leaves to the driver.
+pub fn intercepts(name: &[u8]) -> bool {
+    wanted()
+        && matches!(
+            name,
+            b"vkCreateSwapchainKHR"
+                | b"vkDestroySwapchainKHR"
+                | b"vkGetSwapchainImagesKHR"
+                | b"vkAcquireNextImageKHR"
+                | b"vkAcquireNextImage2KHR"
+                | b"vkQueuePresentKHR"
+                | b"vkDeviceWaitIdle"
+                | b"vkDestroyDevice"
+        )
+}
+
+/// Reads a C string's bytes.
+///
+/// # Safety
+/// `name` is a zero-ended string.
+unsafe fn bytes<'a>(name: *const c_char) -> &'a [u8] {
+    // SAFETY: by the caller's word.
+    unsafe { CStr::from_ptr(name).to_bytes() }
+}
+
+/// Keeps a presenter alive across the threads that use it.
+type Shared<T> = Arc<T>;

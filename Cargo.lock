@@ -62,6 +62,7 @@ dependencies = [
  "ash",
  "game-gmod",
  "specter-core",
+ "specter-present",
  "specter-render",
  "specter-settings",
  "specter-ui",
@@ -323,6 +324,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "specter-present"
+version = "0.0.1"
+dependencies = [
+ "ash",
+ "specter-core",
+ "specter-settings",
+ "windows-sys",
+]
+
+[[package]]
 name = "specter-render"
 version = "0.0.1"
 dependencies = [
@@ -384,6 +395,7 @@ version = "0.0.1"
 dependencies = [
  "ash",
  "specter-core",
+ "specter-present",
 ]
 
 [[package]]

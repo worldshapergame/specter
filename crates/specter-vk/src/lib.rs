@@ -1,6 +1,7 @@
 //! The seam: a game's Vulkan calls (for a Direct3D 9 game, DXVK's) come through [`get_instance_proc_addr`]. Everything
 //! is handed on to the Vulkan loader unchanged, except the device's creation, where Specter adds what it needs to trace
-//! rays and run the vendors' upscalers. Calls made on the device itself go straight to the driver and cost nothing.
+//! rays and run the vendors' upscalers, and presenting, which `specter_present` takes over: the swapchain calls, and
+//! the extensions only the presenter uses. All other calls made on the device go straight to the driver.
 
 mod device;
 
@@ -72,7 +73,62 @@ pub unsafe extern "system" fn get_instance_proc_addr(
                 vk::PFN_vkCreateDevice,
                 unsafe extern "system" fn(),
             >(create_device)),
-            _ => (entry()?.static_fn().get_instance_proc_addr)(instance, name),
+            b"vkGetDeviceProcAddr" => Some(std::mem::transmute::<
+                vk::PFN_vkGetDeviceProcAddr,
+                unsafe extern "system" fn(),
+            >(get_device_proc_addr)),
+            _ => {
+                let real = entry()?.static_fn().get_instance_proc_addr;
+                match specter_present::instance_proc(real, instance, name) {
+                    Some(ours) => ours,
+                    None => real(instance, name),
+                }
+            }
+        }
+    }
+}
+
+/// The loader's own `vkGetDeviceProcAddr`.
+fn real_get_device_proc_addr() -> Option<vk::PFN_vkGetDeviceProcAddr> {
+    static REAL: OnceLock<Option<vk::PFN_vkGetDeviceProcAddr>> = OnceLock::new();
+    *REAL.get_or_init(|| {
+        let entry = entry()?;
+        // SAFETY: the loader answers this name with a function of this signature.
+        unsafe {
+            let found = (entry.static_fn().get_instance_proc_addr)(
+                vk::Instance::null(),
+                c"vkGetDeviceProcAddr".as_ptr(),
+            )?;
+            Some(std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceProcAddr>(
+                found,
+            ))
+        }
+    })
+}
+
+/// Stands in for `vkGetDeviceProcAddr`: the presenter answers the swapchain's functions, the driver all others.
+///
+/// # Safety
+/// As Vulkan asks of `vkGetDeviceProcAddr`.
+pub unsafe extern "system" fn get_device_proc_addr(
+    device: vk::Device,
+    name: *const c_char,
+) -> vk::PFN_vkVoidFunction {
+    if name.is_null() {
+        return None;
+    }
+    let real = real_get_device_proc_addr()?;
+    // SAFETY: the caller's arguments, handed on.
+    unsafe {
+        if CStr::from_ptr(name).to_bytes() == b"vkGetDeviceProcAddr" {
+            return Some(std::mem::transmute::<
+                vk::PFN_vkGetDeviceProcAddr,
+                unsafe extern "system" fn(),
+            >(get_device_proc_addr));
+        }
+        match specter_present::device_proc(real, device, name) {
+            Some(ours) => ours,
+            None => real(device, name),
         }
     }
 }
@@ -109,12 +165,24 @@ unsafe extern "system" fn create_device(
     };
     // SAFETY: the caller keeps Vulkan's rules for `info` and `out`; `device::create` keeps them for what it adds.
     unsafe {
-        let (result, abilities) = device::create(&instance, physical, info, allocator, out);
+        let (result, abilities, presenting) =
+            device::create(&instance, physical, info, allocator, out);
         if result == vk::Result::SUCCESS
             && let Ok(mut known) = DEVICE.lock()
         {
             let device = ash::Device::load(instance.fp_v1_0(), *out);
             let loader = entry.static_fn().get_instance_proc_addr;
+            if let Some(presenting) = presenting {
+                specter_present::device_made(specter_present::Made {
+                    instance: instance.clone(),
+                    physical,
+                    device: device.clone(),
+                    loader,
+                    game_family: presenting.game_family,
+                    queue: presenting.queue,
+                    have: presenting.have,
+                });
+            }
             *known = Some(GameDevice { loader, instance, physical, device, abilities });
         }
         result

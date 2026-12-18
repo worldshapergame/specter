@@ -246,6 +246,7 @@ impl Live {
         };
         // SAFETY: the device is live by the caller's word.
         let window = unsafe { focus_window(device) };
+        specter_present::window(window);
         let menu =
             specter_ui::Menu::new(&card, window).map_err(|error| say!("no menu: {error}")).ok();
         let game = adapter();

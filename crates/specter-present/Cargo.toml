@@ -1,0 +1,22 @@
+[package]
+name = "specter-present"
+description = "Specter's presenter: the frames shown, their pace, the late warp and the frames made between"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ash = { workspace = true }
+specter-core = { workspace = true }
+specter-settings = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

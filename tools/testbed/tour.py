@@ -36,6 +36,9 @@ LOGS = ["bin/win64/specter.log", "bin/win64/gmod_win64_d3d9.log", "garrysmod/con
 # What Specter's log says once the card no longer answers: the game stands still from then on
 LOST = "the card does not finish"
 SETTINGS = r"HKCU\Software\Valve\Source\garrysmod\Settings"
+# Frames as fast as the card makes them, not capped at the screen's rate as players have them, so times compare; a tour
+# that wants the cap sets these itself
+FREE = {"SPECTER_VSYNC": "off", "SPECTER_FRAMECAP": "off"}
 
 
 def running():
@@ -121,7 +124,7 @@ def main():
                *aside.ARGUMENTS, "+cl_showhints", "0", "+sv_cheats", "1", "+maxplayers", "1", *args.extra, "+map", args.map]
     start = time.time()
     log = GAME / LOGS[0]
-    game = (subprocess.Popen if args.front else aside.start)(command, cwd=GAME, env={**os.environ, "SPECTER_TIMES": "1"})
+    game = (subprocess.Popen if args.front else aside.start)(command, cwd=GAME, env={**FREE, **os.environ, "SPECTER_TIMES": "1"})
     done = data / "out" / "done.txt"
     verdict = "timeout"
     while time.time() - start < args.timeout:

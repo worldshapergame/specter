@@ -14,6 +14,7 @@ windows-sys = "0.61"
 specter-core = { path = "crates/specter-core" }
 specter-vk = { path = "crates/specter-vk" }
 specter-vendor = { path = "crates/specter-vendor" }
+specter-present = { path = "crates/specter-present" }
 specter-render = { path = "crates/specter-render" }
 specter-settings = { path = "crates/specter-settings" }
 specter-ui = { path = "crates/specter-ui" }

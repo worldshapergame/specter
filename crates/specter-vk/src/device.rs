@@ -2,6 +2,7 @@
 
 use ash::{ext, khr, nv, nvx, vk};
 use specter_core::say;
+use specter_present::{ANTI_LAG, AntiLagFeatures, Have};
 use std::ffi::{CStr, c_char, c_void};
 
 /// What the device was made able to do beyond what the game asked for.
@@ -31,6 +32,57 @@ struct Extra {
     micromap: vk::PhysicalDeviceOpacityMicromapFeaturesEXT<'static>,
     reorder: vk::PhysicalDeviceRayTracingInvocationReorderFeaturesNV<'static>,
     matrix: vk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>,
+    present_id: vk::PhysicalDevicePresentIdFeaturesKHR<'static>,
+    present_wait: vk::PhysicalDevicePresentWaitFeaturesKHR<'static>,
+    anti_lag: AntiLagFeatures,
+}
+
+/// What the presenter is given of the device made: the game's family, a queue of its own, and what it can use.
+pub struct Presenting {
+    pub game_family: u32,
+    pub queue: Option<(u32, u32)>,
+    pub have: Have,
+}
+
+/// Where the presenter's queue comes from, in the device's queues the game asked for: one more in the family the game
+/// draws with, or else in another that computes. Gives the family and the queue's place in it.
+fn presenter_queue(
+    families: &[vk::QueueFamilyProperties],
+    queues: &mut Vec<vk::DeviceQueueCreateInfo<'_>>,
+    priorities: &mut Vec<f32>,
+    game_family: u32,
+) -> Option<(u32, u32)> {
+    let computes = |family: usize| families[family].queue_flags.contains(vk::QueueFlags::COMPUTE);
+    let order = std::iter::once(game_family as usize).chain(
+        (0..families.len()).filter(|&family| family != game_family as usize && computes(family)),
+    );
+    for family in order {
+        let Some(offer) = families.get(family) else { continue };
+        let asked = queues.iter().position(|queue| queue.queue_family_index as usize == family);
+        let had = asked.map_or(0, |at| queues[at].queue_count);
+        if offer.queue_count <= had {
+            continue;
+        }
+        static ONE: [f32; 1] = [1.0];
+        match asked {
+            Some(at) => {
+                // SAFETY: the game's priorities, as many as its queues.
+                *priorities = unsafe {
+                    std::slice::from_raw_parts(queues[at].p_queue_priorities, had as usize).to_vec()
+                };
+                priorities.push(1.0);
+                queues[at].queue_count = had + 1;
+                queues[at].p_queue_priorities = priorities.as_ptr();
+            }
+            None => queues.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family as u32)
+                    .queue_priorities(&ONE),
+            ),
+        }
+        return Some((family as u32, had));
+    }
+    None
 }
 
 /// A feature struct's head, as every one of them starts.
@@ -73,7 +125,7 @@ pub unsafe fn create(
     info: *const vk::DeviceCreateInfo,
     allocator: *const vk::AllocationCallbacks,
     out: *mut vk::Device,
-) -> (vk::Result, Abilities) {
+) -> (vk::Result, Abilities, Option<Presenting>) {
     // SAFETY: `info` is valid by the caller's word, for this whole call.
     unsafe {
         let real = instance.fp_v1_0().create_device;
@@ -85,7 +137,7 @@ pub unsafe fn create(
             .map(|at| at.cast::<vk::PhysicalDeviceVulkan12Features>());
         let Some(core12) = core12 else {
             say!("the game's device is not made the way Specter knows; it is left as it is");
-            return (real(physical, info, allocator, out), Abilities::default());
+            return (real(physical, info, allocator, out), Abilities::default(), None);
         };
 
         let offered = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
@@ -121,6 +173,15 @@ pub unsafe fn create(
             if has(khr::cooperative_matrix::NAME) {
                 link(&mut ask, &mut extra.matrix);
             }
+            if has(khr::present_id::NAME) {
+                link(&mut ask, &mut extra.present_id);
+            }
+            if has(khr::present_wait::NAME) {
+                link(&mut ask, &mut extra.present_wait);
+            }
+            if has(ANTI_LAG) {
+                link(&mut ask, &mut extra.anti_lag);
+            }
             query.p_next = ask.cast::<c_void>();
             instance.get_physical_device_features2(physical, &mut query);
         }
@@ -131,7 +192,7 @@ pub unsafe fn create(
             && (*core12).buffer_device_address == vk::TRUE;
         if !ray_query {
             say!("this card or driver has no ray tracing; the game runs without Specter's light");
-            return (real(physical, info, allocator, out), Abilities::default());
+            return (real(physical, info, allocator, out), Abilities::default(), None);
         }
         let abilities = Abilities {
             ray_query,
@@ -205,6 +266,59 @@ pub unsafe fn create(
             add(khr::push_descriptor::NAME);
         }
 
+        // For the presenter: present ids to wait for, and the makers' ways to keep latency low; the game never sees
+        // them (`specter_present::HIDDEN`)
+        let presents = specter_present::wanted();
+        let mut have = Have::default();
+        if presents {
+            have.present_id = has(khr::present_id::NAME) && extra.present_id.present_id == vk::TRUE;
+            have.present_wait = have.present_id
+                && has(khr::present_wait::NAME)
+                && extra.present_wait.present_wait == vk::TRUE;
+            have.low_latency = have.present_id && has(nv::low_latency2::NAME);
+            have.anti_lag = has(ANTI_LAG) && extra.anti_lag.anti_lag == vk::TRUE;
+        }
+        if have.present_id {
+            add(khr::present_id::NAME);
+            on.present_id.present_id = vk::TRUE;
+            link(&mut head, &mut on.present_id);
+        }
+        if have.present_wait {
+            add(khr::present_wait::NAME);
+            on.present_wait.present_wait = vk::TRUE;
+            link(&mut head, &mut on.present_wait);
+        }
+        if have.low_latency {
+            add(nv::low_latency2::NAME);
+        }
+        if have.anti_lag {
+            add(ANTI_LAG);
+            on.anti_lag.anti_lag = vk::TRUE;
+            link(&mut head, &mut on.anti_lag);
+        }
+        let families = instance.get_physical_device_queue_family_properties(physical);
+        let mut queues: Vec<vk::DeviceQueueCreateInfo> = match asked.queue_create_info_count {
+            0 => Vec::new(),
+            count => {
+                std::slice::from_raw_parts(asked.p_queue_create_infos, count as usize).to_vec()
+            }
+        };
+        let game_family = queues
+            .iter()
+            .map(|queue| queue.queue_family_index)
+            .find(|&family| {
+                families
+                    .get(family as usize)
+                    .is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            })
+            .unwrap_or(0);
+        let mut priorities = Vec::new();
+        let presenter_queue = if presents {
+            presenter_queue(&families, &mut queues, &mut priorities, game_family)
+        } else {
+            None
+        };
+
         // Vulkan 1.2's bits go into the game's own struct for the length of the call, and are put back after it
         let before = std::ptr::read(core12);
         turn_on!(
@@ -219,6 +333,7 @@ pub unsafe fn create(
             descriptor_binding_variable_descriptor_count,
             shader_subgroup_extended_types,
             vulkan_memory_model_device_scope,
+            timeline_semaphore,
         );
         // Vulkan 1.0's bits are in a struct the game points at (it uses one or the other way to say them)
         let mut core10 = None;
@@ -242,6 +357,8 @@ pub unsafe fn create(
         ours.p_next = head.cast_const().cast();
         ours.enabled_extension_count = names.len() as u32;
         ours.pp_enabled_extension_names = names.as_ptr();
+        ours.queue_create_info_count = queues.len() as u32;
+        ours.p_queue_create_infos = queues.as_ptr();
         if let Some(bits) = &core10 {
             ours.p_enabled_features = bits;
         }
@@ -254,9 +371,11 @@ pub unsafe fn create(
                 "device made on {}: {abilities:?}",
                 card.device_name_as_c_str().unwrap_or(c"?").to_string_lossy()
             );
-            return (result, abilities);
+            let presenting =
+                presents.then_some(Presenting { game_family, queue: presenter_queue, have });
+            return (result, abilities, presenting);
         }
         say!("the device with ray tracing was refused ({result:?}); making the game's own");
-        (real(physical, info, allocator, out), Abilities::default())
+        (real(physical, info, allocator, out), Abilities::default(), None)
     }
 }

@@ -196,7 +196,8 @@ mod tests {
         assert_eq!(shown("SPECTER_PUPIL_CLOSES"), Some(usual.eye.pupil[0]));
         assert_eq!(shown("SPECTER_PUPIL_OPENS"), Some(usual.eye.pupil[1]));
         // And what it lets be typed is what is taken here, and past that the nearest that is
-        for knob in specter_settings::KNOBS {
+        // (the frames section is read by the presenter, specter-present, not here)
+        for knob in specter_settings::KNOBS.iter().filter(|knob| knob.section != "Frames") {
             if let specter_settings::Kind::Number { limits, .. } = knob.kind {
                 for (value, past) in [(limits.0, limits.0 - 1.0), (limits.1, limits.1 * 2.0 + 1.0)]
                 {

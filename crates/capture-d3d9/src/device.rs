@@ -501,7 +501,10 @@ fn frame(device: *mut c_void, show: impl FnOnce() -> i32) -> i32 {
         }
     }
     trace::frame();
+    specter_present::frame_submitting();
     let result = show();
+    // The next frame starts here: as late as the cap and low latency want it
+    specter_present::frame_done();
     INSIDE.set(false);
     result
 }
