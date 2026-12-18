@@ -18,6 +18,12 @@ static const float TURNS_STRAIGHT = 2;
 static const int FINER = 6;
 static const float LARGEST = 7;
 
+// For grain, an eye sees at once this part of what a shown pixel is wide, however sharp the textures are: what a
+// texture shows of a place already is not laid over it again. (With nothing at all seen at once, as at sharpness 0,
+// grain went on to the size of atoms everywhere, and far walls got a speckle and were shown a quarter brighter than
+// with no grain at all.) A quarter, as the textures had it before
+static const float GRAIN_SEEN = 0.25;
+
 // As in shaders/matter.slang: so much the brightness of a texture changes where the picture of its grain is full.
 static const float MOST_CHANGE = 0.5;
 
@@ -94,9 +100,11 @@ float4 laid(Grain* grain, uint marks, float2 at, float2 across, float level, flo
 }
 
 // What is finer there than the material's texture can say, for an eye that sees as much at once as `footprint`.
-Finer finerAt(Material m, Surface s, float footprint, float rough)
+// `pixel`: what a shown pixel covers there, as wide in the texture (for GRAIN_SEEN).
+Finer finerAt(Material m, Surface s, float footprint, float rough, float pixel)
 {
     Finer all = {};
+    footprint = max(footprint, pixel * GRAIN_SEEN);
     uint marks = m.maps.heights >> 16, others = m.maps2.heights >> 16;
     if ((marks & others) == NO_MAP || s.texelSpread <= 0)
         return all;

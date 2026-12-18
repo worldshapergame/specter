@@ -370,7 +370,9 @@ struct Sight
             if ((frame->flags & FRAME_LOOKING) != 0 && all(pixel % 4 == 0))
                 looked(m, wide);
             Gloss gloss = glossAt(m, s, wide);
-            Finer finer = finerAt(m, s, wide.even(), gloss.rough);
+            // (and what a shown pixel covers there, however sharp the textures are: shaders/grain.slang's GRAIN_SEEN)
+            float pixelWide = footprint(s, along, gone + hit.distance, 2 * length(frame->eye.up) / frame->shown.y);
+            Finer finer = finerAt(m, s, wide.even(), gloss.rough, pixelWide);
             shown.color *= exp(finer.bright);
             gloss.rough = roughWith(finer, gloss.rough);
             float3 smooth = s.normal;
