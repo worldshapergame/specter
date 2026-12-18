@@ -9,10 +9,11 @@ pub const STEPS: usize = 128;
 pub const DARKEST: f32 = -22.0;
 pub const BRIGHTEST: f32 = 20.0;
 /// What the meter counts (shaders/eye.slang): how much of the picture is how bright; how much of it is lit how brightly
-/// (as bright as a white surface would be there); and for each of the latter, the sums of how red and how blue that light
-/// is, of its brightness, in `SHADES`.
-pub const METERED: usize = 4 * STEPS;
-pub const SHADES: f32 = 64.0;
+/// (as bright as a white surface would be there); and for each of the latter, of red, green and blue, the sums of the
+/// light that came back (over the step's own brightness) and of what of white light would have come back there, in
+/// `SHADES`.
+pub const METERED: usize = 8 * STEPS;
+pub const SHADES: f32 = 256.0;
 
 /// Darker than this, an eye gets no more used to it.
 const FAINTEST: f32 = 1e-4;
@@ -113,20 +114,26 @@ fn wanted(counts: &[u32]) -> ([f32; 2], [f32; 2]) {
     .max((FAINTEST / USUAL).log2());
     let mut colour = [0.0; 2];
     if seen >= 0.01 * all {
-        let (mut sums, mut weight) = ([0.0; 2], 0.0);
+        // (of each of red, green and blue, all that came back over all that white light would have: a ratio of sums, the
+        // former as bright as it came, so that it is the same in whichever step each part of it was counted)
+        let (mut came, mut back) = ([0.0_f32; 3], [0.0_f32; 3]);
+        let sum = |at: usize, step: usize| {
+            counts.get(at * STEPS + step).map_or(0.0, |shades| *shades as f32)
+        };
         for (step, within) in between(lit, WHITE_FROM, WHITE_TO) {
             let count = lit[step] as f32;
             if within > 0.0 && count > 0.0 {
-                for (sum, at) in sums.iter_mut().zip([2, 3]) {
-                    *sum += within
-                        * counts.get(at * STEPS + step).map_or(SHADES, |shades| *shades as f32)
-                        / count;
+                for i in 0..3 {
+                    came[i] += within / count * sum(2 + i, step) * middle(step).exp2();
+                    back[i] += within / count * sum(5 + i, step);
                 }
-                weight += within;
             }
         }
-        if weight > 0.0 {
-            colour = sums.map(|sum| (sum / weight / SHADES).clamp(1.0 / 16.0, 16.0).log2());
+        let light: [f32; 3] =
+            std::array::from_fn(|i| if back[i] > 0.0 { came[i] / back[i] } else { 0.0 });
+        let bright: f32 = (0..3).map(|i| appearance::LUMINANCE[i] * light[i]).sum();
+        if bright > 0.0 {
+            colour = [light[0], light[2]].map(|of| (of / bright).clamp(1.0 / 16.0, 16.0).log2());
         }
     }
     let usual = white + USUAL.log2();
@@ -400,14 +407,33 @@ mod tests {
 
     /// One of surfaces that send back so much of the light, lit so brightly, of that colour: so many of each.
     fn lit(parts: &[(f32, f32, [f32; 3], u32)]) -> Vec<u32> {
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|(light, back, colour, count)| (*light, [*back; 3], *colour, *count))
+            .collect();
+        coloured(&parts)
+    }
+
+    /// The same, of surfaces that send back so much of red, green and blue, as shaders/eye.slang counts them.
+    fn coloured(parts: &[(f32, [f32; 3], [f32; 3], u32)]) -> Vec<u32> {
         let mut counts = vec![0; METERED];
+        let luminance =
+            |of: [f32; 3]| (0..3).map(|i| appearance::LUMINANCE[i] * of[i]).sum::<f32>();
         for (light, back, colour, count) in parts {
-            counts[step(light * back)] += count;
-            let at = step(*light);
+            let tint = luminance(*colour);
+            let came: [f32; 3] = std::array::from_fn(|i| light * back[i] * colour[i] / tint);
+            let sent = luminance(*back);
+            counts[step(luminance(came))] += count;
+            let at = step(luminance(came) / sent);
             counts[STEPS + at] += count;
-            let bright: f32 = (0..3).map(|i| appearance::LUMINANCE[i] * colour[i]).sum();
-            counts[2 * STEPS + at] += (colour[0] / bright * SHADES) as u32 * count;
-            counts[3 * STEPS + at] += (colour[2] / bright * SHADES) as u32 * count;
+            let level =
+                (DARKEST + (at as f32 - 0.5) * (BRIGHTEST - DARKEST) / (STEPS - 2) as f32).exp2();
+            // (rounded up or down by pixel: over many, as many shades as there are)
+            let shades = |of: f32| (of * SHADES * *count as f32).round() as u32;
+            for i in 0..3 {
+                counts[(2 + i) * STEPS + at] += shades(came[i] / level);
+                counts[(5 + i) * STEPS + at] += shades(back[i]);
+            }
         }
         counts
     }
@@ -436,6 +462,21 @@ mod tests {
             (colour[0] / 1.3 * 0.95 - colour[1]).abs() < 0.05 && colour[2] < 0.5 * colour[0],
             "{colour:?}"
         );
+    }
+
+    #[test]
+    fn white_is_the_lamp_over_coloured_things() {
+        // Yellow, blue, red and grey things under one lamp, each lit as brightly: the light's own colour, though each
+        // sends back little of some of it
+        let lamp = [1.3, 0.95, 0.4];
+        let chart =
+            [[0.7, 0.55, 0.05], [0.08, 0.15, 0.5], [0.5, 0.07, 0.05], [0.4; 3], [0.2, 0.45, 0.1]];
+        let parts: Vec<_> = chart.iter().map(|back| (100.0, *back, lamp, 50)).collect();
+        let colour = opened(&coloured(&parts)).white();
+        let bright: f32 = (0..3).map(|i| appearance::LUMINANCE[i] * lamp[i]).sum();
+        for i in 0..3 {
+            assert!((colour[i] / (lamp[i] / bright) - 1.0).abs() < 0.03, "{colour:?}");
+        }
     }
 
     #[test]

@@ -39,13 +39,21 @@ void main(uint3 id : SV_DispatchThreadID)
     bool spread = dot(matte, float3(0.2126, 0.7152, 0.0722)) > 0.5 * sent;
     if (depthGuide[traced] > 0 && sent > 0.02 && spread && bright > 0)
     {
-        float3 lit = c / max(back, 0.1 * sent);
-        float lightness = dot(lit, float3(0.2126, 0.7152, 0.0722));
         uint step = stepOf(bright / sent);
         InterlockedAdd(frame->meter[STEPS + step], weight);
-        float2 colour = lightness > 0 ? clamp(lit.rb / lightness, 0, 8) : 1;
-        InterlockedAdd(frame->meter[2 * STEPS + step], uint(colour.x * SHADES * weight + 0.5));
-        InterlockedAdd(frame->meter[3 * STEPS + step], uint(colour.y * SHADES * weight + 0.5));
+        // And its colour: of each of red, green and blue, all the light that came back over all that white light would
+        // have, summed before they are divided. (Divided at each pixel, what sends back little of one, as a yellow
+        // little blue, tells of it from that little and from the gloss beside it, which sends back all alike: the
+        // light would be taken as bluer than it is)
+        // (rounded up or down as a pixel's place has it, Jimenez's gradient noise: rounded alike, as all of a plain wall
+        // would be, what sends back little of one would be counted as a few shades too many or too few of it)
+        float scale = SHADES * weight * exp2(-middleOf(step));
+        float by = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
+        for (uint i = 0; i < 3; i++)
+        {
+            InterlockedAdd(frame->meter[(2 + i) * STEPS + step], uint(min(c[i] * scale, 8 * SHADES * weight) + by));
+            InterlockedAdd(frame->meter[(5 + i) * STEPS + step], uint(back[i] * SHADES * weight + by));
+        }
     }
 
     float shown = bright * frame->exposure;

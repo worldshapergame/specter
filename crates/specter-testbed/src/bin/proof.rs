@@ -2538,13 +2538,15 @@ fn screen_over(
     let shot = Shot { camera, width: WIDTH, height: HEIGHT, view: View::Color };
     let count = (WIDTH * HEIGHT) as usize;
     let (mut shown, mut light) = (vec![[0.0f32; 3]; count], vec![[0.0f32; 3]; count]);
+    // (the screen's codes back to its light, as the screen the renderer makes them for gives it)
+    let tables = Tables::new(&specter_core::display::Display::assumed(), Viewing::default());
     let from = frames / 4;
     let each = 1.0 / (frames - from) as f32;
     for frame in 0..frames {
         let picture = renderer.still(&shot, Game::default())?;
         if frame >= from {
             for (sum, pixel) in shown.iter_mut().zip(picture.chunks_exact(4)) {
-                *sum = std::array::from_fn(|i| sum[i] + linear(pixel[i]) * each);
+                *sum = std::array::from_fn(|i| sum[i] + tables.light(i, pixel[i]) as f32 * each);
             }
             for (sum, one) in light.iter_mut().zip(renderer.light()?.1) {
                 *sum = std::array::from_fn(|i| sum[i] + one[i] * each);
