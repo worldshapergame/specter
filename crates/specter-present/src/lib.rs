@@ -282,6 +282,32 @@ struct Pacing {
     auto: pace::Auto,
     /// When the game's frame began, after any wait.
     began: Option<Instant>,
+    /// The game's recent frames: when each was handed on, its number, and the card's idle time then.
+    recent: std::collections::VecDeque<(Instant, u64, u64)>,
+}
+
+/// How far back the card's time for each frame is followed.
+const RECENT: Duration = Duration::from_millis(500);
+
+/// The card's idle time so far, in microseconds, as DXVK counts it; `u64::MAX` while not told.
+static CARD_IDLE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// How long the card has had nothing to do since it began, in microseconds, as DXVK counts it for its GPU load: told
+/// once for each of the game's frames, so that what the game could make counts the card's time with its own.
+pub fn card_idle(microseconds: u64) {
+    CARD_IDLE.store(microseconds, Relaxed);
+}
+
+/// The card's busy time for each of the game's frames between two of them, each when it was handed on, its number and
+/// the card's idle microseconds then; `None` where the card's idle time is not known or no frame came between.
+fn card_time(first: (Instant, u64, u64), last: (Instant, u64, u64)) -> Option<f64> {
+    let frames = last.1.checked_sub(first.1).filter(|&frames| frames > 0)?;
+    if first.2 == u64::MAX || last.2 == u64::MAX {
+        return None;
+    }
+    let idle = last.2.checked_sub(first.2)? as f64 / 1e6;
+    let took = last.0.duration_since(first.0).as_secs_f64();
+    Some((took - idle).max(0.0) / frames as f64)
 }
 
 static PACING: Mutex<Option<Pacing>> = Mutex::new(None);
@@ -304,11 +330,24 @@ pub fn frame_done() {
         work: pace::Smooth::default(),
         auto: pace::Auto::default(),
         began: None,
+        recent: std::collections::VecDeque::new(),
     });
     let now = Instant::now();
+    // What the game could make uncapped: its own time for a frame (less the waits before it), or the card's where that
+    // is longer. (Reflex holds the game back until the card is ready for its frame: its own time alone would say it
+    // can make many times what the card can.)
+    pacing.recent.push_back((now, frame, CARD_IDLE.load(Relaxed)));
+    while pacing.recent.len() > 2 && now.duration_since(pacing.recent[0].0) > RECENT {
+        pacing.recent.pop_front();
+    }
     if let Some(began) = pacing.began {
         let work = pacing.work.add(now.duration_since(began).as_secs_f64(), 16.0);
-        RATE.store((1.0 / work.max(1e-4)).to_bits(), Relaxed);
+        let card = match (pacing.recent.front(), pacing.recent.back()) {
+            (Some(&first), Some(&last)) => card_time(first, last),
+            _ => None,
+        };
+        let frame_time = card.map_or(work, |card| card.max(work));
+        RATE.store((1.0 / frame_time.max(1e-4)).to_bits(), Relaxed);
     }
     let screen = refresh();
     let cap = choices.rate.unwrap_or(screen);
@@ -394,6 +433,24 @@ type Shared<T> = Arc<T>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cards_time_for_a_frame() {
+        let start = Instant::now();
+        let at =
+            |ms: u64, frame: u64, idle_us: u64| (start + Duration::from_millis(ms), frame, idle_us);
+        let near = |got: Option<f64>, want: f64| got.is_some_and(|got| (got - want).abs() < 1e-9);
+        // Busy all along: 10 frames in 125 ms take 12.5 ms each
+        assert!(near(card_time(at(0, 100, 5_000), at(125, 110, 5_000)), 0.0125));
+        // Idle half the time
+        assert!(near(card_time(at(0, 0, 0), at(100, 10, 50_000)), 0.005));
+        // Not told, no frame between, or the count gone back: nothing known
+        assert_eq!(card_time(at(0, 0, u64::MAX), at(100, 10, u64::MAX)), None);
+        assert_eq!(card_time(at(0, 4, 0), at(100, 4, 0)), None);
+        assert_eq!(card_time(at(0, 0, 9_000), at(100, 10, 1_000)), None);
+        // Idler than the time passed (counts from different clocks): no time, not less than none
+        assert_eq!(card_time(at(0, 0, 0), at(100, 10, 200_000)), Some(0.0));
+    }
 
     #[test]
     fn choices_as_the_menu_writes_them() {

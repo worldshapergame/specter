@@ -1105,6 +1105,9 @@ impl Live {
             type Idle = unsafe extern "system" fn(*mut c_void) -> u64;
             let idle = dxvk::function("specter_gpu_idle\0")
                 .map(|idle| std::mem::transmute::<*const c_void, Idle>(idle)(device.0));
+            if let Some(idle) = idle {
+                specter_present::card_idle(idle);
+            }
             let input = specter_present::frame_input();
             let target = (width, height);
             let job = Job { shared, shot, target, haul, lamps, flickers, idle, input };

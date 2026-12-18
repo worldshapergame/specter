@@ -1865,19 +1865,30 @@ impl Shower {
             let apart = frame.arrived.duration_since(last).as_secs_f64();
             self.interval = self.apart.add(apart, 8.0);
         }
+        let presenter = self.presenter.clone();
+        // The frame is done on the card before its number is read and the mouse is: as late as can be. The game hands
+        // its next frame in while the card still works on it, so the frames held from the one before are shown as they
+        // fall due meanwhile, or none would ever be where the card sets the pace.
+        let semaphores = [presenter.made];
+        let values = [frame.made];
+        let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        let until = Instant::now() + Duration::from_secs(1);
+        let done = loop {
+            let due = self.next_made_at().map(|due| due.min(until)).unwrap_or(until);
+            let left = due.saturating_duration_since(Instant::now()).as_nanos() as u64;
+            // SAFETY: the semaphore is the presenter's.
+            match unsafe { presenter.device.wait_semaphores(&wait, left) } {
+                Ok(()) => break true,
+                Err(vk::Result::TIMEOUT) if due < until => self.make_between(),
+                Err(_) => break false,
+            }
+        };
         // The game's frame before, where the frames made before it are not all shown yet: it is shown now, they go
         let mut earlier = self.held.take();
         if let Some(held) = earlier.take_if(|held| matches!(held.way, Way::Before(_))) {
             self.present(&held.frame, held.number, 0.0, None, Source::Game);
             held.frame.chain.give_back(held.frame.index);
         }
-        let presenter = self.presenter.clone();
-        // The frame is done on the card before its number is read and the mouse is: as late as can be
-        let semaphores = [presenter.made];
-        let values = [frame.made];
-        let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-        // SAFETY: the semaphore is the presenter's.
-        let done = unsafe { presenter.device.wait_semaphores(&wait, 1_000_000_000) }.is_ok();
         let place = 4 + 4 * (frame.made as usize % MARKS) as u64;
         let number = if done { presenter.tags.read_u32(place) } else { 0 };
         // Who makes frames between: DLSS where it is wanted and there, else FSR (where DLSS is not, by itself), else
