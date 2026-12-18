@@ -1,7 +1,6 @@
 //! NVIDIA's DLSS Ray Reconstruction: makes a full picture without noise from a traced one that is smaller and noisy.
 
 use ash::vk;
-use std::path::PathBuf;
 
 /// Which of NVIDIA's networks does it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,12 +69,6 @@ pub struct Inputs {
     pub milliseconds: f32,
 }
 
-/// Where NVIDIA's library may be: next to Specter's own, or where `SPECTER_DLSS` says.
-fn folders() -> Vec<PathBuf> {
-    let own = specter_core::home::dir().to_path_buf();
-    std::env::var_os("SPECTER_DLSS").map(PathBuf::from).into_iter().chain([own]).collect()
-}
-
 #[cfg(not(ngx))]
 mod inner {
     use super::*;
@@ -84,9 +77,8 @@ mod inner {
     pub enum Feature {}
 
     impl Session {
-        pub fn start(_: &Card) -> Result<Self, String> {
-            let _ = folders();
-            Err("this build of Specter has no Ray Reconstruction".into())
+        pub fn start(card: &Card) -> Result<Self, String> {
+            Err(crate::ngx::there(card).err().unwrap_or_default())
         }
 
         /// # Safety
@@ -108,54 +100,13 @@ mod inner {
 #[cfg(ngx)]
 mod inner {
     use super::*;
-    use specter_core::say;
-    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use crate::ngx::{self, Started, check};
+    use std::ffi::c_void;
+    use std::sync::Arc;
 
-    type Log = unsafe extern "C" fn(*const c_char, c_int, c_int);
-
-    // src/ngx.cpp
-    unsafe extern "C" {
-        fn specter_ngx_start(
-            instance: vk::Instance,
-            physical: vk::PhysicalDevice,
-            device: vk::Device,
-            get_instance: vk::PFN_vkGetInstanceProcAddr,
-            get_device: vk::PFN_vkGetDeviceProcAddr,
-            folders: *const *const c_char,
-            count: u32,
-            data: *const c_char,
-            log: Option<Log>,
-            there: *mut u32,
-        ) -> u32;
-        fn specter_ngx_stop(device: vk::Device);
-        fn specter_ngx_make(
-            device: vk::Device,
-            commands: vk::CommandBuffer,
-            sizes: *const Sizes,
-            out: *mut *mut c_void,
-        ) -> u32;
-        fn specter_ngx_run(
-            commands: vk::CommandBuffer,
-            feature: *mut c_void,
-            inputs: *const Inputs,
-        ) -> u32;
-        fn specter_ngx_free(feature: *mut c_void);
-    }
-
-    unsafe extern "C" fn log(text: *const c_char, _: c_int, _: c_int) {
-        if !text.is_null() {
-            // SAFETY: NGX gives a C string.
-            say!("NGX: {}", unsafe { CStr::from_ptr(text) }.to_string_lossy().trim_end());
-        }
-    }
-
-    fn check(result: u32) -> Result<(), String> {
-        if result & 0xfff0_0000 == 0xbad0_0000 { Err(format!("{result:#010x}")) } else { Ok(()) }
-    }
-
-    /// NGX, started on one device.
+    /// NGX, started on one device, with Ray Reconstruction there.
     pub struct Session {
-        device: vk::Device,
+        started: Arc<Started>,
     }
 
     impl Session {
@@ -163,36 +114,10 @@ mod inner {
         ///
         /// The device was made with the extensions NGX wants, and outlives this.
         pub fn start(card: &Card) -> Result<Self, String> {
-            let text = |path: PathBuf| {
-                CString::new(path.to_string_lossy().into_owned()).map_err(|error| error.to_string())
-            };
-            let folders = folders().into_iter().map(text).collect::<Result<Vec<_>, _>>()?;
-            let folders: Vec<_> = folders.iter().map(|folder| folder.as_ptr()).collect();
-            let data = std::env::temp_dir().join("specter");
-            let _ = std::fs::create_dir_all(&data);
-            let data = text(data)?;
-            let told = std::env::var_os("SPECTER_NGX_LOG").map(|_| log as Log);
-            let mut there = 0;
-            // SAFETY: the handles are live by the caller's word, and the strings live through the call.
-            let result = unsafe {
-                specter_ngx_start(
-                    card.instance,
-                    card.physical,
-                    card.device,
-                    card.get_instance,
-                    card.get_device,
-                    folders.as_ptr(),
-                    folders.len() as u32,
-                    data.as_ptr(),
-                    told,
-                    &mut there,
-                )
-            };
-            check(result).map_err(|error| format!("NGX does not start: {error}"))?;
-            let session = Session { device: card.device };
-            match there {
-                0 => Err("the card, its driver or nvngx_dlssd is not there for it".into()),
-                _ => Ok(session),
+            let started = ngx::start(card)?;
+            match started.reconstruction {
+                false => Err("the card, its driver or nvngx_dlssd is not there for it".into()),
+                true => Ok(Session { started }),
             }
         }
 
@@ -207,24 +132,21 @@ mod inner {
         ) -> Result<Feature, String> {
             let mut made = std::ptr::null_mut();
             // SAFETY: the session is live, and the rest is as the caller says.
-            check(unsafe { specter_ngx_make(self.device, commands, sizes, &mut made) })?;
-            Ok(Feature { made })
-        }
-    }
-
-    impl Drop for Session {
-        fn drop(&mut self) {
-            // SAFETY: the device outlives this, and whoever keeps features lets go of them first.
-            unsafe { specter_ngx_stop(self.device) };
+            check(unsafe {
+                ngx::specter_ngx_make(self.started.device, commands, sizes, &mut made)
+            })?;
+            Ok(Feature { made, _started: self.started.clone() })
         }
     }
 
     /// It, ready for one pair of sizes. The card must be done with everything recorded with it before it goes.
     pub struct Feature {
         made: *mut c_void,
+        // (NGX stays while this does)
+        _started: Arc<Started>,
     }
 
-    // SAFETY: NGX asks for one caller at a time, which `&mut` sees to, and not for one thread.
+    // SAFETY: NGX asks for one caller at a time, which src/ngx.cpp's lock sees to, and not for one thread.
     unsafe impl Send for Feature {}
 
     impl Feature {
@@ -238,14 +160,14 @@ mod inner {
             inputs: &Inputs,
         ) -> Result<(), String> {
             // SAFETY: the feature is live, and the rest is as the caller says.
-            check(unsafe { specter_ngx_run(commands, self.made, inputs) })
+            check(unsafe { ngx::specter_ngx_run(commands, self.made, inputs) })
         }
     }
 
     impl Drop for Feature {
         fn drop(&mut self) {
             // SAFETY: the card is done with it, by this type's word.
-            unsafe { specter_ngx_free(self.made) };
+            unsafe { ngx::specter_ngx_free(self.made) };
         }
     }
 }

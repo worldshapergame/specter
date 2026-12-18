@@ -35,6 +35,7 @@ struct Extra {
     present_id: vk::PhysicalDevicePresentIdFeaturesKHR<'static>,
     present_wait: vk::PhysicalDevicePresentWaitFeaturesKHR<'static>,
     anti_lag: AntiLagFeatures,
+    optical_flow: vk::PhysicalDeviceOpticalFlowFeaturesNV<'static>,
 }
 
 /// What the presenter is given of the device made: the game's family, a queue of its own, and what it can use.
@@ -182,6 +183,9 @@ pub unsafe fn create(
             if has(ANTI_LAG) {
                 link(&mut ask, &mut extra.anti_lag);
             }
+            if has(nv::optical_flow::NAME) {
+                link(&mut ask, &mut extra.optical_flow);
+            }
             query.p_next = ask.cast::<c_void>();
             instance.get_physical_device_features2(physical, &mut query);
         }
@@ -194,6 +198,9 @@ pub unsafe fn create(
             say!("this card or driver has no ray tracing; the game runs without Specter's light");
             return (real(physical, info, allocator, out), Abilities::default(), None);
         }
+        // (`SPECTER_TEST_PLAIN_CARD=1`: Specter uses none of the card maker's own parts, NVIDIA's NGX and Reflex or AMD's
+        // Anti-Lag 2, as on a card that has none; for trying here the ways other cards and Linux take)
+        let plain = std::env::var("SPECTER_TEST_PLAIN_CARD").is_ok_and(|value| value == "1");
         let abilities = Abilities {
             ray_query,
             ray_pipeline: extra.pipeline.ray_tracing_pipeline == vk::TRUE,
@@ -201,7 +208,8 @@ pub unsafe fn create(
             micromap: extra.micromap.micromap == vk::TRUE,
             reorder: extra.pipeline.ray_tracing_pipeline == vk::TRUE
                 && extra.reorder.ray_tracing_invocation_reorder == vk::TRUE,
-            ngx: has(nvx::binary_import::NAME)
+            ngx: !plain
+                && has(nvx::binary_import::NAME)
                 && has(nvx::image_view_handle::NAME)
                 && has(khr::push_descriptor::NAME),
             cooperative_matrix: extra.matrix.cooperative_matrix == vk::TRUE,
@@ -275,8 +283,8 @@ pub unsafe fn create(
             have.present_wait = have.present_id
                 && has(khr::present_wait::NAME)
                 && extra.present_wait.present_wait == vk::TRUE;
-            have.low_latency = have.present_id && has(nv::low_latency2::NAME);
-            have.anti_lag = has(ANTI_LAG) && extra.anti_lag.anti_lag == vk::TRUE;
+            have.low_latency = !plain && have.present_id && has(nv::low_latency2::NAME);
+            have.anti_lag = !plain && has(ANTI_LAG) && extra.anti_lag.anti_lag == vk::TRUE;
         }
         if have.present_id {
             add(khr::present_id::NAME);
@@ -295,6 +303,28 @@ pub unsafe fn create(
             add(ANTI_LAG);
             on.anti_lag.anti_lag = vk::TRUE;
             link(&mut head, &mut on.anti_lag);
+        }
+        // For NVIDIA's Frame Generation, what NGX says it wants of the device, where the card has it
+        if presents && abilities.ngx {
+            let mut added = Vec::new();
+            for name in specter_vendor::generation::device_extensions(instance.handle(), physical) {
+                if !has(&name) {
+                    continue;
+                }
+                if name.as_c_str() == nv::optical_flow::NAME {
+                    if extra.optical_flow.optical_flow != vk::TRUE {
+                        continue;
+                    }
+                    on.optical_flow.optical_flow = vk::TRUE;
+                    link(&mut head, &mut on.optical_flow);
+                }
+                added.push(name.to_string_lossy().into_owned());
+                // (kept for the device's life: devices are made a few times a game at most)
+                add(Box::leak(name.into_boxed_c_str()));
+            }
+            if !added.is_empty() {
+                say!("for DLSS Frame Generation the device also has {}", added.join(", "));
+            }
         }
         let families = instance.get_physical_device_queue_family_properties(physical);
         let mut queues: Vec<vk::DeviceQueueCreateInfo> = match asked.queue_create_info_count {

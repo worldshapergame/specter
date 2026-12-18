@@ -1,19 +1,34 @@
-//! NVIDIA's part is built in only where `SPECTER_DLSS_SDK` names a copy of the DLSS SDK (github.com/NVIDIA/DLSS). None of
-//! its files are in this repository.
+//! NVIDIA's part is built in only where `SPECTER_DLSS_SDK` names a copy of the DLSS SDK (github.com/NVIDIA/DLSS), and
+//! AMD's only where `SPECTER_FSR_SDK` names a copy of the FidelityFX SDK (github.com/GPUOpen-LibrariesAndSDKs/
+//! FidelityFX-SDK, MIT; only its headers are used here: its libraries are loaded when Specter runs). None of their
+//! files are in this repository.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SPECTER_DLSS_SDK");
+    println!("cargo:rerun-if-env-changed=SPECTER_FSR_SDK");
     println!("cargo:rerun-if-changed=src/ngx.cpp");
-    let Some(sdk) = std::env::var_os("SPECTER_DLSS_SDK").filter(|sdk| !sdk.is_empty()) else {
-        return;
-    };
-    let sdk = PathBuf::from(sdk);
+    println!("cargo:rerun-if-changed=src/fsr.cpp");
     // (where cargo runs this, read now: `env!` would keep where this program was built, and cargo runs the same one for
     // every checkout of the workspace that shares a target folder)
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let vulkan = here.join("../../third_party/dxvk/include/vulkan/include");
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    if let Some(sdk) = sdk("SPECTER_DLSS_SDK") {
+        nvidia(&sdk, &vulkan, windows);
+    }
+    // (AMD's library for Vulkan is made for Windows; under Linux it runs inside Proton, with Specter)
+    if let Some(sdk) = sdk("SPECTER_FSR_SDK").filter(|_| windows) {
+        amd(&sdk, &vulkan);
+    }
+}
+
+fn sdk(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|sdk| !sdk.is_empty()).map(PathBuf::from)
+}
+
+fn nvidia(sdk: &Path, vulkan: &Path, windows: bool) {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
@@ -23,7 +38,6 @@ fn main() {
         .flag_if_supported("/EHsc")
         .warnings(false)
         .compile("specter_ngx");
-    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
     let (folder, library) = match windows {
         // (the one for programs that share the C library, as Rust's do)
         true => ("lib/Windows_x86_64/x64", "nvsdk_ngx_d"),
@@ -37,4 +51,19 @@ fn main() {
         }
     }
     println!("cargo:rustc-cfg=ngx");
+}
+
+fn amd(sdk: &Path, vulkan: &Path) {
+    let kit = sdk.join("Kits/FidelityFX");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .file("src/fsr.cpp")
+        .include(vulkan)
+        .include(kit.join("api/include"))
+        .include(kit.join("framegeneration/include"))
+        .flag_if_supported("/EHsc")
+        .warnings(false)
+        .compile("specter_fsr");
+    println!("cargo:rustc-cfg=fsr");
 }

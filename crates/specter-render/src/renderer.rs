@@ -219,6 +219,7 @@ pub struct Target {
 pub struct Keep {
     pub picture: vk::Image,
     pub motion: vk::Image,
+    pub depth: vk::Image,
     pub tags: vk::Buffer,
     pub tag: u32,
 }
@@ -1439,7 +1440,7 @@ impl Renderer {
                 copy_over(device, commands, (picture.raw, shown[0], shown[1]), target);
                 gpu::full_barrier(device, commands);
             }
-            // The picture without what the game draws over it, and how things moved, for the presenter
+            // The picture without what the game draws over it, how things moved and how far they are, for the presenter
             if let Some(keep) = keep.and_then(|keep| keep(shown, traced)) {
                 let general = vk::ImageLayout::GENERAL;
                 let whole = |[width, height]: [u32; 2]| {
@@ -1448,7 +1449,7 @@ impl Renderer {
                         .dst_subresource(LAYERS)
                         .extent(vk::Extent3D { width, height, depth: 1 })]
                 };
-                let motion = images.images[5].raw;
+                let (motion, depth) = (images.images[5].raw, images.images[4].raw);
                 device.cmd_copy_image(
                     commands,
                     picture.raw,
@@ -1457,14 +1458,9 @@ impl Renderer {
                     general,
                     &whole(shown),
                 );
-                device.cmd_copy_image(
-                    commands,
-                    motion,
-                    general,
-                    keep.motion,
-                    general,
-                    &whole(traced),
-                );
+                for (from, to) in [(motion, keep.motion), (depth, keep.depth)] {
+                    device.cmd_copy_image(commands, from, general, to, general, &whole(traced));
+                }
                 gpu::full_barrier(device, commands);
                 device.cmd_fill_buffer(commands, keep.tags, 0, 4, keep.tag);
             }

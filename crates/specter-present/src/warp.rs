@@ -211,6 +211,7 @@ impl Mapped {
 pub(crate) struct Kept {
     pub picture: Img,
     pub motion: Img,
+    pub depth: Img,
     pub shown: [u32; 2],
     pub traced: [u32; 2],
     /// The number the renderer writes once it has filled them; nought until it is handed out.
@@ -264,6 +265,7 @@ pub(crate) const ENCODE: u32 = 2;
 pub(crate) const MOTION: u32 = 4;
 pub(crate) const SCENE: u32 = 8;
 pub(crate) const MOUSE: u32 = 16;
+pub(crate) const MADE: u32 = 32;
 
 /// Where each slot's parameters lie in the buffer: as far apart as any card asks of a buffer's offset.
 const STRIDE: u64 = 256;
@@ -295,8 +297,9 @@ pub(crate) struct Warper {
 
 /// What one warp reads and where it goes.
 pub(crate) struct Inputs {
-    /// The frame as the game made it,
+    /// The frame as the game made it, or as it was made between the game's (then `real` is the game's own),
     pub frame: (vk::Image, vk::ImageView),
+    pub real: (vk::Image, vk::ImageView),
     /// Specter's own picture in it, and its motion,
     pub scene: vk::ImageView,
     pub motion: vk::ImageView,
@@ -328,6 +331,7 @@ impl Warper {
                 binding(3, vk::DescriptorType::STORAGE_IMAGE),
                 binding(4, vk::DescriptorType::SAMPLER),
                 binding(5, vk::DescriptorType::STORAGE_BUFFER),
+                binding(6, vk::DescriptorType::SAMPLED_IMAGE),
             ];
             let set_layout = device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -359,7 +363,7 @@ impl Warper {
                 vk::DescriptorPoolSize::default().ty(kind).descriptor_count(count * slots as u32)
             };
             let sizes = [
-                size(vk::DescriptorType::SAMPLED_IMAGE, 3),
+                size(vk::DescriptorType::SAMPLED_IMAGE, 4),
                 size(vk::DescriptorType::STORAGE_IMAGE, 1),
                 size(vk::DescriptorType::SAMPLER, 1),
                 size(vk::DescriptorType::STORAGE_BUFFER, 1),
@@ -415,6 +419,7 @@ impl Warper {
         inputs: Inputs,
     ) -> Result<(), vk::Result> {
         let (frame, frame_view) = inputs.frame;
+        let (real, real_view) = inputs.real;
         let (target, extent) = inputs.target;
         // SAFETY: by the caller's word; the slot's output and set are used by this slot's work only.
         unsafe {
@@ -435,6 +440,7 @@ impl Warper {
                     .image_layout(vk::ImageLayout::GENERAL)]
             };
             let frame_info = image_info(frame_view);
+            let real_info = image_info(real_view);
             let scene_info = image_info(inputs.scene);
             let motion_info = image_info(inputs.motion);
             let output_info = image_info(output.view);
@@ -454,6 +460,7 @@ impl Warper {
                 write(3, vk::DescriptorType::STORAGE_IMAGE).image_info(&output_info),
                 write(4, vk::DescriptorType::SAMPLER).image_info(&sampler_info),
                 write(5, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer_info),
+                write(6, vk::DescriptorType::SAMPLED_IMAGE).image_info(&real_info),
             ];
             device.update_descriptor_sets(&writes, &[]);
 
@@ -475,10 +482,13 @@ impl Warper {
                 (vk::AccessFlags::SHADER_READ, vk::AccessFlags::SHADER_WRITE);
             let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
             let transfer = vk::PipelineStageFlags::TRANSFER;
-            let before = [
+            let mut before = vec![
                 barrier(frame, present, general, none, read),
                 barrier(output.image, vk::ImageLayout::UNDEFINED, general, none, write_access),
             ];
+            if real != frame {
+                before.push(barrier(real, present, general, none, read));
+            }
             device.cmd_pipeline_barrier(
                 commands,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -498,7 +508,7 @@ impl Warper {
                 &[],
             );
             device.cmd_dispatch(commands, extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
-            let after = [
+            let mut after = vec![
                 barrier(frame, general, present, read, none),
                 barrier(
                     output.image,
@@ -515,6 +525,9 @@ impl Warper {
                     vk::AccessFlags::TRANSFER_WRITE,
                 ),
             ];
+            if real != frame {
+                after.push(barrier(real, general, present, read, none));
+            }
             device.cmd_pipeline_barrier(
                 commands,
                 compute,

@@ -181,6 +181,7 @@ unsafe extern "system" fn create_device(
                     game_family: presenting.game_family,
                     queue: presenting.queue,
                     have: presenting.have,
+                    ngx: abilities.ngx,
                 });
             }
             *known = Some(GameDevice { loader, instance, physical, device, abilities });

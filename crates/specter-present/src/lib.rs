@@ -8,6 +8,7 @@
 
 mod chain;
 pub mod follow;
+mod generate;
 mod latency;
 mod mouse;
 pub mod pace;
@@ -37,6 +38,8 @@ pub struct Made {
     /// The queue made for the presenter alone: its family and its place in it.
     pub queue: Option<(u32, u32)>,
     pub have: Have,
+    /// The device has what NVIDIA's NGX needs (for DLSS Frame Generation).
+    pub ngx: bool,
 }
 
 /// What the device was made able to do for presenting.
@@ -211,17 +214,19 @@ pub fn refresh() -> f64 {
     known.rate
 }
 
-/// Images for Specter's renderer to leave a frame's picture and motion in, for the late warp and the frames made
-/// between: both in the general layout. Its last command writes `tag`, four bytes, at the start of `tags`.
+/// Images for Specter's renderer to leave a frame's picture, motion and depth in, for the late warp and the frames made
+/// between: all in the general layout. Its last command writes `tag`, four bytes, at the start of `tags`.
 #[derive(Clone, Copy, Debug)]
 pub struct Keep {
     pub picture: vk::Image,
     pub motion: vk::Image,
+    pub depth: vk::Image,
     pub tags: vk::Buffer,
     pub tag: u32,
 }
 
-/// Images to keep this frame's picture (`shown` large, R8G8B8A8_UNORM) and motion (`traced` large, R16G16_SFLOAT) in,
+/// Images to keep this frame's picture (`shown` large, R8G8B8A8_UNORM), motion and depth (`traced` large,
+/// R16G16_SFLOAT and R32_SFLOAT) in,
 /// for a frame seen by `camera` from input read as `input` says ([`frame_input`]); `None` where the presenter does
 /// not run or has none free in time. Called on the thread that records the frame's commands.
 pub fn keep(

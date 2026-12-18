@@ -194,6 +194,7 @@ unsafe extern "system" fn record(
                 Some(specter_render::Keep {
                     picture: keep.picture,
                     motion: keep.motion,
+                    depth: keep.depth,
                     tags: keep.tags,
                     tag: keep.tag,
                 })

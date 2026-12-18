@@ -8,13 +8,15 @@
 //! make, a device it was not started on) goes to the driver as it came.
 
 use crate::follow::{self, Anchor, Fit, Follow};
+use crate::generate::{Kind, Maker, Newest};
 use crate::latency::{AntiLag, Stage};
-use crate::warp::{self, Inputs, Kept, Look, MARKS, Mapped, Params, RING, Warper};
-use crate::{Choices, Keep, Made, Shared, bytes, mouse, pace};
+use crate::warp::{self, Img, Inputs, Kept, Look, MARKS, Mapped, Params, RING, Warper};
+use crate::{By, Choices, Generate, Keep, Made, Shared, bytes, mouse, pace};
 use ash::vk::Handle;
 use ash::{khr, nv, vk};
 use specter_core::say;
 use specter_core::scene::Camera;
+use specter_vendor::reconstruction::Card;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -351,6 +353,11 @@ pub(crate) struct Presenter {
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Something went wrong that cannot be put right: stand-ins are made no more, DXVK presents as before.
     broken: AtomicBool,
+    /// The device, for the card makers' Frame Generation; and whether it has what NVIDIA's NGX needs.
+    vendor: Card,
+    ngx: bool,
+    /// Who makes the frames between, and why not another, for the menu.
+    making: Mutex<String>,
 }
 
 /// The renderer's pictures, kept for the warp.
@@ -367,6 +374,8 @@ struct Ring {
 struct Taken {
     picture: vk::ImageView,
     motion: vk::ImageView,
+    /// The images themselves, with their views: picture, motion, depth.
+    images: [(vk::Image, vk::ImageView); 3],
     shown: [u32; 2],
     traced: [u32; 2],
     camera: Camera,
@@ -477,7 +486,17 @@ impl Presenter {
             }
             let anti_lag =
                 if have.anti_lag { AntiLag::load(&instance, device.handle()) } else { None };
+            let vendor = Card {
+                instance: instance.handle(),
+                physical: made.physical,
+                device: device.handle(),
+                get_instance: made.loader,
+                get_device: instance.fp_v1_0().get_device_proc_addr,
+            };
             Ok(Presenter {
+                vendor,
+                ngx: made.ngx,
+                making: Mutex::new(String::new()),
                 swapchain: khr::swapchain::Device::new(&instance, &device),
                 surface: khr::surface::Instance::new(&entry, &instance),
                 present_wait: (have.present_wait && have.present_id)
@@ -835,6 +854,7 @@ impl Presenter {
             for kept in lock(&self.ring).kept.iter_mut().filter_map(Option::take) {
                 kept.picture.free(&self.device);
                 kept.motion.free(&self.device);
+                kept.depth.free(&self.device);
             }
         }
     }
@@ -877,42 +897,45 @@ impl Presenter {
                 if let Some(old) = ring.kept[at].take() {
                     old.picture.free(&self.device);
                     old.motion.free(&self.device);
+                    old.depth.free(&self.device);
                 }
-                let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+                // (read by the warp, and by NVIDIA's and AMD's frame generation, which may read them as storage)
+                let usage = vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::STORAGE;
                 let extent = |[width, height]: [u32; 2]| vk::Extent2D { width, height };
-                let picture = warp::image(
-                    &self.device,
-                    &self.memory,
-                    &self.sharing,
+                let wanted = [
                     (extent(shown), vk::Format::R8G8B8A8_UNORM),
-                    usage,
-                )?;
-                let motion = warp::image(
-                    &self.device,
-                    &self.memory,
-                    &self.sharing,
                     (extent(traced), vk::Format::R16G16_SFLOAT),
-                    usage,
-                );
-                let motion = match motion {
-                    Ok(motion) => motion,
-                    Err(error) => {
-                        picture.free(&self.device);
-                        return Err(error);
+                    (extent(traced), vk::Format::R32_SFLOAT),
+                ];
+                let mut made = Vec::new();
+                for size in wanted {
+                    match warp::image(&self.device, &self.memory, &self.sharing, size, usage) {
+                        Ok(image) => made.push(image),
+                        Err(error) => {
+                            for image in made {
+                                image.free(&self.device);
+                            }
+                            return Err(error);
+                        }
                     }
-                };
-                // (both in the general layout from now on: the renderer copies into them so, the warp reads them so)
-                let images = [picture.image, motion.image];
+                }
+                let images: Vec<vk::Image> = made.iter().map(|made| made.image).collect();
+                // (all in the general layout from now on: the renderer copies into them so, the warp reads them so)
                 let general = self.once(|device, commands| {
-                    let barriers = images.map(|image| {
-                        vk::ImageMemoryBarrier::default()
-                            .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(image)
-                            .subresource_range(COLOR)
-                    });
+                    let barriers: Vec<_> = images
+                        .iter()
+                        .map(|&image| {
+                            vk::ImageMemoryBarrier::default()
+                                .old_layout(vk::ImageLayout::UNDEFINED)
+                                .new_layout(vk::ImageLayout::GENERAL)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .image(image)
+                                .subresource_range(COLOR)
+                        })
+                        .collect();
                     device.cmd_pipeline_barrier(
                         commands,
                         vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -924,13 +947,17 @@ impl Presenter {
                     );
                 });
                 if let Err(error) = general {
-                    picture.free(&self.device);
-                    motion.free(&self.device);
+                    for image in made {
+                        image.free(&self.device);
+                    }
                     return Err(error);
                 }
+                let [picture, motion, depth]: [Img; 3] =
+                    made.try_into().unwrap_or_else(|_| unreachable!());
                 ring.kept[at] = Some(Kept {
                     picture,
                     motion,
+                    depth,
                     shown,
                     traced,
                     number: 0,
@@ -958,6 +985,7 @@ impl Presenter {
         Ok(Some(Keep {
             picture: kept.picture.image,
             motion: kept.motion.image,
+            depth: kept.depth.image,
             tags: self.tags.buffer,
             tag: number,
         }))
@@ -987,6 +1015,7 @@ impl Presenter {
         let taken = Taken {
             picture: kept.picture.view,
             motion: kept.motion.view,
+            images: [&kept.picture, &kept.motion, &kept.depth].map(|made| (made.image, made.view)),
             shown: kept.shown,
             traced: kept.traced,
             camera: kept.camera,
@@ -1414,15 +1443,52 @@ struct Slot {
     used: bool,
 }
 
-/// A frame of the game's that frames are made after, until the next one comes.
+/// A frame of the game's that frames are made after (Specter's own way) or before (DLSS's), until all are shown.
 struct Held {
     frame: Frame,
     /// The number of the renderer's picture of it.
     number: u32,
-    /// How many have been made after it, of how many.
+    /// How many have been shown of those made, of how many.
     made: u32,
     count: u32,
+    /// When the first of them, or the game's frame, was shown.
     shown_at: Instant,
+    way: Way,
+}
+
+/// How the frames between are made.
+enum Way {
+    /// By the warp, after the game's frame was shown, carrying it on along its motion.
+    Own,
+    /// By DLSS or FSR, into these images, before the game's frame, which is shown last.
+    Before(Vec<(vk::Image, vk::ImageView)>),
+}
+
+/// Which image a frame is shown from.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The game's own frame.
+    Game,
+    /// One made between the game's frame before and this one, and how far it is from that one to this (0 to 1).
+    Made((vk::Image, vk::ImageView), f32),
+}
+
+/// The camera part of the way from one to another.
+fn camera_between(from: &Camera, to: &Camera, part: f32) -> Camera {
+    let mix = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * part);
+    let unit = |v: [f32; 3]| {
+        let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+        v.map(|x| x / length)
+    };
+    Camera {
+        position: mix(from.position, to.position),
+        forward: unit(mix(from.forward, to.forward)),
+        right: unit(mix(from.right, to.right)),
+        up: unit(mix(from.up, to.up)),
+        tangent: std::array::from_fn(|k| {
+            from.tangent[k] + (to.tangent[k] - from.tangent[k]) * part
+        }),
+    }
 }
 
 /// The present thread.
@@ -1434,6 +1500,8 @@ struct Shower {
     /// The last present id given, and the swapchain it was given on.
     presented: Option<(vk::SwapchainKHR, u64)>,
     warper: Option<Warper>,
+    dlss: Maker,
+    fsr: Maker,
     held: Option<Held>,
     /// When the game's last frame came, and how far apart they come.
     arrived: Option<Instant>,
@@ -1526,6 +1594,8 @@ impl Shower {
             turn: 0,
             presented: None,
             warper,
+            dlss: Maker::new(Kind::Dlss),
+            fsr: Maker::new(Kind::Fsr),
             held: None,
             arrived: None,
             apart: pace::Smooth::default(),
@@ -1746,13 +1816,21 @@ impl Shower {
         }
     }
 
-    /// When the next frame is to be made between, if one is.
+    /// When the next of the frames held is to be shown, if one is.
     fn next_made_at(&self) -> Option<Instant> {
         let held = self.held.as_ref()?;
-        (held.made < held.count && self.interval > 0.0).then(|| {
-            let part = f64::from(held.made + 1) / f64::from(held.count + 1);
-            held.shown_at + Duration::from_secs_f64(self.interval * part)
-        })
+        if self.interval <= 0.0 {
+            return None;
+        }
+        let steps = f64::from(held.count + 1);
+        let at = |step: u32| {
+            held.shown_at + Duration::from_secs_f64(self.interval * f64::from(step) / steps)
+        };
+        match held.way {
+            Way::Own => (held.made < held.count).then(|| at(held.made + 1)),
+            // (those made first, then the game's own: the next is that many steps on)
+            Way::Before(_) => Some(at(held.made)),
+        }
     }
 
     fn show(&mut self, frame: Frame) {
@@ -1760,7 +1838,12 @@ impl Shower {
             let apart = frame.arrived.duration_since(last).as_secs_f64();
             self.interval = self.apart.add(apart, 8.0);
         }
-        let earlier = self.held.take();
+        // The game's frame before, where the frames made before it are not all shown yet: it is shown now, they go
+        let mut earlier = self.held.take();
+        if let Some(held) = earlier.take_if(|held| matches!(held.way, Way::Before(_))) {
+            self.present(&held.frame, held.number, 0.0, None, Source::Game);
+            held.frame.chain.give_back(held.frame.index);
+        }
         let presenter = self.presenter.clone();
         // The frame is done on the card before its number is read and the mouse is: as late as can be
         let semaphores = [presenter.made];
@@ -1770,37 +1853,229 @@ impl Shower {
         let done = unsafe { presenter.device.wait_semaphores(&wait, 1_000_000_000) }.is_ok();
         let place = 4 + 4 * (frame.made as usize % MARKS) as u64;
         let number = if done { presenter.tags.read_u32(place) } else { 0 };
-        let shown = self.present(&frame, number, 0.0, None);
+        // Who makes frames between: DLSS where it is wanted and there, else FSR (where DLSS is not, by itself), else
+        // Specter's own way where its picture is there and the screen's format is one the kernel writes
+        let choices = Choices::now();
+        let generating = choices.generate != Generate::Fixed(0);
+        let wants_dlss = generating && matches!(choices.by, By::Auto | By::Dlss);
+        if wants_dlss {
+            self.dlss.want(presenter.ngx.then_some(presenter.vendor));
+        }
+        let wants_fsr = generating
+            && match choices.by {
+                By::Fsr => true,
+                By::Auto => self.dlss.why_not().is_some() || !presenter.ngx,
+                By::Dlss | By::Specter => false,
+            };
+        if wants_fsr {
+            self.fsr.want(Some(presenter.vendor));
+        }
+        let fits = Maker::fits(frame.chain.format);
+        let can = |maker: &mut Maker, wanted| {
+            if wanted && fits && number != 0 { maker.ready() } else { 0 }
+        };
+        let (dlss, fsr) = (can(&mut self.dlss, wants_dlss), can(&mut self.fsr, wants_fsr));
+        let by = match (dlss, fsr) {
+            (1.., _) => Some((Kind::Dlss, dlss)),
+            (0, 1..) => Some((Kind::Fsr, fsr)),
+            _ => None,
+        };
+        let own = self.warper.is_some()
+            && warp::screen_bytes(frame.chain.format).is_some()
+            && number != 0;
+        crate::can_make(match (by, own) {
+            (Some((_, most)), _) => most,
+            (None, true) => OWN_MOST,
+            (None, false) => 0,
+        });
+        self.tell_making(&choices, by.map(|(kind, _)| kind), own, fits);
+        let count = crate::between();
+        if let Some((kind, _)) = by
+            && count > 0
+            && self.interval > 0.0
+            && let Some(made) = self.make_before(kind, &frame, number, count)
+        {
+            // (as many as it made: FSR makes one)
+            let count = made.len() as u32;
+            let part = 1.0 / (count + 1) as f32;
+            if self.present(&frame, number, 0.0, Some(0), Source::Made(made[0], part)) {
+                self.made += 1;
+            }
+            if let Some(earlier) = earlier {
+                earlier.frame.chain.give_back(earlier.frame.index);
+            }
+            let way = Way::Before(made);
+            self.held = Some(Held { frame, number, made: 1, count, shown_at: Instant::now(), way });
+            return;
+        }
+        let shown = self.present(&frame, number, 0.0, None, Source::Game);
         if let Some(earlier) = earlier {
             earlier.frame.chain.give_back(earlier.frame.index);
         }
-        // Frames are made after it where its picture is Specter's and the screen's format is one the kernel writes
-        let can = self.warper.is_some() && warp::screen_bytes(frame.chain.format).is_some();
-        crate::can_make(if can && number != 0 { OWN_MOST } else { 0 });
-        let count = crate::between();
-        if shown && can && number != 0 && count > 0 {
-            self.held = Some(Held { frame, number, made: 0, count, shown_at: Instant::now() });
+        if shown && by.is_none() && own && count > 0 {
+            let way = Way::Own;
+            self.held = Some(Held { frame, number, made: 0, count, shown_at: Instant::now(), way });
         } else {
             frame.chain.give_back(frame.index);
         }
     }
 
-    /// Shows the next frame made after the game's last one.
+    /// Says who makes the frames between, where that changed.
+    fn tell_making(&mut self, choices: &Choices, by: Option<Kind>, own: bool, fits: bool) {
+        let why_not = |makers: &[&Maker]| {
+            let whys: Vec<_> = makers.iter().filter_map(|maker| maker.why_not_text()).collect();
+            match (whys.is_empty(), fits) {
+                (false, _) => format!(" ({})", whys.join("; ")),
+                (true, false) => " (no DLSS or FSR for the screen's format)".into(),
+                // (still starting)
+                (true, true) => String::new(),
+            }
+        };
+        let what = match (choices.generate, by, own) {
+            (Generate::Fixed(0), _, _) => "off".to_string(),
+            (_, Some(kind), _) => kind.name().into(),
+            (_, None, own) => {
+                let why = match choices.by {
+                    By::Auto => why_not(&[&self.dlss, &self.fsr]),
+                    By::Dlss => why_not(&[&self.dlss]),
+                    By::Fsr => why_not(&[&self.fsr]),
+                    By::Specter => String::new(),
+                };
+                match own {
+                    true => format!("Specter's own{why}"),
+                    false => format!(
+                        "none: no picture of Specter's, or a screen format it does not write{why}"
+                    ),
+                }
+            }
+        };
+        let mut making = lock(&self.presenter.making);
+        if *making != what {
+            say!("frames between: {what}");
+            *making = what;
+        }
+    }
+
+    /// Records and hands in the making of `count` frames by DLSS or FSR between the game's frame before and this one.
+    fn make_before(
+        &mut self,
+        kind: Kind,
+        frame: &Frame,
+        number: u32,
+        count: u32,
+    ) -> Option<Vec<(vk::Image, vk::ImageView)>> {
+        let presenter = self.presenter.clone();
+        let (taken, read) = presenter.reserve(number)?;
+        let chain = &frame.chain;
+        let source = &chain.images[frame.index as usize];
+        let newest = Newest {
+            frame: (source.image, source.view),
+            format: chain.format,
+            extent: chain.extent,
+            picture: taken.images[0],
+            motion: taken.images[1],
+            depth: taken.images[2],
+            shown: taken.shown,
+            traced: taken.traced,
+            camera: taken.camera,
+            before: taken.before,
+            number,
+            interval: self.interval,
+        };
+        let slot_at = self.slot();
+        let commands = self.slots[slot_at].commands;
+        let fence = self.slots[slot_at].fence;
+        let device = &presenter.device;
+        let idle = || presenter.wait_idle();
+        let mut made = Err(String::new());
+        // SAFETY: the buffer is the slot's, free (its fence waited for); the images are live while held.
+        let handed = unsafe {
+            (|| {
+                device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+                device.begin_command_buffer(
+                    commands,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let maker = match kind {
+                    Kind::Dlss => &mut self.dlss,
+                    Kind::Fsr => &mut self.fsr,
+                };
+                made = maker.record(device, &presenter.memory, commands, &newest, count, &idle);
+                device.end_command_buffer(commands)?;
+                // (handed in even where nothing was recorded: the kept images are let go of once it is done)
+                let waits = [presenter.made];
+                let values = [frame.made];
+                let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+                let signals = [presenter.read];
+                let signal_values = [read];
+                let buffers = [commands];
+                let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                    .wait_semaphore_values(&values)
+                    .signal_semaphore_values(&signal_values);
+                let submit = vk::SubmitInfo::default()
+                    .wait_semaphores(&waits)
+                    .wait_dst_stage_mask(&stages)
+                    .command_buffers(&buffers)
+                    .signal_semaphores(&signals)
+                    .push_next(&mut timeline);
+                presenter.submit(&[submit], fence)
+            })()
+        };
+        match handed {
+            Ok(()) => self.slots[slot_at].used = true,
+            Err(error) => {
+                say!("frames between were not made ({error})");
+                return None;
+            }
+        }
+        made.ok()
+    }
+
+    /// Shows the next of the frames held: one made after the game's last one, or by DLSS or FSR before it, or that one.
     fn make_between(&mut self) {
         let Some(held) = self.held.as_mut() else { return };
-        if held.made >= held.count {
-            return;
-        }
-        held.made += 1;
-        let along = held.made as f32 / (held.count + 1) as f32;
-        let (frame, number, made) = (held.frame.clone(), held.number, held.made);
-        if self.present(&frame, number, along, Some(made - 1)) {
-            self.made += 1;
+        let steps = held.count + 1;
+        match &held.way {
+            Way::Own => {
+                if held.made >= held.count {
+                    return;
+                }
+                held.made += 1;
+                let along = held.made as f32 / steps as f32;
+                let (frame, number, made) = (held.frame.clone(), held.number, held.made);
+                if self.present(&frame, number, along, Some(made - 1), Source::Game) {
+                    self.made += 1;
+                }
+            }
+            Way::Before(images) if held.made < held.count => {
+                let image = images[held.made as usize];
+                let part = (held.made + 1) as f32 / steps as f32;
+                let (frame, number, made) = (held.frame.clone(), held.number, held.made);
+                held.made += 1;
+                if self.present(&frame, number, 0.0, Some(made), Source::Made(image, part)) {
+                    self.made += 1;
+                }
+            }
+            Way::Before(_) => {
+                // (the game's own, last)
+                if let Some(held) = self.held.take() {
+                    self.present(&held.frame, held.number, 0.0, None, Source::Game);
+                    held.frame.chain.give_back(held.frame.index);
+                }
+            }
         }
     }
 
     /// What the warp is to do with a frame: `None` where it is shown as it is.
-    fn plan(&self, chain: &Chain, number: u32, along: f32, warp_on: bool) -> Option<(Params, u32)> {
+    fn plan(
+        &self,
+        chain: &Chain,
+        number: u32,
+        along: f32,
+        warp_on: bool,
+        source: Source,
+    ) -> Option<(Params, u32)> {
         self.warper.as_ref()?;
         let (swap, encode) = warp::screen_bytes(chain.format)?;
         let taken = self.presenter.peek(number)?;
@@ -1813,6 +2088,14 @@ impl Shower {
         }
         if taken.before.is_some() {
             flags |= warp::MOTION;
+        }
+        // A frame made between shows the camera part of the way from the frame before
+        let mut made = taken.camera;
+        if let Source::Made(_, part) = source {
+            flags |= warp::MADE;
+            if let Some(before) = &taken.before {
+                made = camera_between(before, &taken.camera, part);
+            }
         }
         // Turned to where the mouse says the camera looks now, where how it follows the mouse is known
         let mut shown = taken.camera;
@@ -1836,7 +2119,7 @@ impl Shower {
         let [shown_w, shown_h] = size(taken.shown);
         let [traced_w, traced_h] = size(taken.traced);
         let params = Params {
-            made: Look::of(&taken.camera),
+            made: Look::of(&made),
             before: Look::of(&taken.before.unwrap_or(taken.camera)),
             shown: Look::of(&shown),
             sizes: [0.0, 0.0, chain.extent.width as f32, chain.extent.height as f32],
@@ -1848,9 +2131,16 @@ impl Shower {
         Some((params, number))
     }
 
-    /// Shows one frame: the game's (`made` `None`) or the one made after it with that index, `along` the way to the
-    /// next. Gives whether it was handed in.
-    fn present(&mut self, frame: &Frame, number: u32, along: f32, made: Option<u32>) -> bool {
+    /// Shows one frame: the game's (`made` `None`) or one made between with that index: by Specter's own way after it,
+    /// `along` the way to the next, or from `source`. Gives whether it was handed in.
+    fn present(
+        &mut self,
+        frame: &Frame,
+        number: u32,
+        along: f32,
+        made: Option<u32>,
+        source: Source,
+    ) -> bool {
         let choices = Choices::now();
         let chain = frame.chain.clone();
         let Some(at) = self.screen(&chain, choices.vsync) else {
@@ -1888,14 +2178,18 @@ impl Shower {
                 return false;
             }
         };
-        let planned = self.plan(&chain, number, along, choices.warp);
+        let planned = self.plan(&chain, number, along, choices.warp, source);
         // (what the warp reads of the renderer's picture is kept from it until the card is done)
         let reserved = planned.and_then(|(params, number)| {
             presenter.reserve(number).map(|(taken, read)| (params, taken, read))
         });
         let screen = &self.screens[at];
         let (target, ready) = (screen.images[index as usize], screen.ready[index as usize]);
-        let source = &chain.images[frame.index as usize];
+        let game = &chain.images[frame.index as usize];
+        let (from, real) = match source {
+            Source::Game => ((game.image, game.view), (game.image, game.view)),
+            Source::Made(image, _) => (image, (game.image, game.view)),
+        };
         let slot = &mut self.slots[slot_at];
         let device = &presenter.device;
         let mut read_value = None;
@@ -1915,7 +2209,8 @@ impl Shower {
                         params.sizes[0] = extent.width as f32;
                         params.sizes[1] = extent.height as f32;
                         let inputs = Inputs {
-                            frame: (source.image, source.view),
+                            frame: from,
+                            real,
                             scene: taken.picture,
                             motion: taken.motion,
                             target: (target, extent),
@@ -1928,7 +2223,7 @@ impl Shower {
                     _ => copy(
                         device,
                         slot.commands,
-                        (source.image, chain.extent),
+                        (from.0, chain.extent),
                         (target, extent),
                         presenter.graphics,
                     ),
@@ -1963,10 +2258,12 @@ impl Shower {
         self.turned += u32::from(turned);
         let number = frame.made;
         let real = made.is_none();
-        let id = match made {
-            None => present_id(number - 1, None),
-            // (after the game's frame `number - 1`: its ids come before the next one's)
-            Some(made) => present_id(number, Some(made)),
+        let id = match (made, source) {
+            (None, _) => present_id(number - 1, None),
+            // (DLSS's come before the game's frame they were made before)
+            (Some(made), Source::Made(..)) => present_id(number - 1, Some(made)),
+            // (Specter's after the game's frame `number - 1`: its ids come before the next one's)
+            (Some(made), Source::Game) => present_id(number, Some(made)),
         };
         if real {
             if let Some(anti_lag) = &presenter.anti_lag {
@@ -2054,6 +2351,8 @@ impl Shower {
             if let Some(mut warper) = self.warper.take() {
                 warper.free(device);
             }
+            self.dlss.free(device);
+            self.fsr.free(device);
             for slot in self.slots.drain(..) {
                 device.destroy_semaphore(slot.acquired, None);
                 device.destroy_fence(slot.fence, None);
@@ -2254,7 +2553,13 @@ pub fn status() -> String {
         (None, Some(_)) => "AMD Anti-Lag 2",
         (None, None) => "Specter's timer",
     };
-    format!("Specter presents ({mode:?}), paced by {latency}")
+    let making = lock(&presenter.making).clone();
+    match making.is_empty() {
+        true => format!("Specter presents ({mode:?}), paced by {latency}"),
+        false => {
+            format!("Specter presents ({mode:?}), paced by {latency}; frames between: {making}")
+        }
+    }
 }
 
 #[cfg(test)]

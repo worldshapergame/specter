@@ -10,6 +10,7 @@ repository.workspace = true
 ash = { workspace = true }
 specter-core = { workspace = true }
 specter-settings = { workspace = true }
+specter-vendor = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

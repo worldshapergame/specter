@@ -4,7 +4,8 @@
 // depth, so the camera is turned to the newest mouse input with no holes but at the screen's edges. What is drawn over
 // the scene (the game's panels: where the frame differs from Specter's own picture) stays where it is, and so do
 // things that move with the camera (a held weapon: they did not move on screen while the camera turned). Between the
-// game's frames, everything else is carried on along its own motion, found by a few fixed-point steps.
+// game's frames, everything else is carried on along its own motion, found by a few fixed-point steps. A frame that a
+// maker of frames between (DLSS, FSR) made is turned the same way: its panels are told from the game's own frame.
 
 // A camera: right and up as long as the tangents of half the picture, as shaders/scene.slang's Eye has them.
 struct Look
@@ -32,6 +33,7 @@ static const uint ENCODE = 2;   // the screen's are in sRGB, read here as light
 static const uint MOTION = 4;   // the frame before is known: things that move with the camera can be told
 static const uint SCENE = 8;    // Specter's picture is there: panels can be told
 static const uint MOUSE = 16;   // the shown camera is turned by the mouse: the camera's own turning is not carried on
+static const uint MADE = 32;    // the frame was made between the game's: its scene is itself, its panels the game's
 
 [[vk::binding(0)]] Texture2D<float4> frame;
 [[vk::binding(1)]] Texture2D<float4> scene;
@@ -39,6 +41,7 @@ static const uint MOUSE = 16;   // the shown camera is turned by the mouse: the 
 [[vk::binding(3)]] RWTexture2D<float4> shownImage;
 [[vk::binding(4)]] SamplerState smooth;
 [[vk::binding(5)]] StructuredBuffer<Warp> warps;
+[[vk::binding(6)]] Texture2D<float4> real; // the game's own frame: `frame` unless that was made between
 
 // The way through a point of a picture (0 to 1 across, from the upper left).
 float3 way(Look look, float2 at)
@@ -101,13 +104,16 @@ void main(uint3 id: SV_DispatchThreadID)
         return;
     float2 at = (float2(id.xy) + 0.5) / size;
     float2 frameSize = warp.sizes.zw;
-    float4 here = frame.Load(int3(clamp(int2(at * frameSize), 0, int2(frameSize) - 1), 0));
+    int3 framePixel = int3(clamp(int2(at * frameSize), 0, int2(frameSize) - 1), 0);
+    float4 here = frame.Load(framePixel);
     float4 color = here;
+    bool made = (warp.flags & MADE) != 0;
     bool scene_known = (warp.flags & SCENE) != 0;
     float2 pictureSize = warp.sizes2.xy;
     float3 sceneHere = scene.Load(int3(clamp(int2(at * pictureSize), 0, int2(pictureSize) - 1), 0)).rgb;
     // Panels drawn over the scene, and what the camera holds, stay where they are
-    bool panel = scene_known && differs(here.rgb, sceneHere);
+    float3 realHere = made ? real.Load(framePixel).rgb : here.rgb;
+    bool panel = scene_known && differs(realHere, sceneHere);
     if (!panel && !held(warp, at))
     {
         // Where the frame's camera saw what is seen now
@@ -125,7 +131,7 @@ void main(uint3 id: SV_DispatchThreadID)
             }
         }
         // (the scene alone where there is Specter's picture: the panels over it stay out of the turned one)
-        color = scene_known ? float4(scene.SampleLevel(smooth, from, 0).rgb, 1) : frame.SampleLevel(smooth, from, 0);
+        color = scene_known && !made ? float4(scene.SampleLevel(smooth, from, 0).rgb, 1) : frame.SampleLevel(smooth, from, 0);
     }
     if ((warp.flags & ENCODE) != 0)
         color.rgb = float3(encode(color.r), encode(color.g), encode(color.b));

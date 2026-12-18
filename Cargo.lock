@@ -330,6 +330,7 @@ dependencies = [
  "ash",
  "specter-core",
  "specter-settings",
+ "specter-vendor",
  "windows-sys",
 ]
 
@@ -396,6 +397,7 @@ dependencies = [
  "ash",
  "specter-core",
  "specter-present",
+ "specter-vendor",
 ]
 
 [[package]]
