@@ -62,6 +62,8 @@ pub struct GpuMaterial {
     detail: i32,
     often: f32,
     detailed: f32,
+    /// A clear solid's index, exactly (a byte of `gloss` says it in steps of 0.03); 0: as that says.
+    eta: f32,
 }
 
 /// The numbers of the pictures of a surface in the list of textures: which way it leans and what it is like, in one; how
@@ -361,6 +363,7 @@ impl GpuMaterial {
             detail: -1,
             often: 0.0,
             detailed: 0.0,
+            eta: 0.0,
         };
         // Where it closes round a solid, what the game shows through it is what is left over the mean chord, as for the
         // still scene's solids (`clear_all_over`)
@@ -371,7 +374,7 @@ impl GpuMaterial {
             false => (1.0 - finish.alpha + finish.alpha * finish.tint[i]).clamp(0.0, 1.0),
         });
         told_solid(chord, finish.alpha, finish.tint, through);
-        made.solid(optics::solid_takes(through, chord, units_per_meter))
+        made.solid(optics::solid_takes(through, chord, units_per_meter), finish.gloss.reflects)
     }
 }
 
@@ -396,7 +399,8 @@ impl GpuMaterial {
     /// wavelength over each unit of length (`optics::solid_takes`). Such a medium has no tint, cutout or light of its own
     /// by alpha, nor more than pure water: those hold what it takes instead, the first four wavelengths in `tint` and
     /// `cutout` and the last four in `glow_by_alpha` and `more` (shaders/rays.slang's mediumTakes).
-    fn solid(self, takes: Bands) -> Self {
+    /// Its index is as its faces give back `reflects` of light that falls straight on them.
+    fn solid(self, takes: Bands, reflects: f32) -> Self {
         GpuMaterial {
             flags: self.flags & !(flag::ALPHA | flag::CLEAR) | flag::MEDIUM | flag::SOLID,
             tint: [takes[0], takes[1], takes[2]],
@@ -405,6 +409,7 @@ impl GpuMaterial {
             tint_by_alpha: [0.0; 3],
             glow_by_alpha: [takes[4], takes[5], takes[6]],
             more: takes[7],
+            eta: optics::index_of(reflects),
             ..self
         }
     }
@@ -777,7 +782,8 @@ impl Store {
                 let material = mesh.parts[at].material as usize;
                 let Some(Some(through)) = clear.get(material) else { continue };
                 let takes = optics::solid_takes(*through, chord, scene.units_per_meter);
-                let material = made[material].solid(takes);
+                let material =
+                    made[material].solid(takes, scene.materials[material].gloss.reflects);
                 solids.insert((number, at), self.name_material(material)?);
             }
         }
@@ -1070,6 +1076,7 @@ impl Store {
                 detail: place(material.detail.map(|detail| detail.texture)),
                 often: material.detail.map_or(0.0, |detail| detail.often),
                 detailed: material.detail.map_or(0.0, |detail| detail.share),
+                eta: 0.0,
             };
             made.push(made_one);
             still.materials.push(self.name_material(made_one)?);

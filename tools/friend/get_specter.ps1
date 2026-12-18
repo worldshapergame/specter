@@ -1,13 +1,38 @@
 # Puts the newest Specter for Garry's Mod into this computer's Garry's Mod: Specter itself (replacing any Specter that is
 # there, which is kept aside), the Specter showcase map, Specter glass with its time of day, and Specter together.
 # "Get Specter.bat" runs this. Nothing else of the game is changed.
+#
+# It also puts a copy of itself beside Specter (bin\win64\specter_update.ps1) and a shortcut on the desktop that runs
+# that copy with -Play: then it only looks whether a newer Specter is out on GitHub, takes it if so, and starts the
+# game. So Specter keeps itself up to date. Where GitHub cannot be reached, the game starts with the Specter it has.
+param([switch]$Play)
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Repo = "worldshapergame/specter"
 $Asset = "specter-gmod.zip"
+$Headers = @{ "User-Agent" = "specter-installer"; "Accept" = "application/vnd.github+json" }
 
-function Say($text) { Write-Host $text }
+$log = $null
+function Say($text) {
+    if ($Play) {
+        if ($log) { Add-Content -Path $log -Value ("{0}  {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $text) }
+    } else {
+        Write-Host $text
+    }
+}
+# (SPECTER_UPDATE_TEST, a folder: a test of this, which starts no game and puts the shortcut there)
+$Test = $env:SPECTER_UPDATE_TEST
+function Start-Game {
+    if ($Test) { Say "(the game would start now)"; return }
+    # (with -insecure: it stays off VAC servers)
+    Start-Process "steam://run/4000//-insecure/"
+}
 function Stop-Here($text) {
+    if ($Play) {
+        Say $text
+        Start-Game
+        exit 1
+    }
     Write-Host ""
     Write-Host $text -ForegroundColor Red
     Write-Host ""
@@ -41,43 +66,64 @@ function Find-GarrysMod {
     return $null
 }
 
+# The game: where this copy lies (bin\win64 of it), or where Steam has it
+$game = $null
+if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "..\..\garrysmod"))) {
+    $game = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+}
+if (-not $game) { $game = Find-GarrysMod }
+$bin = if ($game) { Join-Path $game "bin\win64" } else { $null }
+if ($Play -and $bin -and (Test-Path $bin)) { $log = Join-Path $bin "specter_update.log" }
+
 Say "Specter for Garry's Mod"
 Say ""
-
-$game = Find-GarrysMod
 if (-not $game) {
+    if ($Play) { Stop-Here "Garry's Mod was not found." }
     $game = Read-Host "Garry's Mod was not found. Paste its folder (the one with garrysmod in it)"
     $game = $game.Trim('"', ' ')
     if (-not (Test-Path (Join-Path $game "garrysmod"))) { Stop-Here "There is no garrysmod folder in $game." }
+    $bin = Join-Path $game "bin\win64"
 }
 Say "Garry's Mod: $game"
 
-$bin = Join-Path $game "bin\win64"
 if (-not (Test-Path (Join-Path $bin "gmod.exe"))) {
     Stop-Here ("Specter needs the 64-bit Garry's Mod. In Steam: right-click Garry's Mod, Properties, Betas, choose " +
         "'x86-64 - Chromium + 64-bit binaries', let it update, then run this again.")
 }
 
+# (a game already running keeps the Specter it has)
+if ($Play -and (Get-Process -Name gmod, hl2 -ErrorAction SilentlyContinue)) {
+    Start-Game
+    exit 0
+}
 while (Get-Process -Name gmod, hl2 -ErrorAction SilentlyContinue) {
     Read-Host "Garry's Mod is running. Close it, then press Enter"
 }
 
 # The newest release that has the package (a test release too)
 Say "Looking for the newest Specter..."
-$headers = @{ "User-Agent" = "specter-installer"; "Accept" = "application/vnd.github+json" }
 try {
-    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=20" -Headers $headers
+    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=20" -Headers $Headers -TimeoutSec 15
 } catch {
     Stop-Here "GitHub could not be reached: $($_.Exception.Message)"
 }
 $release = $null
-$url = $null
+$found = $null
 foreach ($r in $releases) {
     $found = $r.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
-    if ($found) { $release = $r; $url = $found.browser_download_url; $size = $found.size; break }
+    if ($found) { $release = $r; break }
 }
-if (-not $url) { Stop-Here "No Specter release with $Asset is out yet." }
-Say ("Specter {0}, {1:N0} MB" -f $release.tag_name, ($size / 1MB))
+if (-not $found) { Stop-Here "No Specter release with $Asset is out yet." }
+# (which release and which upload of its package: a package put up again is new too)
+$version = "{0} {1}" -f $release.tag_name, $found.id
+$versionFile = Join-Path $bin "specter_version.txt"
+$had = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { "" }
+if ($Play -and $had -eq $version) {
+    Say "Specter $($release.tag_name) is the newest."
+    Start-Game
+    exit 0
+}
+Say ("Specter {0}, {1:N0} MB" -f $release.tag_name, ($found.size / 1MB))
 
 $temp = Join-Path $env:TEMP ("specter-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $temp | Out-Null
@@ -85,15 +131,20 @@ try {
     $zip = Join-Path $temp $Asset
     Say "Downloading..."
     $ProgressPreference = "SilentlyContinue"
-    Invoke-WebRequest -Uri $url -OutFile $zip -Headers @{ "User-Agent" = "specter-installer" } -UseBasicParsing
+    Invoke-WebRequest -Uri $found.browser_download_url -OutFile $zip -Headers @{ "User-Agent" = "specter-installer" } -UseBasicParsing
     $ProgressPreference = "Continue"
+    # (GitHub says what the upload's SHA-256 is; a download that differs is not used)
+    if ($found.digest -and $found.digest -like "sha256:*") {
+        $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+        if ("sha256:$got" -ne $found.digest.ToLower()) { Stop-Here "The download is not what GitHub says it is." }
+    }
     $unpacked = Join-Path $temp "unpacked"
     Expand-Archive -Path $zip -DestinationPath $unpacked
     foreach ($needed in "bin\win64\d3d9.dll", "bin\win64\specter_dxvk.dll", "garrysmod\maps\specter_showcase.bsp") {
         if (-not (Test-Path (Join-Path $unpacked $needed))) { Stop-Here "The download is not whole ($needed is missing)." }
     }
 
-    # Specter: the Specter that is there now is kept aside, then replaced
+    # Specter: the Specter that is there now is kept aside (the last two of those), then replaced
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $aside = Join-Path $bin "specter_before_$stamp"
     foreach ($name in "d3d9.dll", "specter_dxvk.dll", "specter_net.bin") {
@@ -103,6 +154,8 @@ try {
             Copy-Item $there (Join-Path $aside $name)
         }
     }
+    Get-ChildItem $bin -Directory -Filter "specter_before_*" | Sort-Object Name -Descending | Select-Object -Skip 2 |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($file in Get-ChildItem (Join-Path $unpacked "bin\win64") -File) {
         Copy-Item $file.FullName (Join-Path $bin $file.Name) -Force
     }
@@ -134,19 +187,44 @@ try {
         Say "  add-on $addon"
     }
 
-    # A shortcut that starts the game as Specter is meant to be played (with -insecure: it stays off VAC servers)
-    $desktop = [Environment]::GetFolderPath("Desktop")
-    $shortcut = Join-Path $desktop "Garry's Mod with Specter.url"
-    [IO.File]::WriteAllText($shortcut, "[InternetShortcut]`r`nURL=steam://run/4000//-insecure/`r`n")
+    # This, beside Specter, and a shortcut that runs it before the game starts: Specter stays up to date
+    $updater = Join-Path $bin "specter_update.ps1"
+    if ($PSCommandPath -and ($PSCommandPath -ne $updater) -and -not (Test-Path (Join-Path $unpacked "bin\win64\specter_update.ps1"))) {
+        Copy-Item $PSCommandPath $updater -Force
+    }
+    $desktop = if ($Test) { $Test } else { [Environment]::GetFolderPath("Desktop") }
+    if (Test-Path $updater) {
+        Remove-Item (Join-Path $desktop "Garry's Mod with Specter.url") -ErrorAction SilentlyContinue
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut((Join-Path $desktop "Garry's Mod with Specter.lnk"))
+        $link.TargetPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $link.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File `"$updater`" -Play"
+        $link.WorkingDirectory = $bin
+        $link.IconLocation = (Join-Path $bin "gmod.exe") + ",0"
+        $link.Description = "Garry's Mod with Specter, kept up to date"
+        $link.Save()
+    } else {
+        # (a package from before Specter kept itself up to date)
+        [IO.File]::WriteAllText((Join-Path $desktop "Garry's Mod with Specter.url"), "[InternetShortcut]`r`nURL=steam://run/4000//-insecure/`r`n")
+    }
+    [IO.File]::WriteAllText($versionFile, $version)
 
     Say ""
-    Write-Host "Done: Specter $($release.tag_name), the showcase map, Specter glass and Specter together." -ForegroundColor Green
-    if (Test-Path $aside) { Say "The Specter that was there before is kept in $aside" }
-    if (-not (Test-Path (Join-Path $bin "nvngx_dlssd.dll"))) {
-        Say "(Without NVIDIA's nvngx_dlssd.dll in $bin the picture is not cleaned by Ray Reconstruction.)"
+    if ($Play) {
+        Say "Updated to Specter $($release.tag_name)."
+    } else {
+        Write-Host "Done: Specter $($release.tag_name), the showcase map, Specter glass and Specter together." -ForegroundColor Green
+        if (Test-Path $aside) { Say "The Specter that was there before is kept in $aside" }
+        if (-not (Test-Path (Join-Path $bin "nvngx_dlssd.dll"))) {
+            Say "(Without NVIDIA's nvngx_dlssd.dll in $bin the picture is not cleaned by Ray Reconstruction.)"
+        }
+        Say "Start the game with the 'Garry's Mod with Specter' shortcut on the desktop: it gets each new Specter first."
     }
-    Say "Start the game with the 'Garry's Mod with Specter' shortcut on the desktop."
 } finally {
     Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
 }
-Read-Host "Press Enter to close"
+if ($Play) {
+    Start-Game
+} elseif (-not $Test) {
+    Read-Host "Press Enter to close"
+}

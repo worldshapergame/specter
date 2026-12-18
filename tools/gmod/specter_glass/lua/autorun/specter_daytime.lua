@@ -1,8 +1,10 @@
--- Specter glass: day and night. The sun goes round over any map, and the time of day goes on by itself; it and how fast
--- it goes are set in the spawn menu (Q, Utilities, Specter, Time of day), from the console (specter_daytime_set 18.5,
--- specter_daytime_minutes 4, specter_daytime_speed 60, specter_daytime_faster, specter_daytime_slower) or by the map
--- itself, through the specter_daytime entity (its inputs SetTime, Advance, SetMinutes, SetSpeed, Faster, Slower, Stop
--- and Go; its outputs OnDawn, OnDay, OnDusk and OnNight).
+-- Specter glass: day and night. The sun goes round over any map, and the time of day goes on by itself. Two things are
+-- set: the time, and how many real minutes a whole day takes. In the spawn menu (Q, Utilities, Specter, Time of day),
+-- from the console:
+--   specter_time 18:30          (or 18.5, or midnight, morning, noon, evening)
+--   specter_day_minutes 10      (a whole day in 10 real minutes; 0: the time stands still)
+-- or by the map itself, through the specter_daytime entity (its inputs SetTime and SetMinutes; its outputs OnDawn,
+-- OnDay, OnDusk and OnNight).
 --
 -- It moves what the engine draws the sun and the sky from: env_sun (the sun's disc and its glare), env_skypaint (the
 -- painted sky: its colours by the sun's height, the dusk, the stars) and shadow_control (which way things' shadows
@@ -18,7 +20,7 @@ local D = SpecterDaytime
 
 local SHARED = { FCVAR_ARCHIVE, FCVAR_REPLICATED, FCVAR_NOTIFY }
 local on = CreateConVar("specter_daytime", "1", SHARED, "Day and night go round (Specter glass)", 0, 1)
-local minutes = CreateConVar("specter_daytime_minutes", "24", SHARED, "Real minutes a whole day takes; 0: time stands still", 0, 10080)
+local minutes = CreateConVar("specter_day_minutes", "24", SHARED, "1 day = so many real minutes (0: the time stands still)", 0, 10080)
 local painted = CreateConVar("specter_daytime_sky", "1", SHARED, "Paint the sky by the time of day", 0, 1)
 local shining = CreateConVar("specter_daytime_sun", "1", SHARED, "The sun shines (0: it is not drawn, as if behind clouds)", 0, 1)
 local baked = CreateConVar("specter_daytime_baked", "0", SHARED, "Dim the map's baked light by night (stutters as it changes)", 0, 1)
@@ -33,6 +35,34 @@ end
 
 function D.Hour()
     return hour_at(minutes:GetFloat())
+end
+
+-- Times of day by name, as the buttons have them
+D.NAMED = { midnight = 0, morning = 8, noon = 12, evening = 17 }
+
+-- A time of day as people write it: 18:30, 18.5, 6:15pm, or a name above. `nil`: none
+function D.Parse(text)
+    text = tostring(text or ""):lower():gsub("%s", "")
+    if D.NAMED[text] then return D.NAMED[text] end
+    local h, m, half = text:match("^(%d+):?(%d*)([ap]?)m?$")
+    if not h then return tonumber(text) end
+    h, m = tonumber(h), tonumber(m) or 0
+    if half == "p" and h < 12 then h = h + 12 elseif half == "a" and h == 12 then h = 0 end
+    return h + m / 60
+end
+
+-- "14:05"
+function D.Clock(hour)
+    local h = math.floor(hour)
+    return string.format("%d:%02d", h, math.floor((hour - h) * 60))
+end
+
+-- "1 day = 24 real minutes"
+function D.Pace(m)
+    m = m or minutes:GetFloat()
+    if m <= 0 or GetGlobal2Bool("specter_daytime_still", false) then return "the time stands still" end
+    if m == 60 then return "1 day = 1 real hour" end
+    return string.format("1 day = %s real minute%s", string.format("%.4g", m), m == 1 and "" or "s")
 end
 
 -- ---------------------------------------------------------------------------------------------------------------------
@@ -200,23 +230,11 @@ if SERVER then
         SetGlobal2Bool("specter_daytime_still", still and true or false)
     end
 
-    -- How fast the day goes: so many real minutes for a whole day (0: it stands still). It goes on from where it is
+    -- How fast the day goes: 1 day = so many real minutes (0: it stands still). It goes on from where it is
     function D.SetMinutes(m)
         m = math.Clamp(tonumber(m) or 24, 0, 10080)
-        RunConsoleCommand("specter_daytime_minutes", string.format("%.4g", m))
+        RunConsoleCommand("specter_day_minutes", string.format("%.4g", m))
         if m > 0 and GetGlobal2Bool("specter_daytime_still", false) then D.Still(false) end
-    end
-
-    -- Or so many times as fast as real time (60: an hour of the day in a real minute)
-    function D.SetSpeed(times)
-        times = tonumber(times) or 60
-        D.SetMinutes(times > 0 and 1440 / times or 0)
-    end
-
-    -- Twice or half as fast (from a day of 24 minutes where it stood still)
-    function D.Faster(by)
-        local m = minutes:GetFloat()
-        D.SetMinutes((m > 0 and m or 48) / (by or 2))
     end
 
     -- The entities of the map that want to know when the part of the day changes
@@ -366,55 +384,37 @@ if SERVER then
         hook.Add("Tick", "specter_daytime", function() D.Apply(false) end)
     end)
 
-    cvars.AddChangeCallback("specter_daytime_minutes", function(_, old)
+    cvars.AddChangeCallback("specter_day_minutes", function(_, old, new)
         -- (the time goes on from where it was)
         local was = hour_at(tonumber(old) or 0)
         SetGlobal2Float("specter_daytime_h0", was)
         SetGlobal2Float("specter_daytime_since", CurTime())
+        -- (a day that goes again goes on from where it stood)
+        if (tonumber(new) or 0) > 0 and GetGlobal2Bool("specter_daytime_still", false) then
+            SetGlobal2Bool("specter_daytime_still", false)
+        end
     end, "specter_daytime")
 
     local function allowed(ply)
         return not IsValid(ply) or ply:IsAdmin() or game.SinglePlayer()
     end
 
-    concommand.Add("specter_daytime_set", function(ply, _, args)
+    concommand.Add("specter_time", function(ply, _, _, text)
         if not allowed(ply) then return end
-        local text = args[1] or ""
-        -- (18.5, or 18:30)
-        local h, m = text:match("^(%d+):(%d+)$")
-        D.Set(h and tonumber(h) + tonumber(m) / 60 or tonumber(text) or 12)
-    end, nil, "Sets the time of day, in hours: 18.5 or 18:30")
-
-    concommand.Add("specter_daytime_still", function(ply, _, args)
-        if not allowed(ply) then return end
-        D.Still(tobool(args[1]))
-    end, nil, "1: the time of day stands still; 0: it goes on")
-
-    concommand.Add("specter_daytime_speed", function(ply, _, args)
-        if not allowed(ply) then return end
-        D.SetSpeed(args[1])
-    end, nil, "How many times as fast as real time the day goes: 60 is an hour in a minute (a day in 24 minutes)")
-
-    concommand.Add("specter_daytime_faster", function(ply)
-        if not allowed(ply) then return end
-        D.Faster(2)
-    end, nil, "The day goes twice as fast")
-
-    concommand.Add("specter_daytime_slower", function(ply)
-        if not allowed(ply) then return end
-        D.Faster(0.5)
-    end, nil, "The day goes half as fast")
+        local hour = D.Parse(text)
+        if not hour then
+            if IsValid(ply) then ply:PrintMessage(HUD_PRINTCONSOLE, "specter_time: a time such as 18:30, 18.5, midnight, morning, noon or evening\n") end
+            return
+        end
+        D.Set(hour)
+    end, function() return { "specter_time midnight", "specter_time morning", "specter_time noon", "specter_time evening" } end,
+        "Sets the time of day: 18:30, 18.5, midnight, morning, noon or evening")
 end
 
 if CLIENT then
     net.Receive("specter_daytime_baked", function()
         render.RedownloadAllLightmaps(true)
     end)
-
-    local function clock(hour)
-        local h = math.floor(hour)
-        return string.format("%02d:%02d", h, math.floor((hour - h) * 60))
-    end
 
     hook.Add("PopulateToolMenu", "specter_daytime", function()
         spawnmenu.AddToolMenuOption("Utilities", "Specter", "specter_daytime", "Time of day", "", "", function(panel)
@@ -429,13 +429,13 @@ if CLIENT then
                 if setting then return end
                 -- (sent once it has rested a moment)
                 timer.Create("specter_daytime_slider", 0.15, 1, function()
-                    RunConsoleCommand("specter_daytime_set", string.format("%.3f", value))
+                    RunConsoleCommand("specter_time", string.format("%.3f", value))
                 end)
             end
             -- (the slider and the line above it follow the time while it is not being moved)
             now.Think = function()
                 local hour = D.Hour()
-                now:SetText(string.format("Now %s: %s, the sun %d degrees high", clock(hour), part(hour):lower(), math.Round(D.Height(hour))))
+                now:SetText(string.format("Now %s (%s, the sun %d degrees high), %s", D.Clock(hour), part(hour):lower(), math.Round(D.Height(hour)), D.Pace()))
                 if slider:IsEditing() or timer.Exists("specter_daytime_slider") then return end
                 if math.abs(slider:GetValue() - hour) > 0.01 then
                     setting = true
@@ -444,51 +444,38 @@ if CLIENT then
                 end
             end
 
-            local row = vgui.Create("DPanel", panel)
-            row:SetTall(24)
-            row:SetPaintBackground(false)
-            for i, it in ipairs({ { "Dawn", 6 }, { "Morning", 9 }, { "Noon", 12 }, { "Evening", 17 }, { "Dusk", 18 }, { "Night", 0 } }) do
-                local button = vgui.Create("DButton", row)
-                button:SetText(it[1])
-                button.DoClick = function() RunConsoleCommand("specter_daytime_set", tostring(it[2])) end
-                button.PerformLayout = function(self)
-                    local w = row:GetWide() / 6
-                    self:SetPos((i - 1) * w, 0)
-                    self:SetSize(w - 2, 24)
-                end
-            end
-            panel:AddItem(row)
-
-            panel:NumSlider("Real minutes for a whole day (0: stands still)", "specter_daytime_minutes", 0, 240, 1)
-            local speeds = vgui.Create("DPanel", panel)
-            speeds:SetTall(24)
-            speeds:SetPaintBackground(false)
-            local SPEEDS = { { "Real time", 1440 }, { "2 hours", 120 }, { "24 min", 24 }, { "4 min", 4 }, { "1 min", 1 }, { "Slower", "slower" }, { "Faster", "faster" } }
-            for i, it in ipairs(SPEEDS) do
-                local button = vgui.Create("DButton", speeds)
-                button:SetText(it[1])
-                button:SetTooltip(type(it[2]) == "number" and "A whole day in " .. it[2] .. " real minutes" or "The day goes " .. (it[2] == "faster" and "twice" or "half") .. " as fast")
-                button.DoClick = function()
-                    if type(it[2]) == "number" then
-                        RunConsoleCommand("specter_daytime_minutes", tostring(it[2]))
-                    else
-                        RunConsoleCommand("specter_daytime_" .. it[2])
+            -- A row of buttons, each as wide as the others
+            local function buttons(list)
+                local row = vgui.Create("DPanel", panel)
+                row:SetTall(24)
+                row:SetPaintBackground(false)
+                for i, it in ipairs(list) do
+                    local button = vgui.Create("DButton", row)
+                    button:SetText(it[1])
+                    button.DoClick = it[2]
+                    button.PerformLayout = function(self)
+                        local w = row:GetWide() / #list
+                        self:SetPos((i - 1) * w, 0)
+                        self:SetSize(w - 2, 24)
                     end
                 end
-                button.PerformLayout = function(self)
-                    local w = speeds:GetWide() / #SPEEDS
-                    self:SetPos((i - 1) * w, 0)
-                    self:SetSize(w - 2, 24)
-                end
+                panel:AddItem(row)
             end
-            panel:AddItem(speeds)
-            local still = panel:CheckBox("Time stands still")
-            still:SetValue(GetGlobal2Bool("specter_daytime_still", false))
-            still.OnChange = function(_, value) RunConsoleCommand("specter_daytime_still", value and "1" or "0") end
+            local function at(name)
+                return { string.format("%s (%s)", name:sub(1, 1):upper() .. name:sub(2), D.Clock(D.NAMED[name])),
+                    function() RunConsoleCommand("specter_time", name) end }
+            end
+            buttons({ at("midnight"), at("morning"), at("noon"), at("evening") })
+
+            panel:NumSlider("1 day = real minutes (0: stands still)", "specter_day_minutes", 0, 1440, 1)
+            buttons({
+                { "1 day = 1 minute", function() RunConsoleCommand("specter_day_minutes", "1") end },
+                { "1 day = 1 hour", function() RunConsoleCommand("specter_day_minutes", "60") end },
+            })
             panel:CheckBox("The sun shines", "specter_daytime_sun")
             panel:CheckBox("Paint the sky by the time of day", "specter_daytime_sky")
             panel:CheckBox("Dim the map's baked light by night (stutters as it changes)", "specter_daytime_baked")
-            panel:Help("Maps can set the time and how fast it goes: a func_button's output to a specter_daytime entity, input SetTime (hours), SetMinutes (real minutes a day), SetSpeed (times real time), Faster, Slower, Stop or Go.")
+            panel:Help("Console: specter_time 18:30 (or midnight, morning, noon, evening), specter_day_minutes 10. Maps: a button's output to a specter_daytime entity, input SetTime 18:30 or SetMinutes 10.")
         end)
     end)
 end

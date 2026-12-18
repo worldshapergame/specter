@@ -750,7 +750,7 @@ fn parted(options: Options, say: Say) -> Result<(), Box<dyn std::error::Error>> 
     // The prism, its middle wavelength's way through it level, as light that goes through it bent the least
     let mut scene = Scene { units_per_meter: PRISM_UNITS, ..Scene::default() };
     prism(&mut scene);
-    let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
+    let n = optics::index_of(Gloss::GLASS.reflects);
     let bands = optics::dispersed(n).map(f64::from);
     let level = (bands[4] * 0.5).asin() - 30f64.to_radians();
     let [left, _, top] = prism_corners();
@@ -1397,7 +1397,7 @@ const BEAM_CANOPY: f32 = 790.0;
 /// the glass on its way to the sun. A grey floor below takes what the glass gives back. `prism` and `canopy`: whether
 /// the glass is there, and a black canopy that keeps the sun's own light off where the band falls.
 fn beamed_scene(prism_there: bool, canopy: bool) -> (Scene, f64) {
-    let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
+    let n = optics::index_of(Gloss::GLASS.reflects);
     let rise = (f64::from(optics::dispersed(n)[4]) * 0.5).asin() - 30f64.to_radians();
     let mut scene = Scene { units_per_meter: PRISM_UNITS, ..Scene::default() };
     let towards = [-rise.cos() as f32, 0.0, rise.sin() as f32];
@@ -1437,7 +1437,7 @@ fn beamed_scene(prism_there: bool, canopy: bool) -> (Scene, f64) {
 /// the wall and with none. Red, green and blue of it lie as high as the mean of where each wavelength falls.
 fn beamed(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::Error>> {
     let (_, level) = beamed_scene(false, false);
-    let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
+    let n = optics::index_of(Gloss::GLASS.reflects);
     let bands = optics::dispersed(n).map(f64::from);
     let takes = |band: usize| f64::from(optics::CROWN.takes[band] / PRISM_UNITS);
     // (as [`through_prism`] has it: the prism edge up and the light going up into it; here all is upside down)
@@ -2488,7 +2488,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let found = mean(light(&mut renderer, &lit, camera)?.iter().copied());
         let lets = spectral::surface([lets; 3]);
         let chord = 4.0 * half / 3.0 / lit.units_per_meter;
-        let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
+        let n = optics::index_of(Gloss::GLASS.reflects);
         let takes =
             |band: usize| (-lets[band].max(1e-4).ln() / chord).max(optics::CROWN.takes[band]);
         let glass = optics::Clear { n: [n; 8], takes: std::array::from_fn(takes) };

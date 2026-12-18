@@ -21,8 +21,8 @@ What stands where (the sun is up 45 degrees in the south-south-west, its light g
   lens, cubes, to pick up and change.
 - West, a burning glass: a lens 96 across, facing the sun, bringing it to a point on a stone plate; and a glass ball.
   East of it, the same of Specter glass, smooth and held still (the physics gun frees it).
-- Beside the way in, four buttons for the time of day: dawn, noon, dusk and night (Specter glass's day and night); above
-  them four for how fast it goes: still, a day in 2 hours, in 24 minutes and in 2 minutes.
+- Beside the way in, six buttons that say what they do: midnight, noon, morning and evening (Specter glass's day and
+  night), and a day in 1 real minute or in 1 hour.
 - North-east, a pitch dark room, in by a black passage that turns three times: glass on a table, for the flashlight.
 - North-east, an aquarium in the sun: water in a glass tank, stones on its floor.
 - South-east, two mirrors facing each other with a glass gem between; and a room lit through a window of coloured glass.
@@ -51,6 +51,32 @@ OWN = "specter_showcase"
 # The sun: up from the horizon and the way its light goes (degrees, the engine's yaw)
 SUN_UP = 45
 SUN_YAW = 60
+
+# The buttons for the time of day, on the pillar by the way in, facing west at x 116: name, the words on it, its colour,
+# the words' colour, what it tells the specter_daytime entity, and where its lower east corner is (y, z)
+BUTTONS = [
+    ("midnight", ("MIDNIGHT", "0:00"), [0.04, 0.06, 0.22], 0.85, "SetTime,midnight", (-818, 76)),
+    ("noon", ("NOON", "12:00"), [0.86, 0.80, 0.52], 0.02, "SetTime,noon", (-884, 76)),
+    ("morning", ("MORNING", "8:00"), [0.80, 0.42, 0.14], 0.02, "SetTime,morning", (-818, 48)),
+    ("evening", ("EVENING", "17:00"), [0.50, 0.10, 0.20], 0.85, "SetTime,evening", (-884, 48)),
+    ("minute", ("1 DAY =", "1 MINUTE"), [0.12, 0.30, 0.18], 0.85, "SetMinutes,1", (-818, 20)),
+    ("hour", ("1 DAY =", "1 HOUR"), [0.62, 0.64, 0.66], 0.02, "SetMinutes,60", (-884, 20)),
+]
+BUTTON_W, BUTTON_H = 62, 24
+
+
+def worded(lines, size):
+    """The words of a button, white on black, as many texels as its face (4 a unit), mirrored left to right: a face
+    looking west has its texture's u going to the right of one who looks at it."""
+    from PIL import Image, ImageDraw, ImageFont
+    w, h = size
+    image = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 36)
+    for i, line in enumerate(lines):
+        left, top, right, bottom = draw.textbbox((0, 0), line, font=font)
+        draw.text(((w - (right - left)) / 2 - left, h * (0.27 + 0.48 * i) - (bottom + top) / 2), line, font=font, fill=255)
+    return np.asarray(image, dtype=float)[:, ::-1] / 255
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -202,14 +228,16 @@ def textures():
     # Black paint, as dark as paint gets
     out["black"] = (paint[:, :, None] * np.array([0.025, 0.025, 0.025]), None)
 
-    # Buttons for the time of day, in its colours: dawn, noon, dusk, night
-    for name, color in [("dawn", [0.80, 0.42, 0.14]), ("noon", [0.86, 0.80, 0.52]), ("dusk", [0.50, 0.10, 0.20]),
-                        ("night", [0.04, 0.06, 0.22])]:
-        out["button_" + name] = (paint[:, :, None] * np.array(color), None)
-    # And for how fast it goes, from grey (still) to bright (fast)
-    for name, color in [("still", [0.10, 0.10, 0.10]), ("slow", [0.20, 0.36, 0.26]), ("usual", [0.62, 0.64, 0.66]),
-                        ("fast", [0.90, 0.88, 0.30])]:
-        out["button_" + name] = (paint[:, :, None] * np.array(color), None)
+    # The buttons for the time of day, each with its words where its face lies on the texture (u = 4 y, v = -4 z)
+    for name, lines, color, ink, _, (y0, z0) in BUTTONS:
+        words = worded(lines, (4 * BUTTON_W, 4 * BUTTON_H))
+        k = paint.shape[0]
+        at = np.zeros((k, k))
+        rows = (np.arange(words.shape[0]) - 4 * (z0 + BUTTON_H)) % k
+        cols = (np.arange(words.shape[1]) + 4 * y0) % k
+        at[np.ix_(rows, cols)] = words
+        base = paint[:, :, None] * np.array(color)
+        out["button_" + name] = (base + at[:, :, None] * (ink - base), None)
 
     # A silvered mirror: what is not mirrored is dark
     out["mirror"] = (np.full((64, 64, 3), 0.03), None)
@@ -244,7 +272,7 @@ def materials():
         "pooltile": brush("pooltile", "tile"),
         "checker": brush("checker", "plaster"),
         **{f"button_{name}": brush(f"button_{name}", "metal")
-           for name in ("dawn", "noon", "dusk", "night", "still", "slow", "usual", "fast")},
+           for name, *_ in BUTTONS},
         "black": brush("black", "plaster"),
         # (silvered glass as the game makes it, as HL2's reflective glass: a picture of what a mirrored camera sees,
         # nothing let through)
@@ -751,22 +779,15 @@ def build():
     fx, fy = round(gx + g_focus * sun_way[0]), round(gy + g_focus * sun_way[1])
     W(m.solid(box(fx - 48, fy - 48, 0, fx + 48, fy + 48, plate), faced(up=stone, other=plaster)))
 
-    # Beside the way in, the time of day: buttons for dawn, noon, dusk and night, and above them for how fast it goes
-    # (Specter glass's day goes round; they tell its specter_daytime the hour, or the real minutes a day takes)
+    # Beside the way in, the time of day: buttons that say what they do (Specter glass's day goes round; they tell its
+    # specter_daytime the time, or the real minutes a day takes)
     m.entity({"classname": "specter_daytime", "targetname": "daytime", "origin": "128 -820 120"})
     W(m.solid(box(120, -884, 0, 136, -756, 104), plaster))
     keys = {"classname": "func_button", "spawnflags": "1025", "speed": "5", "wait": "1", "lip": "0",
             "movedir": "0 0 0", "sounds": "0", "rendercolor": "255 255 255", "renderamt": "255"}
-    for i, (name, hour) in enumerate([("night", 0), ("dusk", 18), ("noon", 12), ("dawn", 6)]):
-        y0 = -876 + 30 * i
-        m.entity(dict(keys), [m.solid(box(116, y0, 32, 120, y0 + 24, 56), own("button_" + name))],
-                 [("OnPressed", f"daytime,SetTime,{hour},0,-1")])
-    for i, (name, said) in enumerate([("still", "Stop,"), ("slow", "SetMinutes,120"), ("usual", "SetMinutes,24"),
-                                      ("fast", "SetMinutes,2")]):
-        y0 = -876 + 30 * i
-        go = [] if name == "still" else [("OnPressed", "daytime,Go,,0,-1")]
-        m.entity(dict(keys), [m.solid(box(116, y0, 68, 120, y0 + 24, 92), own("button_" + name))],
-                 [("OnPressed", f"daytime,{said},0,-1"), *go])
+    for name, _, _, _, said, (y0, z0) in BUTTONS:
+        m.entity(dict(keys), [m.solid(box(116, y0, z0, 120, y0 + BUTTON_W, z0 + BUTTON_H), own("button_" + name))],
+                 [("OnPressed", f"daytime,{said},0,-1")])
 
     # North-east, a pitch dark room: no lamp, no window, white inside; in by a passage painted black that turns three
     # times, so no light from outside gets in (what does is under a hundred-thousandth of it). Glass on a table in the

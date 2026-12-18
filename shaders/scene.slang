@@ -108,6 +108,7 @@ struct Material
     int detail;     // the texture that lies over the others, or -1
     float often;    // how often it does for each time that they do,
     float detailed; // and how much of it counts
+    float eta;      // a clear solid's index, exactly; 0: as how much its faces give back says, to a 255th
 };
 
 // How long it takes until something that is now known of a surface is all that is seen, in seconds

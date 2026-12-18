@@ -87,19 +87,26 @@ It is off in the game as it comes: start it with
 needs neither.
 
 - **Specter glass:** prisms, lenses, balls, slabs and rods of real kinds of glass and gems, smooth, to spawn, carry with
-  the physics gun and change (hold C, right-click one). With it comes a time of day that goes round; it and how fast
-  it goes are set in the Q menu (Utilities, Specter, Time of day), from the console (`specter_daytime_set 18:30`,
-  `specter_daytime_minutes 4`, `specter_daytime_speed 60`, `specter_daytime_faster`, `specter_daytime_slower`) or by a
-  map's buttons, through a `specter_daytime` entity (inputs `SetTime`, `SetMinutes`, `SetSpeed`, `Faster`, `Slower`,
-  `Stop`, `Go`).
+  the physics gun and change (hold C, right-click one). With it comes a time of day that goes round. The time and how
+  many real minutes a day takes are set in the Q menu (Utilities, Specter, Time of day), from the console
+  (`specter_time 18:30`, or `midnight`, `morning`, `noon`, `evening`; `specter_day_minutes 10`, 0 stands still) or by a
+  map's buttons, through a `specter_daytime` entity (inputs `SetTime evening`, `SetMinutes 10`).
 - **Specter together:** for playing with friends in your game. The server sends a friend the world every tick and shows
   it to them two ticks late instead of 100 ms; the map and the Lua go over at 256 KB a second or more; of your Workshop
   add-ons a friend gets only those whose models or materials are in the world: before they come in, and the rest as
   they are spawned. Q menu, Utilities, Specter, Together.
 
-`tools/friend/Get Specter.bat` is for a friend: it gets the newest release's `specter-gmod.zip` (made by
-`tools/friend/package.py`) and puts Specter, the showcase map and both add-ons into their Garry's Mod, keeping any
-Specter that was there aside.
+**For a friend.** Specter keeps itself up to date: each start of the game takes the newest release first.
+
+- Windows: `tools/friend/Get Specter.bat` (also on each release) gets the newest release's `specter-gmod.zip` and puts
+  Specter, the showcase map and both add-ons into their Garry's Mod, keeping any Specter that was there aside. Then
+  the *Garry's Mod with Specter* shortcut on the desktop starts the game, after taking any newer Specter.
+- Linux, through Proton (the game's 64-bit Windows build; Compatibility: Proton Experimental, Betas: x86-64):
+  `curl -fsSL https://raw.githubusercontent.com/worldshapergame/specter/main/tools/friend/get_specter.sh | bash`
+  does the same with `specter-gmod.tar.gz`, then says what to put in the game's launch options once
+  (`".../bin/win64/specter_update.sh" %command%`).
+
+`tools/friend/package.py` makes both packages; `tools/friend/release.py` puts them out as a new test release.
 
 ## Layout
 

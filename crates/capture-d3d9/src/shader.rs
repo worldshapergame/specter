@@ -1982,10 +1982,11 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
                 seen = true;
                 look.glow.plain[i] = known.max(0.0);
             }
-            // (with a dye that leaves a colour out, the texture's is nothing there; with one of the texture's colours
-            // alone, what does not have it has nothing of it)
+            // (a colour it makes nothing of, as a tint of pure blue makes of red, or a dye that leaves a colour out: the
+            // texture's is nothing there; with one of the texture's colours alone, what does not have it has nothing
+            // of it)
             (Some(_), Value { known: Some(known), .. })
-                if (given.dye.is_some() && known.abs() <= LEAST) || given.channel.is_some() => {}
+                if known.abs() <= LEAST || given.channel.is_some() => {}
             (Some(_), _) => return None,
             (None, _) => return None,
         }
@@ -2360,6 +2361,36 @@ pub(crate) mod tests {
             .expect("a look");
         assert_eq!((painted.tint, painted.glow), (Share::default(), plain([1.0, 0.25, 0.5])));
         assert_eq!(painted.paint, Some((TEXCOORD, 2)));
+    }
+
+    /// A texture tinted with a pure colour, which leaves some colours out altogether: it is that colour, not black,
+    /// and not what cannot be told. (Glass of deep blue said so, and showed black)
+    #[test]
+    fn a_texture_tinted_with_a_pure_colour() {
+        use register::*;
+        let [declare, sample] = texture();
+        let code = shader(
+            PIXEL,
+            &[
+                declare,
+                sample,
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 0, ALL), from(TEMPORARY, 0, PLAIN), from(CONSTANT, 1, PLAIN)],
+                ),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 0, RGB), from(TEMPORARY, 0, PLAIN), from(ADDRESS, 2, PLAIN)],
+                ),
+                step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 0, PLAIN)]),
+            ],
+        );
+        for color in [[0.0, 0.5, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.8]] {
+            let constants = [[0.0; 4], [color[0], color[1], color[2], 0.9]];
+            let seen = look(&code, &constants, &[], &[], &Traits::default()).expect("a look");
+            assert_eq!((seen.tint, seen.glow), (plain(color), Share::default()), "{color:?}");
+            assert_eq!((seen.texture, seen.alpha), (Some(0), Alpha::Texture(0.9)));
+        }
     }
 
     /// A loop that adds light, left early on a texture's red: the texture is still what is seen.

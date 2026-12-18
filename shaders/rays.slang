@@ -604,7 +604,10 @@ float3 nearFace(Material m, float3 wavy, float3 along, float eta, float2 random)
 // (as a pane's glass is, surface.slang's throughPane).
 float mediumEta(Material m)
 {
-    return (m.flags & MATERIAL_SOLID) != 0 ? indexOf(float(m.gloss >> 8 & 0xff) / 255) : WATER_ETA;
+    if ((m.flags & MATERIAL_SOLID) == 0)
+        return WATER_ETA;
+    // (as a byte of its gloss, an index goes in steps of 0.03: a lens's focus jumped as its index was slid)
+    return m.eta > 0 ? m.eta : indexOf(float(m.gloss >> 8 & 0xff) / 255);
 }
 
 // How many times slower light at `band` is in a medium, as mediumEta has it for all wavelengths at once: in water as
