@@ -273,7 +273,9 @@ uint32_t specter_ngx_between(VkCommandBuffer commands, SpecterFeature* feature, 
     std::memcpy(more.prevClipToClip, in->from_before, sizeof more.prevClipToClip);
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) more.clipToLensClip[i][j] = i == j ? 1.0f : 0.0f;
-    more.mvecScale[0] = more.mvecScale[1] = 1.0f;
+    // (DLSS-G reads motion in parts of the picture, -1 to 1; Specter's is in pixels of the traced picture)
+    more.mvecScale[0] = 1.0f / static_cast<float>(in->motion.width);
+    more.mvecScale[1] = 1.0f / static_cast<float>(in->motion.height);
     std::memcpy(more.cameraPos, in->position, sizeof more.cameraPos);
     std::memcpy(more.cameraUp, in->up, sizeof more.cameraUp);
     std::memcpy(more.cameraRight, in->right, sizeof more.cameraRight);

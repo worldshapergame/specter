@@ -646,7 +646,8 @@ mod tests {
     }
 
     /// The warp kernel on the card, against pinhole cameras worked out here: a camera turned since the frame was made
-    /// sees, at each pixel, what the frame's camera saw along the same way; the game's panels stay where they are.
+    /// sees, at each pixel, what the frame's camera saw along the same way; the game's panels stay where they are, and
+    /// where the way leads under one, the game's frame is shown as it is.
     /// Needs a Vulkan card: `cargo test -p specter-present --release -- --ignored`.
     #[test]
     #[ignore = "needs a Vulkan card"]
@@ -665,10 +666,22 @@ mod tests {
                 let pixel = &output[4 * (y * WIDE + x) as usize..][..4];
                 let got = |c: usize| f32::from(pixel[c]) / 255.0;
                 // The panel unturned, the scene turned: the ramp read where the frame's camera saw this way
+                let from = project(&made, ray(&shown, at));
+                // (how far into the panel the way leads, in texels: sampled smoothly, it takes in some of the panel
+                // from half a texel outside it on; within a texel of its edge, how much is too little to tell)
+                let into = |v: f32, [low, high]: [u32; 2], n: u32| {
+                    let v = v * n as f32;
+                    (v - (low as f32 - 0.5)).min(high as f32 + 0.5 - v)
+                };
+                let deep = into(from[0], PANEL.0, WIDE).min(into(from[1], PANEL.1, HIGH));
                 let (want, blue) = if in_panel(x, y) {
                     (at, 1.0)
+                } else if deep > -0.5 && deep < 1.0 {
+                    continue;
+                } else if deep >= 1.0 {
+                    // (taken from under the panel: the frame as it is)
+                    (at, 0.25)
                 } else {
-                    let from = project(&made, ray(&shown, at));
                     let inside =
                         |v: f32, n: u32| (1.0 / n as f32..=1.0 - 1.0 / n as f32).contains(&v);
                     if !inside(from[0], WIDE) || !inside(from[1], HIGH) {
@@ -700,10 +713,15 @@ mod tests {
     /// Where the near block is in the game's frame, across and down, and how far it goes right in a frame.
     const BLOCK: ([u32; 2], [u32; 2]) = ([60, 92], [40, 80]);
     const BLOCK_MOVES: f32 = 8.0;
+    /// Texels the renderer marks as not seen in its frame before (a motion from outside the picture): on the far ramp,
+    /// inside the block and at its edge.
+    const FRESH: [(u32, u32); 3] = [(20, 20), (75, 60), (91, 45)];
 
     /// A frame made between the game's, half a frame on: a near block moving right over a far ramp is carried on
     /// along its motion, in front of the ramp where it moves onto it, and what it moved off (which the game's frame
-    /// never saw) is filled from what is farther, not smeared from the block. Needs a Vulkan card: `cargo test -p specter-present --release -- --ignored`.
+    /// never saw) is filled from what is farther, not smeared from the block. Texels marked as newly seen go as those
+    /// around them: no far ramp shows through them. Needs a Vulkan card:
+    /// `cargo test -p specter-present --release -- --ignored`.
     #[test]
     #[ignore = "needs a Vulkan card"]
     fn what_moved_off_the_far_things_is_filled_from_them() {
@@ -737,6 +755,15 @@ mod tests {
                 }
             }
         }
+        // The marked texel on the ramp stays as it was
+        let (x, y) = FRESH[0];
+        let pixel = &output[4 * (y * WIDE + x) as usize..][..4];
+        let red = (x as f32 + 0.5) / WIDE as f32;
+        assert!(
+            (f32::from(pixel[0]) / 255.0 - red).abs() <= 1.5 / 255.0
+                && (f32::from(pixel[2]) / 255.0 - 0.25).abs() <= 1.0 / 255.0,
+            "marked pixel {x},{y}: {pixel:?}, want red {red}"
+        );
         eprintln!(
             "{uncovered} pixels uncovered filled from what is farther, {carried} carried on with the block"
         );
@@ -841,6 +868,10 @@ mod tests {
                         floats[3 * 4 * texels + number] = 0.5;
                     } else if case.block.is_some() {
                         floats[3 * 4 * texels + number] = 0.01;
+                    }
+                    if case.block.is_some() && FRESH.contains(&(x, y)) {
+                        floats[2 * 4 * texels + 2 * number..][..2]
+                            .copy_from_slice(&[2.0 * WIDE as f32, 2.0 * HIGH as f32]);
                     }
                 }
             }

@@ -69,12 +69,40 @@ float2 turning(Warp warp, float2 at)
     return seen(warp.before, way(warp.made, at)) - at;
 }
 
-// The motion of what is at `at`: where it was in the frame before, less where it is (0 to 1).
+// The motion of what is at `at`: where it was in the frame before, less where it is (0 to 1). What the renderer's
+// frame before did not see (at edges, where its rays went through another place of their pixels, and behind what
+// moved) it marks with a motion from outside the picture, so that nothing of it is remembered; that is no motion to
+// carry anything along. Such a place goes as the one around it that is about as near, or else as the camera turned.
 float2 moved(Warp warp, float2 at)
 {
     float2 traced = warp.sizes2.zw;
     int2 pixel = clamp(int2(at * traced), 0, int2(traced) - 1);
-    return motion.Load(int3(pixel, 0)) / traced;
+    float2 own = motion.Load(int3(pixel, 0));
+    if (all(abs(own) < traced))
+        return own / traced;
+    float here = nearness.Load(int3(pixel, 0));
+    float closest = 1e30;
+    float2 like = 0;
+    bool found = false;
+    for (int y = -2; y <= 2; y++)
+    {
+        for (int x = -2; x <= 2; x++)
+        {
+            int2 there = clamp(pixel + int2(x, y), 0, int2(traced) - 1);
+            float2 theirs = motion.Load(int3(there, 0));
+            if (any(abs(theirs) >= traced))
+                continue;
+            float thereNear = nearness.Load(int3(there, 0));
+            float apart = abs(thereNear - here) / max(max(thereNear, here), 1e-6) + 1e-3 * (x * x + y * y);
+            if (apart < closest)
+            {
+                closest = apart;
+                like = theirs;
+                found = true;
+            }
+        }
+    }
+    return found ? like / traced : turning(warp, at);
 }
 
 // How near what is at `at` is: 1 / its distance ahead, nought for the sky.
@@ -196,8 +224,16 @@ void main(uint3 id: SV_DispatchThreadID)
                 from = (floor(best * traced) + 0.5) / traced;
             }
         }
-        // (the scene alone where there is Specter's picture: the panels over it stay out of the turned one)
-        color = scene_known && !made ? float4(scene.SampleLevel(smooth, from, 0).rgb, 1) : frame.SampleLevel(smooth, from, 0);
+        // (the scene alone where there is Specter's picture: the panels over it stay out of the turned one). Where what
+        // is taken lies under something the game drew over the scene (fire, smoke, sprites: they have no motion of
+        // Specter's), the game's own frame is shown as it is, not the scene without it.
+        if (scene_known && !made)
+        {
+            float3 sceneFrom = scene.SampleLevel(smooth, from, 0).rgb;
+            color = differs(frame.SampleLevel(smooth, from, 0).rgb, sceneFrom) ? here : float4(sceneFrom, 1);
+        }
+        else
+            color = frame.SampleLevel(smooth, from, 0);
     }
     if ((warp.flags & ENCODE) != 0)
         color.rgb = float3(encode(color.r), encode(color.g), encode(color.b));
