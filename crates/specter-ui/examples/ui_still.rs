@@ -249,11 +249,16 @@ fn main() -> Any<()> {
                 30,
             ),
         ];
-        // (the pointer round an ellipse over the panel, a frame each twelfth of a second)
+        // (the pointer round an ellipse over the panel, a frame each twelfth of a second; at an eighth and five eighths of
+        // the way round it presses, on rows with no track, and lets go off the panel, so nothing is set)
         for at in 0..film {
             let turn = std::f32::consts::TAU * at as f32 / film.max(1) as f32;
             let (x, y) = (190.0 + 150.0 * turn.cos(), 370.0 + 300.0 * turn.sin());
-            steps.push((format!("film-{at:02}"), format!("to {x:.0} {y:.0}\n"), 0));
+            let mut script = format!("to {x:.0} {y:.0}\n");
+            if film >= 8 && (at == film / 8 || at == film * 5 / 8) {
+                script += &format!("down\nto -50 -50\nup\nto {x:.0} {y:.0}\n");
+            }
+            steps.push((format!("film-{at:02}"), script, 0));
         }
         steps.push(("closed".to_owned(), "key 1B\nwait 1\nkey 1B\n".to_owned(), 4));
         // (film frames are written once the film is over, so writing them does not hold the next one up)

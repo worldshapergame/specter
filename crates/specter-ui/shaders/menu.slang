@@ -54,15 +54,20 @@ struct Push {
     uint slot;      // where in `seen` this frame adds up
     float light;    // the glass's way, 0 smoky to 1 milky
     float cut;      // how far the panel's corners are cut off, in pixels
-    uint look;      // 0 plain, 1 liquid, 2 shards
-    uint parts;     // which parts of the glass are drawn: 1 the frame (or rim), 2 the body, 4 the small things
+    uint kind;      // the look (0 plain, 1 liquid, 2 caustics), and over 8 bits which parts of the glass are drawn
     float frame;    // how wide the frame is, in pixels
     float time;     // seconds since the menu opened
     float3 eye;     // where the eye is, in the shot's pixels, z towards it
-    float drift;    // how far round the room's light has gone, in radians
     float2 tilt;    // how the glass leans towards the pointer, each way -1 to 1
+    float stir;     // how much the pointer stirs the glass, 0 to 1
+    float3 splash;  // where the pointer was last pressed, in the shot's pixels, and how many seconds ago
 };
 [[vk::push_constant]] ConstantBuffer<Push> push;
+
+uint lookAsked() { return push.kind & 0xffu; }
+
+// Which parts of the glass are drawn: 1 the frame (or rim), 2 the body, 4 the small things.
+uint partsDrawn() { return (push.kind >> 8) & 0xffu; }
 
 static const int RADIUS = 24;
 static const float SIGMA = 10.0;
@@ -328,7 +333,7 @@ float3 surface(int2 at, int2 place, float3 frost)
     float2 far = size - middle;
     float near = min(min(middle.x, middle.y), min(far.x, far.y));
     float corner = (min(min(middle.x + middle.y, far.x + middle.y), min(middle.x + far.y, far.x + far.y)) - push.cut);
-    if ((push.parts & 1) != 0 && min(near, corner * SQRT_HALF) < (RIM_OUTER + RIM_INNER) * s + 1)
+    if ((partsDrawn() & 1) != 0 && min(near, corner * SQRT_HALF) < (RIM_OUTER + RIM_INNER) * s + 1)
     {
         light = lightOf(frosted(place));
         around = true;
@@ -365,7 +370,7 @@ float3 surface(int2 at, int2 place, float3 frost)
     }
     // The small things' faces, as the menu cut them
     float4 cut = 0;
-    if ((push.parts & 4) != 0)
+    if ((partsDrawn() & 4) != 0)
         cut = relief[at];
     if (cut.a > 0)
     {
@@ -377,21 +382,19 @@ float3 surface(int2 at, int2 place, float3 frost)
     return color;
 }
 
-// ---- The liquid and shard looks ----
+// ---- The liquid and caustic looks ----
 // All of the panel is coated metal or glass, whose colours are those of what its coat gives back at each wavelength
 // (optics.slang's coated: interference in layers thinner than light's waves): of the light of a room around it, soft
 // and drifting, of a small bright light, and of the game's picture around, blurred. What a clear face does not give back
 // goes on through it, bent as `throughBands` has it. The glass leans a little towards the pointer.
 //
 // Liquid: rippling glass with a thin layer of titania that flows, rounding off at its edge as a drop of it does; the
-// small things beads of titanium, coloured as it is by a layer of its oxide. Shards: a mosaic of triangles of glass, each with its own tilt and its own
-// dichroic coat (pairs of titania and silica at a wavelength of its own), meeting edge to edge with no seam between;
-// smaller ones round the edge leaning out; the small things gems cut from the shard they lie on.
+// small things beads of titanium, coloured as it is by a layer of its oxide. Caustics: the game's own light, gathered
+// by a rippling slab of titania onto a frosted sheet before it (see `caustics`).
 
-// What a coat is: one layer of titania on titanium, one on window glass, or pairs of titania and silica on window glass.
+// What a coat is: one layer of titania on titanium, or on window glass.
 static const uint ON_METAL = 0;
 static const uint ON_GLASS = 1;
-static const uint STACKED = 2;
 
 // How far the glass leans towards the pointer at most: 8 degrees (its tangent).
 static const float TILT_TAN = 0.14054083;
@@ -402,11 +405,12 @@ static const float GLASS_KEPT = 0.55;
 
 // The room in front of the screen, which the glass gives back (what lies behind the glass is the game's picture, which
 // comes through it): a soft round light 18 degrees across its middle, fading out to 36, its way going round KEY_WAY,
-// DRIFT off it, once each turn of `push.drift`; a small bright light 2.5 degrees across, fading out to 5; the room's
+// DRIFT off it, once each DRIFT_TURN seconds; a small bright light 2.5 degrees across, fading out to 5; the room's
 // walls, ROOM_ABOVE bright above and ROOM_BELOW below; and the screen's own light on them, GAME_SPILL of the game's
 // picture round the glass. Ways as `push.eye`'s: x right, y down the screen, z towards the eye.
 static const float2 KEY_WAY = float2(-0.27, -0.04);
 static const float DRIFT = 0.26;
+static const float DRIFT_TURN = 12.0;
 static const float KEY = 1.4;
 static const float KEY_COS = 0.95105652;
 static const float KEY_SOFT_COS = 0.80901699;
@@ -428,41 +432,8 @@ static const float SWELL = 0.06;
 // outline.
 static const float RIM_LEAN = 0.9;
 
-// The shard look: how wide shards are, those round the edge, how far their corners are moved off a square grid (against
-// its step; at most 1, so a cell's triangles reach no further than half its neighbours), how much each tilts (a sine),
-// how much those round the edge lean out; and the coats' wavelengths, shortest and longest, and how many pairs of layers
-// each has.
-static const float SHARD = 72.0;
-static const float EDGE_SHARD = 26.0;
-static const float JITTER = 0.5;
-static const float SHARD_TILT = 0.12;
-static const float EDGE_LEAN = 0.32;
-static const float DESIGN_SHORT = 450.0;
-static const float DESIGN_LONG = 720.0;
-static const uint DESIGN_PAIRS = 3;
-
-uint hashed(uint x)
-{
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
-
-uint hashedAt(int2 cell, uint seed)
-{
-    return hashed(uint(cell.x) * 0x9e3779b9u ^ hashed(uint(cell.y) + seed * 0x632be5abu));
-}
-
-float2 unitPair(uint h)
-{
-    return float2(h & 0xffffu, h >> 16) / 65535.0;
-}
-
 // What a coat gives back at each of the eight wavelengths of light coming at `upright` (the cosine of its angle to the
-// normal): `size` is the layer's thickness in nanometres, or for pairs the wavelength each is a quarter wave at.
+// normal): `size` is the layer's thickness in nanometres.
 Bands coat(float upright, uint kind, float size, uint pairs)
 {
     float4 low = 0, high = 0;
@@ -473,14 +444,7 @@ Bands coat(float upright, uint kind, float size, uint pairs)
         float2 under = kind == ON_METAL
             ? float2(atBand(TITANIUM_N_LOW, TITANIUM_N_HIGH, band), atBand(TITANIUM_K_LOW, TITANIUM_K_HIGH, band))
             : float2(atBand(WINDOW_N_LOW, WINDOW_N_HIGH, band), 0);
-        float2 first = float2(titania, size);
-        float2 second = float2(1, 0);
-        if (kind == STACKED)
-        {
-            first.y = size / (4 * TITANIA_N_HIGH.x);
-            second = float2(atBand(SILICA_N_LOW, SILICA_N_HIGH, band), size / (4 * SILICA_N_HIGH.x));
-        }
-        float given = coated(upright, first, second, pairs, under, wave);
+        float given = coated(upright, float2(titania, size), float2(1, 0), pairs, under, wave);
         if (band < 4)
             low[band] = given;
         else
@@ -492,7 +456,8 @@ Bands coat(float upright, uint kind, float size, uint pairs)
 // The light coming from the way `dir`, where the game's picture around gives `around`.
 Bands lightFrom(float3 dir, Bands around)
 {
-    float3 key = normalize(float3(KEY_WAY + DRIFT * float2(cos(push.drift), sin(push.drift)), 1));
+    float turn = push.time * (6.2831853 / DRIFT_TURN);
+    float3 key = normalize(float3(KEY_WAY + DRIFT * float2(cos(turn), sin(turn)), 1));
     float shine = KEY * smoothstep(KEY_SOFT_COS, KEY_COS, dot(dir, key));
     shine += GLINT * smoothstep(GLINT_SOFT_COS, GLINT_COS, dot(dir, GLINT_WAY));
     float walls = lerp(ROOM_ABOVE, ROOM_BELOW, smoothstep(-0.5, 0.5, dir.y));
@@ -554,14 +519,14 @@ float3 liquid(int2 at, int2 place, float3 frost, float4 cut)
     // (the ripples, and round the edge the glass rounding off: one face, leaning both ways)
     float2 lean = float2(0, 0);
     bool lit = false;
-    if ((push.parts & 2) != 0)
+    if ((partsDrawn() & 2) != 0)
     {
         lean = -swellAt(p / s);
         lit = true;
     }
     float2 out;
     float near = outline(p, out);
-    if ((push.parts & 1) != 0 && near < push.frame)
+    if ((partsDrawn() & 1) != 0 && near < push.frame)
     {
         float edge = 1 - max(near, 0) / push.frame;
         lean = lerp(lean, out * RIM_LEAN, edge);
@@ -572,7 +537,7 @@ float3 liquid(int2 at, int2 place, float3 frost, float4 cut)
         float3 normal = tilted(float3(lean, sqrt(saturate(1 - dot(lean, lean)))));
         light = shade(normal, view, point, around, aroundLight, ON_GLASS, film, 1, true);
     }
-    if ((push.parts & 4) != 0 && cut.a > 0)
+    if ((partsDrawn() & 4) != 0 && cut.a > 0)
     {
         float2 lean = (cut.rg * 255 - 128) / 127;
         float3 normal = tilted(float3(lean, sqrt(saturate(1 - dot(lean, lean)))));
@@ -582,61 +547,111 @@ float3 liquid(int2 at, int2 place, float3 frost, float4 cut)
     return light.color();
 }
 
-// Which shard of a mosaic of triangles `size` wide `at` lies in, their corners moved off a square grid.
-uint shardAt(float2 at, float size, uint seed)
+// The caustic look. The game's light comes out of the screen through a slab of titania whose face ripples, onto a thin
+// frosted sheet before it, which the eye sees. Where the ripples gather the light the sheet glows, where they spread it
+// the sheet is dim; each wavelength is bent by its own index, so the lines where light gathers part into colours. Seen
+// through the sheet the game wavers, smoky. The face also gives back the room. As the pointer moves it stirs the face,
+// a press sends a ring of ripples out from where it was, and round the edge the slab takes in the game's light around
+// the panel and glows with it.
+//
+// A ripple is given by how hard it gathers light: what its face does to the sheet at its steepest bend, against the
+// sheet's distance (1 brings parallel light to a line on the sheet). In pixels at the menu's usual size, each of
+// WAVES: its way (x, y), its length and how fast it goes; then how hard each of them gathers.
+static const float4 WAVES[4] = {
+    float4(0.8, 0.6, 150.0, 22.0),
+    float4(-0.5, 0.8660254, 110.0, 17.0),
+    float4(0.9659258, -0.2588190, 84.0, 27.0),
+    float4(-0.9063078, -0.4226183, 63.0, 14.0),
+};
+static const float4 WAVE_GATHER = float4(0.45, 0.4, 0.35, 0.3);
+// The pointer's ripples: their length, speed, how far out they reach (to 1/e), and how hard they gather still and stirred.
+static const float RIPPLE_LONG = 30.0;
+static const float RIPPLE_SPEED = 70.0;
+static const float RIPPLE_REACH = 90.0;
+static const float RIPPLE_STILL = 0.3;
+static const float RIPPLE_STIRRED = 1.2;
+// A press's ring: its ripples' length, how fast it goes out, how wide it is, how long it takes to calm (to 1/e), and
+// how hard it gathers.
+static const float SPLASH_RIPPLE = 22.0;
+static const float SPLASH_SPEED = 260.0;
+static const float SPLASH_WIDE = 18.0;
+static const float SPLASH_CALM = 0.9;
+static const float SPLASH_GATHER = 1.6;
+// The sheet: how much light it gathers at most, from where its lines would be sharp (1/SHEET_SOFT), and how much of the
+// game's light reaches it as caustics, and as the game seen through it.
+static const float SHEET_SOFT = 0.12;
+static const float GATHERED = 0.75;
+static const float SEEN = 0.3;
+// How steep the face is against how far its light lands aside (a sine for each pixel); the slab's edge: how far it
+// takes in light from (beyond the frame), how much of it glows out, and how far the view through it bends outwards.
+static const float FACE_STEEP = 0.012;
+static const float EDGE_REACH = 8.0;
+static const float EDGE_GLOW = 1.1;
+static const float EDGE_BEND = 14.0;
+
+// What a ripple of the face does at a point, as `gather` adds them up: how far (in pixels at the usual size) light lands
+// aside on the sheet, and how the landing places spread (the bend: xx, yy and xy, the sheet's distance taken as 1).
+struct Gather
 {
-    float2 grid = at / size;
-    // (only the cell `at` is in and its neighbours on the nearer sides reach it)
-    int2 first = int2(floor(grid)) - int2(step(frac(grid), float2(0.5)));
-    float2 corners[9];
-    for (int j = 0; j < 3; j++)
-    {
-        for (int i = 0; i < 3; i++)
-        {
-            int2 c = first + int2(i, j);
-            corners[j * 3 + i] = (float2(c) + (unitPair(hashedAt(c, seed)) - 0.5) * JITTER) * size;
-        }
-    }
-    // (inside a triangle every edge has `at` on its left; outside one, at least one has it on its right)
-    float most = -1e30;
-    uint which = 0;
-    for (int j = 0; j < 2; j++)
-    {
-        for (int i = 0; i < 2; i++)
-        {
-            uint h = hashedAt(first + int2(i, j), seed + 17);
-            float2 a = corners[j * 3 + i], b = corners[j * 3 + i + 1];
-            float2 c = corners[j * 3 + i + 3], d = corners[j * 3 + i + 4];
-            // (each square in two, along one diagonal or the other)
-            float2 tri[6];
-            if ((h & 1) != 0)
-            {
-                tri[0] = a; tri[1] = b; tri[2] = d; tri[3] = a; tri[4] = d; tri[5] = c;
-            }
-            else
-            {
-                tri[0] = a; tri[1] = b; tri[2] = c; tri[3] = b; tri[4] = d; tri[5] = c;
-            }
-            for (uint t = 0; t < 2; t++)
-            {
-                float least = 1e30;
-                for (uint e = 0; e < 3; e++)
-                {
-                    float2 edge = tri[t * 3 + (e + 1) % 3] - tri[t * 3 + e], off = at - tri[t * 3 + e];
-                    least = min(least, edge.x * off.y - edge.y * off.x);
-                }
-                if (least > most)
-                {
-                    most = least;
-                    which = h ^ (t * 0x5bd1e995u);
-                }
-            }
-        }
-    }
-    return which;
+    float2 aside;
+    float3 bend;
+};
+
+// A straight ripple: its way, its wavenumber (radians a pixel), its phase here, and how hard it gathers.
+void straight(inout Gather g, float2 way, float wavenumber, float phase, float hard)
+{
+    g.aside += way * (hard / wavenumber * cos(phase));
+    g.bend -= float3(way * way, way.x * way.y) * (hard * sin(phase));
 }
 
-float3 shards(int2 at, int2 place, float3 frost, float4 cut)
+// A round ripple about a middle `off` away: its wavenumber, phase here, and how hard it gathers here.
+void ringed(inout Gather g, float2 off, float wavenumber, float phase, float hard)
+{
+    float far = max(length(off), 1e-3);
+    float2 way = off / far;
+    float slope = hard / wavenumber * cos(phase);
+    float curve = -hard * sin(phase);
+    g.aside += way * slope;
+    float3 along = float3(way * way, way.x * way.y);
+    g.bend += along * curve + (float3(1, 1, 0) - along) * (slope / far);
+}
+
+// The face's ripples at `at` (in pixels at the usual size, `pointer` and the press's place likewise).
+Gather gather(float2 at, float2 pointer, float3 splash)
+{
+    Gather g = { float2(0, 0), float3(0, 0, 0) };
+    float t = push.time;
+    if ((partsDrawn() & 2) != 0)
+    {
+        for (uint k = 0; k < 4; k++)
+        {
+            float wavenumber = 6.2831853 / WAVES[k].z;
+            float phase = wavenumber * (dot(at, WAVES[k].xy) - WAVES[k].w * t) + 1.7 * k;
+            straight(g, WAVES[k].xy, wavenumber, phase, WAVE_GATHER[k]);
+        }
+    }
+    float2 off = at - pointer;
+    float far = length(off);
+    if (pointer.x > -1e3 && far < RIPPLE_REACH * 4)
+    {
+        float wavenumber = 6.2831853 / RIPPLE_LONG;
+        float fade = smoothstep(0.0, 12.0, far) * exp(-far / RIPPLE_REACH);
+        ringed(g, off, wavenumber, wavenumber * (far - RIPPLE_SPEED * t),
+            fade * lerp(RIPPLE_STILL, RIPPLE_STIRRED, push.stir));
+    }
+    float2 from = at - splash.xy;
+    float reached = splash.z * SPLASH_SPEED;
+    float past = (length(from) - reached) / SPLASH_WIDE;
+    if (splash.z < 4 * SPLASH_CALM && abs(past) < 3)
+    {
+        float wavenumber = 6.2831853 / SPLASH_RIPPLE;
+        float hard = SPLASH_GATHER * exp(-past * past - splash.z / SPLASH_CALM) * smoothstep(0.0, 12.0, length(from));
+        ringed(g, from, wavenumber, wavenumber * (length(from) - reached), hard);
+    }
+    return g;
+}
+
+float3 caustics(int2 at, int2 place, float3 frost, float4 cut)
 {
     float s = push.scale;
     float2 p = float2(at) + 0.5;
@@ -644,43 +659,66 @@ float3 shards(int2 at, int2 place, float3 frost, float4 cut)
     float3 view = normalize(push.eye - float3(point, 0));
     float3 aroundLight = lightOf(frost);
     Bands around = spectrum(aroundLight);
+    float2 corner = float2(push.corner);
+    float2 pointer = float2(-1e4, -1e4);
+    if (push.cursor.x >= 0)
+        pointer = (push.cursor - corner) / s;
+    Gather g = gather(p / s, pointer, float3((push.splash.xy - corner) / s, push.splash.z));
+    float2 lean = g.aside * FACE_STEEP;
+    float2 aside = g.aside * s;
+    // (round the edge: the face leans out, the view bends out, and the game's light around comes in)
     float2 out;
     float near = outline(p, out);
-    bool edge = (push.parts & 1) != 0 && near < push.frame;
-    uint which = shardAt(p, (edge ? EDGE_SHARD : SHARD) * s, edge ? 7u : 1u);
-    float2 tilt = (unitPair(hashed(which)) - 0.5) * 2 * SHARD_TILT;
-    if (edge)
-        tilt += out * EDGE_LEAN;
-    // (each its own coat: three pairs of layers three quarters of a wave thick at a wavelength from DESIGN_SHORT to
-    // DESIGN_LONG, which give back a narrow band round it, and round three fifths of it: blue, green, red, crimson,
-    // violet)
-    float design = 3 * lerp(DESIGN_SHORT, DESIGN_LONG, float(hashed(which + 3) & 0xffffu) / 65535.0);
-    uint pairs = DESIGN_PAIRS;
-    Bands light = spectrum(aroundLight);
-    if ((push.parts & (edge ? 1u : 2u)) != 0)
+    float edge = 0;
+    if ((partsDrawn() & 1) != 0 && near < push.frame)
     {
-        float3 normal = tilted(float3(tilt, sqrt(saturate(1 - dot(tilt, tilt)))));
-        light = shade(normal, view, point, around, aroundLight, STACKED, design, pairs, true);
+        edge = 1 - max(near, 0) / push.frame;
+        lean = lerp(lean, out * RIM_LEAN, edge);
+        aside += out * (EDGE_BEND * s * edge);
     }
-    if ((push.parts & 4) != 0 && cut.a > 0)
+    // (how much each wavelength gathers: its own index, against the middle one's)
+    float3 b = g.bend;
+    Bands gathered = Bands(0);
+    for (uint band = 0; band < 8; band++)
     {
-        float2 lean = (cut.rg * 255 - 128) / 127 + tilt * 0.5;
-        float3 normal = tilted(float3(lean, sqrt(saturate(1 - dot(lean, lean)))));
-        Bands gem = shade(normal, view, point, around, aroundLight, STACKED, design, pairs, true);
+        float r = (atBand(TITANIA_N_LOW, TITANIA_N_HIGH, band) - 1) / (TITANIA_N_HIGH.x - 1);
+        float spread = (1 + r * b.x) * (1 + r * b.y) - r * r * b.z * b.z;
+        float most = rsqrt(spread * spread + SHEET_SOFT * SHEET_SOFT);
+        if (band < 4)
+            gathered.low[band] = most;
+        else
+            gathered.high[band - 4] = most;
+    }
+    float3 behind = lightOf(frosted(int2(floor(point + aside))));
+    Bands light = spectrum(behind) * gathered * GATHERED + spectrum(lightAt(point + aside * 0.5)) * SEEN;
+    if (edge > 0)
+    {
+        float3 beyond = lightOf(frosted(int2(floor(point + out * (push.frame + EDGE_REACH * s)))));
+        light = light + spectrum(beyond) * (EDGE_GLOW * edge * edge);
+    }
+    float3 normal = tilted(float3(lean, sqrt(saturate(1 - dot(lean, lean)))));
+    float on;
+    float given = dielectric(dot(normal, view), atBand(TITANIA_N_LOW, TITANIA_N_HIGH, 4), on);
+    light = light + lightFrom(reflect(-view, normal), around) * given;
+    if ((partsDrawn() & 4) != 0 && cut.a > 0)
+    {
+        float2 part = (cut.rg * 255 - 128) / 127 + lean * 0.5;
+        float3 face = tilted(float3(part, sqrt(saturate(1 - dot(part, part)))));
+        Bands gem = shade(face, view, point, around, aroundLight, ON_GLASS, 0, 1, true);
         light = light * (1 - cut.a) + gem * cut.a;
     }
     return light.color();
 }
 
-// The liquid or shard look's glass here, with plates under the words.
+// The liquid or caustic look's glass here, with plates under the words.
 float3 looked(int2 at, int2 place, float3 frost)
 {
     float4 cut = relief[at];
     float3 light;
-    if (push.look == 1)
+    if (lookAsked() == 1)
         light = liquid(at, place, frost, cut);
     else
-        light = shards(at, place, frost, cut);
+        light = caustics(at, place, frost, cut);
     float3 shown = shownOf(light);
     // (frosted one way, as the plain look's glass, with a little of the colour under it)
     if (cut.b > 0)
@@ -766,7 +804,7 @@ void main(uint3 thread: SV_DispatchThreadID) {
     float cover = mark.a * push.frost;
     float3 frost = frosted(place);
     float3 glassy;
-    if (push.look == 0)
+    if (lookAsked() == 0)
         glassy = surface(at, place, glass(frost));
     else
         glassy = looked(at, place, frost);

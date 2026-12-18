@@ -46,7 +46,7 @@ const KNOB_VEIL: f32 = 0.25;
 const CUT: f32 = 10.0;
 /// How wide the plain panel's rim of faces is (menu.slang's RIM_OUTER and RIM_INNER): rows lie inside it.
 const RIM: f32 = 10.0;
-/// How wide the frame of the liquid and shard looks is (menu.slang's frame): rows lie inside it.
+/// How wide the frame of the liquid and caustics looks is (menu.slang's frame): rows lie inside it.
 const FRAME: f32 = 16.0;
 /// How far a plate reaches round its words, and how far its corners are cut.
 const PLATE_PAD: f32 = 4.0;
@@ -257,11 +257,11 @@ impl Ui {
         CUT * self.scale
     }
 
-    /// The menu's own look (`SPECTER_MENU_LOOK`): 0 plain frosted glass, 1 liquid, 2 shards.
+    /// The menu's own look (`SPECTER_MENU_LOOK`): 0 plain frosted glass, 1 liquid, 2 caustics.
     pub fn look(&self) -> u32 {
         match settings::knob("SPECTER_MENU_LOOK").and_then(|knob| self.value(knob)).as_deref() {
             Some("plain") => 0,
-            Some("shards") => 2,
+            Some("caustics") => 2,
             _ => 1,
         }
     }
@@ -757,7 +757,7 @@ impl Ui {
         }
         let s = self.scale;
         let (width, height) = (self.canvas.width as f32, self.canvas.height as f32);
-        // (the liquid and shard looks have a thicker frame, and words on plates inside it)
+        // (the liquid and caustic looks have a thicker frame, and words on plates inside it)
         let look = self.look();
         let plain = look == 0;
         self.frame = self.frame_width();

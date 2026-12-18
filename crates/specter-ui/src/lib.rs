@@ -161,6 +161,11 @@ pub struct Menu {
     began: Instant,
     /// How the glass is tilted towards the pointer, each way -1 to 1, eased.
     tilt: (f32, f32),
+    /// Where the pointer was at the last frame, on the panel, and how much it stirs the glass (0 to 1, eased).
+    pointed: Option<(f32, f32)>,
+    stir: f32,
+    /// Where on the panel the pointer was last pressed, and when.
+    splash: Option<((f32, f32), Instant)>,
 }
 
 /// Which parts of the glass `SPECTER_UI_PARTS` asks for: 1 the frame, 2 the body, 4 the small parts; all unless it
@@ -181,8 +186,12 @@ fn parts(asked: Option<&str>) -> u32 {
 
 /// How long the glass's tilt takes to go most of the way to the pointer.
 const TILT_EASE: f32 = 0.35;
-/// How long the light the glass shows takes to go once round.
-const DRIFT: f32 = 12.0;
+/// How fast the pointer goes, in pixels a second at the menu's usual size, to stir the glass most; and how long the stir
+/// takes to go most of the way to how fast it goes.
+const STIR_SPEED: f32 = 1500.0;
+const STIR_EASE: f32 = 0.3;
+/// How long a press's splash is shown, in seconds.
+const SPLASH_LONG: f32 = 4.0;
 /// The glass's clock goes back to 0 so often, so it keeps its precision.
 const CLOCK_WRAP: f32 = 3600.0;
 
@@ -216,6 +225,9 @@ impl Menu {
             parts: parts(std::env::var("SPECTER_UI_PARTS").ok().as_deref()),
             began: Instant::now(),
             tilt: (0.0, 0.0),
+            pointed: None,
+            stir: 0.0,
+            splash: None,
         };
         if std::env::var("SPECTER_UI").is_ok_and(|value| value == "open") {
             menu.script.push_back(Step::Event(Event::Toggle));
@@ -283,6 +295,7 @@ impl Menu {
             ui.opened(now);
         }
         (self.began, self.tilt) = (now, (0.0, 0.0));
+        (self.pointed, self.stir, self.splash) = (None, 0.0, None);
     }
 
     /// The steps of the script up to the next wait.
@@ -321,7 +334,12 @@ impl Menu {
             }
             let Some(ui) = self.ui.as_mut().filter(|_| self.open) else { continue };
             let close = match step {
-                Step::Event(event) => !ui.take(event, now),
+                Step::Event(event) => {
+                    if event == Event::Button(0, true) {
+                        self.splash = Some((ui.pointer(), now));
+                    }
+                    !ui.take(event, now)
+                }
                 Step::Type(text) => {
                     for letter in text.chars() {
                         ui.take(Event::Key(0, Some(letter)), now);
@@ -386,6 +404,16 @@ impl Menu {
         let eased = 1.0 - (-since.min(0.25) / TILT_EASE).exp();
         self.tilt.0 += (want.0 - self.tilt.0) * eased;
         self.tilt.1 += (want.1 - self.tilt.1) * eased;
+        let moved = self.pointed.map_or(0.0, |(x, y)| (pointer.0 - x).hypot(pointer.1 - y));
+        self.pointed = Some(pointer);
+        let speed = (moved / since.max(1e-3) / (STIR_SPEED * ui.scale())).min(1.0);
+        self.stir += (speed - self.stir) * (1.0 - (-since.min(0.25) / STIR_EASE).exp());
+        let splash = match self.splash {
+            Some(((x, y), at)) if now.duration_since(at).as_secs_f32() < SPLASH_LONG => {
+                [corner.0 as f32 + x, corner.1 as f32 + y, now.duration_since(at).as_secs_f32()]
+            }
+            _ => [0.0, 0.0, 1000.0],
+        };
         let clock = now.duration_since(self.began).as_secs_f32() % CLOCK_WRAP;
         // (the eye is before the middle of the screen, as far from it as the screen is wide and a fifth)
         let eye = [
@@ -409,8 +437,9 @@ impl Menu {
             frame: ui.frame_width(),
             time: clock,
             eye,
-            drift: (clock / DRIFT).fract() * std::f32::consts::TAU,
             tilt: [self.tilt.0, self.tilt.1],
+            stir: self.stir,
+            splash,
         };
         let from =
             [corner.0 as i32, corner.1 as i32, corner.0 as i32 + wide, corner.1 as i32 + high];

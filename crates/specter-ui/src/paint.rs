@@ -37,14 +37,17 @@ struct Push {
     slot: u32,
     light: f32,
     cut: f32,
-    look: u32,
-    parts: u32,
+    kind: u32,
     frame: f32,
     time: f32,
     eye: [f32; 3],
-    drift: f32,
     tilt: [f32; 2],
+    stir: f32,
+    splash: [f32; 3],
 }
+
+// (all a card has to give push constants)
+const _: () = assert!(size_of::<Push>() <= 128);
 
 impl Push {
     fn bytes(&self) -> &[u8] {
@@ -72,7 +75,7 @@ pub struct Job {
     pub(crate) light: f32,
     /// How far the panel's corners are cut off, in pixels.
     pub(crate) cut: f32,
-    /// The menu's look: 0 plain, 1 liquid, 2 shards.
+    /// The menu's look: 0 plain, 1 liquid, 2 caustics.
     pub(crate) look: u32,
     /// Which parts of the glass are drawn: 1 the frame, 2 the body, 4 the small parts.
     pub(crate) parts: u32,
@@ -82,10 +85,12 @@ pub struct Job {
     pub(crate) time: f32,
     /// Where the eye is, in the picture's pixels: before the middle of the screen, `z` towards it.
     pub(crate) eye: [f32; 3],
-    /// How far round the light the glass shows has gone, in radians.
-    pub(crate) drift: f32,
     /// How the glass is tilted towards the pointer, each way -1 to 1.
     pub(crate) tilt: [f32; 2],
+    /// How much the pointer stirs the glass, 0 to 1: how fast it goes, eased.
+    pub(crate) stir: f32,
+    /// Where the pointer was last pressed, in the picture's pixels, and how many seconds ago (1000: not lately).
+    pub(crate) splash: [f32; 3],
 }
 
 struct Picture {
@@ -707,13 +712,13 @@ impl Painter {
                 slot: at as u32,
                 light: job.light,
                 cut: job.cut,
-                look: job.look,
-                parts: job.parts,
+                kind: job.look | job.parts << 8,
                 frame: job.frame,
                 time: job.time,
                 eye: job.eye,
-                drift: job.drift,
                 tilt: job.tilt,
+                stir: job.stir,
+                splash: job.splash,
             };
             for mode in 0..4 {
                 push.mode = mode;

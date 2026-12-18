@@ -168,12 +168,13 @@ pub static KNOBS: &[Knob] = &[
         section: "Specter",
         kind: Kind::Choice(&[
             (None, "liquid"),
-            (Some("shards"), "shards"),
+            (Some("caustics"), "caustics"),
             (Some("plain"), "plain"),
         ]),
         usual: 0.0,
         effect: Effect::Now,
-        help: "Liquid: rainbow chrome that flows; shards: pieces of dichroic glass; plain: frosted glass.",
+        help: "Liquid: glass with a rainbow film that flows; caustics: the game's own light gathered by rippling \
+               glass, stirred by the pointer; plain: frosted glass.",
     },
     // The picture
     Knob {
