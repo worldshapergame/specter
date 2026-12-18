@@ -141,7 +141,11 @@ pub struct Choices {
 
 impl Choices {
     fn read() -> Self {
-        let var = specter_settings::var;
+        Self::from(specter_settings::var)
+    }
+
+    /// As the knobs say, each read by `var`.
+    fn from(var: impl Fn(&str) -> Option<String>) -> Self {
         let on = |name: &str| var(name).is_none_or(|value| value != "off");
         let rate = var("SPECTER_CAP_RATE")
             .and_then(|value| value.trim().parse::<f64>().ok())
@@ -383,3 +387,48 @@ unsafe fn bytes<'a>(name: *const c_char) -> &'a [u8] {
 
 /// Keeps a presenter alive across the threads that use it.
 type Shared<T> = Arc<T>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choices_as_the_menu_writes_them() {
+        let with = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> =
+                pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+            Choices::from(move |name: &str| {
+                pairs.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone())
+            })
+        };
+        // Nothing set: the defaults, vsync and the cap at the screen's rate, frames between to fill up to it
+        let plain = with(&[]);
+        assert!(plain.vsync && plain.cap && plain.low_latency && plain.warp);
+        assert_eq!((plain.rate, plain.generate, plain.by), (None, Generate::Auto, By::Auto));
+        let off = with(&[
+            ("SPECTER_VSYNC", "off"),
+            ("SPECTER_FRAMECAP", "off"),
+            ("SPECTER_FRAMEGEN", "off"),
+        ]);
+        assert!(!off.vsync && !off.cap && off.generate == Generate::Fixed(0));
+        for (value, between) in [("2x", 1), ("3x", 2), ("4x", 3), (" 3 ", 2)] {
+            assert_eq!(
+                with(&[("SPECTER_FRAMEGEN", value)]).generate,
+                Generate::Fixed(between),
+                "{value}"
+            );
+        }
+        for value in ["5x", "1x", "lots"] {
+            assert_eq!(with(&[("SPECTER_FRAMEGEN", value)]).generate, Generate::Auto, "{value}");
+        }
+        for (value, by) in
+            [("dlss", By::Dlss), ("fsr", By::Fsr), ("specter", By::Specter), ("x", By::Auto)]
+        {
+            assert_eq!(with(&[("SPECTER_FRAMEGEN_BY", value)]).by, by, "{value}");
+        }
+        assert_eq!(with(&[("SPECTER_CAP_RATE", "144")]).rate, Some(144.0));
+        for value in ["0", "NaN", "inf", "fast"] {
+            assert_eq!(with(&[("SPECTER_CAP_RATE", value)]).rate, None, "{value}");
+        }
+    }
+}
