@@ -19,7 +19,7 @@ mod warp;
 use ash::vk;
 use specter_core::say;
 use std::ffi::{CStr, c_char};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -262,7 +262,8 @@ static BETWEEN: AtomicU32 = AtomicU32::new(0);
 static MOST: AtomicU32 = AtomicU32::new(0);
 /// The game's own frames a second, uncapped, as `f64` bits.
 static RATE: AtomicU64 = AtomicU64::new(0);
-static PACING_SAID: AtomicBool = AtomicBool::new(false);
+/// How the game's frames were last paced, as said in the log (0: not yet said).
+static PACING_SAID: AtomicU32 = AtomicU32::new(0);
 
 /// How many frames are made between two of the game's now.
 pub fn between() -> u32 {
@@ -339,12 +340,14 @@ pub fn frame_done() {
         }
     }
     chain::anti_lag(choices.low_latency, next);
-    if !PACING_SAID.swap(true, Relaxed) {
-        let how = match (reflex, interval) {
-            (true, _) => "NVIDIA Reflex",
-            (false, Some(_)) => "Specter's timer",
-            (false, None) => "nothing (the screen or the game)",
-        };
+    // (said again where it changes: the first frames come before the screen's swapchain, which Reflex needs)
+    let (way, how) = match (reflex, interval) {
+        (true, _) => (1, "NVIDIA Reflex"),
+        (false, Some(_)) => (2, "Specter's timer"),
+        (false, None) if screen_paces => (3, "the screen (vertical sync)"),
+        (false, None) => (4, "nothing: the game's own pace"),
+    };
+    if PACING_SAID.swap(way, Relaxed) != way {
         say!("frames paced by {how}; the screen shows {screen:.3} a second");
     }
     chain::marker(next, vk::LatencyMarkerNV::SIMULATION_START);
