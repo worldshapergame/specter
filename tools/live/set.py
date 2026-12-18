@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Retunes the live game (tools/live/game.py) through its settings file, which it reads again within a quarter second.
 
-  set.py NAME=value ...     sets knobs, such as SPECTER_CONTRAST=1.0 or SPECTER_MODEL=off
+  set.py NAME=value ...     sets knobs, such as SPECTER_SCREEN=250 or SPECTER_MODEL=off
   set.py NAME= ...          takes knobs back to their usual value
   set.py                    shows what is set
 

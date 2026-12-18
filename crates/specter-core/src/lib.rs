@@ -1,5 +1,6 @@
 //! What every part of Specter shares.
 
+pub mod appearance;
 pub mod carried;
 pub mod clues;
 pub mod display;

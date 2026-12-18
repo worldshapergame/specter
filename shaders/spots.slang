@@ -21,12 +21,12 @@ uint spotAt(uint3 spot)
 // How many of the pixels looked at are there, and the sum of how bright they are: first as counted, then spread out.
 uint* counted(uint spot)
 {
-    return frame->meter + STEPS + 2 * spot;
+    return frame->meter + METERED + 2 * spot;
 }
 
 float2* spread(uint spot)
 {
-    return (float2*)(frame->meter + STEPS + 2 * SPOT_COUNT) + spot;
+    return (float2*)(frame->meter + METERED + 2 * SPOT_COUNT) + spot;
 }
 
 // What light is multiplied by where it is `bright` times white, at a place in the picture from 0 to 1.

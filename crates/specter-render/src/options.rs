@@ -1,5 +1,6 @@
 //! What may be chosen about the picture.
 
+use specter_core::appearance::Room;
 use specter_core::eye::{Speeds, Viewer};
 use specter_core::levels::Levels;
 use specter_vendor::reconstruction::Model;
@@ -24,8 +25,10 @@ pub struct Options {
     pub jitter: bool,
     /// What light is multiplied by to be shown, 1 being white; `None`: as the eye gets used to it.
     pub exposure: Option<f32>,
-    /// How much more contrast there is on the screen than in the light itself: the power to which it is taken.
-    pub contrast: f32,
+    /// How bright the screen's white is, in candela per square meter, and the light in the room around it: what one
+    /// looking at it is used to.
+    pub screen: f32,
+    pub room: Room,
     /// How much of a texture counts as seen at once, as a share of a pixel that is shown: the less, the sharper it is.
     pub sharp: f32,
     /// How much deeper the reliefs of surfaces are than found: 1 as found, 0 flat.
@@ -44,9 +47,8 @@ pub struct Options {
     pub blur: bool,
 }
 
-/// On a screen in a room, far darker than what it shows, a picture with the contrast of the light itself looks dull
-/// (Bartleson and Breneman, 1967). Television is made with a power of 1.2, for a room with little light.
-const CONTRAST: f32 = 1.15;
+/// That of a usual screen for an office or at home (sRGB has 80, and screens today are made for 250 to 350).
+const SCREEN: f32 = 200.0;
 
 /// The cleaning puts many pictures together, each moved by a part of a pixel, and finds more in them than one shows. So
 /// textures can be sharper than for a picture that is shown as it is. None at all is the player's choice (2026-12-17,
@@ -69,7 +71,8 @@ impl Default for Options {
             levels: Levels::Real,
             jitter: false,
             exposure: None,
-            contrast: CONTRAST,
+            screen: SCREEN,
+            room: Room::Dim,
             sharp: SHARP,
             depth: DEPTH,
             caustics: 1 << 17,
@@ -84,7 +87,8 @@ impl Default for Options {
 impl Options {
     /// From `SPECTER_LEVELS` (game: lights as bright as the game has them), and for trying things out, `SPECTER_MODEL`
     /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth), `SPECTER_JITTER` (1),
-    /// `SPECTER_EXPOSURE` (what light is multiplied by), `SPECTER_CONTRAST` (1: that of the light itself),
+    /// `SPECTER_EXPOSURE` (what light is multiplied by), `SPECTER_SCREEN` (its white, in candela per square meter),
+    /// `SPECTER_ROOM` (dark, dim or average),
     /// `SPECTER_SHARP` (so much of a pixel sees a texture at once), and the eye's speeds in seconds:
     /// `SPECTER_EYE_BRIGHTER`, `SPECTER_EYE_DARKER`, `SPECTER_PUPIL_CLOSES`, `SPECTER_PUPIL_OPENS`.
     pub fn from_env() -> Self {
@@ -141,7 +145,8 @@ impl Options {
             caustics: number("SPECTER_CAUSTICS")
                 .map_or(usual.caustics, |paths| paths.round() as u32),
             parts: find("SPECTER_PARTS").map_or(usual.parts, |parts| parts != "off"),
-            contrast: number("SPECTER_CONTRAST").unwrap_or(usual.contrast),
+            screen: number("SPECTER_SCREEN").unwrap_or(usual.screen),
+            room: find("SPECTER_ROOM").and_then(|room| Room::named(&room)).unwrap_or(usual.room),
             exposure,
             model,
             scale: scale.unwrap_or(usual.scale),
@@ -201,7 +206,7 @@ mod tests {
         assert_eq!(shown("SPECTER_SHARP"), Some(usual.sharp));
         assert_eq!(shown("SPECTER_DEPTH"), Some(usual.depth));
         assert_eq!(shown("SPECTER_CAUSTICS"), Some(usual.caustics as f32));
-        assert_eq!(shown("SPECTER_CONTRAST"), Some(usual.contrast));
+        assert_eq!(shown("SPECTER_SCREEN"), Some(usual.screen));
         assert_eq!(shown("SPECTER_EYE_BRIGHTER"), Some(usual.eye.nerves[0]));
         assert_eq!(shown("SPECTER_EYE_DARKER"), Some(usual.eye.nerves[1]));
         assert_eq!(shown("SPECTER_PUPIL_CLOSES"), Some(usual.eye.pupil[0]));

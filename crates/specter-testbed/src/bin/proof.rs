@@ -29,13 +29,16 @@
 //!   it and exact Fresnel's share, the mirror's in a patch with sharp edges; a polished floor as the slow way finds.
 //! - Glass that closes round a solid, clear and grey, looked down through over a white light: what its faces give back and
 //!   let through by exact Fresnel, and what it takes on the way, as its gloss and colour say.
+//! - What the screen shows (`proof tone` alone): a sealed room is black on it however used to the dark the eye gets;
+//!   greys rise from none, and stay within the screen; white walls in lamplight of each colour look white, as far as an
+//!   eye used to that light gets there; a red room by moonlight is darker, greyer and bluer than by day.
 //! - Colours that part, the slow way: looked through aslant, glass that closes round a box shows the same to the bit with
 //!   its colours parting as with none, since faces that lie the same way part none. A 60 degree prism of window glass
 //!   shows a line of white light beyond it where each wavelength's own index bends it, and as much light of it.
 
 use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
-use specter_core::{gloss, metals, optics, spectral};
+use specter_core::{appearance, gloss, metals, optics, spectral};
 use specter_render::screen::{self, Tables, Viewing};
 use specter_render::{Game, Gpu, Light, Options, Renderer, Shot, View};
 use std::sync::Arc;
@@ -2386,6 +2389,184 @@ fn charted(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// A colour for each pixel.
+type Colours = Vec<[f32; 3]>;
+
+/// What the screen shows, 1 its white, as the mean of so many frames from the first after the scene is loaded, once the
+/// eye got used to it; and the light there, in candela per square meter. With a renderer of its own, the eye sees the
+/// scene from its first frame on.
+fn screen_over(
+    options: Options,
+    scene: &Scene,
+    camera: Camera,
+    frames: u32,
+) -> Result<(Colours, Colours), Box<dyn std::error::Error>> {
+    let mut renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, options)?;
+    let scene = renderer.store().load(scene)?;
+    renderer.show(Some(scene));
+    let shot = Shot { camera, width: WIDTH, height: HEIGHT, view: View::Color };
+    let count = (WIDTH * HEIGHT) as usize;
+    let (mut shown, mut light) = (vec![[0.0f32; 3]; count], vec![[0.0f32; 3]; count]);
+    let from = frames / 4;
+    let each = 1.0 / (frames - from) as f32;
+    for frame in 0..frames {
+        let picture = renderer.still(&shot, Game::default())?;
+        if frame >= from {
+            for (sum, pixel) in shown.iter_mut().zip(picture.chunks_exact(4)) {
+                *sum = std::array::from_fn(|i| sum[i] + linear(pixel[i]) * each);
+            }
+            for (sum, one) in light.iter_mut().zip(renderer.light()?.1) {
+                *sum = std::array::from_fn(|i| sum[i] + one[i] * each);
+            }
+        }
+    }
+    Ok((shown, light))
+}
+
+/// The middle of a picture, so many pixels across and down.
+fn middle_of(pixels: &[[f32; 3]], half: u32) -> [f32; 3] {
+    let rows = HEIGHT / 2 - half..HEIGHT / 2 + half;
+    mean(rows.flat_map(|y| {
+        (WIDTH / 2 - half..WIDTH / 2 + half).map(move |x| pixels[(y * WIDTH + x) as usize])
+    }))
+}
+
+/// A colour by its share of how bright it is: white is 1, 1, 1.
+fn hue_of(c: [f32; 3]) -> [f32; 3] {
+    let bright = spectral::brightness(c).max(1e-9);
+    c.map(|part| part / bright)
+}
+
+/// A room of a colour lit by a lamp behind the eye, of a colour, as strong as that.
+fn lamp_lit(color: [u8; 3], light: [f32; 3], strength: f32) -> Scene {
+    let mut scene = room(color, 0, 6);
+    let lamp = lamp(0.0, strength);
+    scene.lamps = vec![Lamp {
+        position: [-80.0, 0.0, 0.0],
+        strength: light.map(|part| part * strength),
+        ..lamp
+    }];
+    scene
+}
+
+/// What the screen shows, as an eye standing there would see it: `proof tone`.
+fn toned(options: Options, ahead: Camera, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    fn holds(say: Say, what: &str, good: bool) {
+        say(what, [f32::from(u8::from(good)); 3], [1.0; 3], 0.0);
+    }
+    // No light, no picture: however used to the dark the eye gets
+    let mut sealed = room([255; 3], 0, 6);
+    sealed.sun =
+        Some(Sun { towards: [0.1, 0.2, 0.97], strength: [10.0; 3], radius: SUN_RADIUS, style: 0 });
+    sealed.sky = Some([1.0; 3]);
+    let (shown, _) = screen_over(options, &sealed, ahead, 64)?;
+    let lit = shown.iter().filter(|pixel| pixel.iter().any(|value| *value != 0.0)).count();
+    say(
+        &format!("sealed room on the screen, pixels not black: {lit}"),
+        [lit as f32; 3],
+        [0.0; 3],
+        0.0,
+    );
+
+    // Greys from none to far brighter than white, to an eye used to night, dusk, a room and the sun: none stays none,
+    // each brighter one up to white is shown brighter, and nothing is past the screen's white. (Brighter than white they
+    // only get nearer to it, as light as each other; how bright that looks also goes with how colourful it is, which at
+    // night the rods change: so there they may be shown a little darker, as no more than 2% of it)
+    for adapting in [1e-3f32, 1.0, 100.0, 10_000.0] {
+        let look = appearance::look([adapting / 0.2; 3], adapting, options.screen, options.room);
+        let greys: Vec<f32> = (0..=64)
+            .map(|step| if step == 0 { 0.0 } else { 2f32.powf((step as f32 - 48.0) / 4.0) })
+            .map(|grey| spectral::brightness(look.show([grey; 3])))
+            .collect();
+        let rising = greys[..=48].windows(2).all(|pair| pair[1] > pair[0]);
+        let mut most = 0.0f32;
+        let mut fall = 0.0f32;
+        for grey in &greys[48..] {
+            most = most.max(*grey);
+            fall = fall.max(1.0 - grey / most);
+        }
+        holds(
+            say,
+            &format!(
+                "greys to an eye used to {adapting} cd/m2: none is {:.1e}, rising to white {rising}, white {:.3}, \
+                 past it falling {fall:.4}, the most {most:.3}",
+                greys[0], greys[48]
+            ),
+            greys[0] == 0.0 && rising && fall <= 0.02 && most <= 1.0,
+        );
+    }
+
+    // A white room in the light of lamps of each colour of what glows by heat, and one a little green, as lit as a room
+    // at home: it looks white, but for as much of the lamp's colour as an eye used to so little light keeps (CAM16's D,
+    // of how bright a white surface is there; with a tenth of white more or less for all the rest)
+    for (name, light) in [
+        ("2200 K", [1.0, 0.3045, 0.0284]),
+        ("2856 K", [1.0, 0.4497, 0.1273]),
+        ("4000 K", [1.0, 0.6532, 0.3774]),
+        ("6500 K", [1.0, 0.9436, 0.9928]),
+        ("10000 K", [0.6099, 0.6951, 1.0]),
+        ("a little green", [0.8, 1.0, 0.75]),
+    ] {
+        let scene = lamp_lit([230; 3], light, 500.0 / spectral::brightness(light));
+        let (shown, lit) = screen_over(options, &scene, ahead, 160)?;
+        let (shown, lit) = (middle_of(&shown, 20), middle_of(&lit, 20));
+        let white = spectral::brightness(lit) / linear(230);
+        let kept = 1.0 - appearance::degree(0.2 * white, appearance::Room::Average);
+        let off = |c: [f32; 3]| hue_of(c).iter().map(|part| (part - 1.0).abs()).fold(0.0, f32::max);
+        let most = kept * off(lit) + 0.1;
+        let what = format!(
+            "white wall in the light of {name} at {:.1} cd/m2, {:.3} off white ({:.3?}); shown {:.3} off ({:.3?}), \
+             at most {most:.3}",
+            spectral::brightness(lit),
+            off(lit),
+            hue_of(lit),
+            off(shown),
+            hue_of(shown)
+        );
+        holds(say, &what, off(shown) <= most);
+    }
+
+    // Something red on a grey wall in white light, by day, at dusk and by moonlight: the darker, the darker it is shown,
+    // and greyer, and bluer
+    let mut seen = Vec::new();
+    for (when, strength) in [("by day", 2.0e5), ("at dusk", 20.0), ("by moonlight", 1.0)] {
+        let mut scene = lamp_lit([128; 3], [1.0; 3], strength);
+        let upright = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
+        square(&mut scene, 40.0, [200, 40, 30], 0.0, (upright, [98.0, 10.0, 0.0]));
+        let (shown, lit) = screen_over(options, &scene, ahead, 160)?;
+        let (shown, lit) = (middle_of(&shown, 20), middle_of(&lit, 20));
+        println!("      red {when}, at {:.4} cd/m2: shown {shown:.4?}", spectral::brightness(lit));
+        seen.push((when, shown));
+    }
+    let bright = |c: [f32; 3]| spectral::brightness(c);
+    let pale = |c: [f32; 3]| {
+        let most = c[0].max(c[1]).max(c[2]);
+        (most - c[0].min(c[1]).min(c[2])) / most.max(1e-9)
+    };
+    let blue = |c: [f32; 3]| c[2] / c[0].max(1e-9);
+    for pair in seen.windows(2) {
+        let ((before, was), (now, is)) = (pair[0], pair[1]);
+        holds(
+            say,
+            &format!(
+                "red {now} darker, greyer and bluer than {before}: {:.4} to {:.4}, {:.3} to {:.3} of its brightest, \
+                 blue {:.3} to {:.3} of red",
+                bright(was),
+                bright(is),
+                pale(was),
+                pale(is),
+                blue(was),
+                blue(is)
+            ),
+            bright(is) < bright(was)
+                && pale(is) < pale(was)
+                && blue(is) > blue(was)
+                && bright(is) > 0.0,
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = Options::from_env();
     options.model = None;
@@ -2448,6 +2629,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (or only the band a prism throws onto a wall)
     if std::env::args().nth(1).is_some_and(|only| only == "beam") {
         beamed(&mut renderer, &mut say)?;
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
+    }
+    // (or only what the screen shows)
+    if std::env::args().nth(1).is_some_and(|only| only == "tone") {
+        toned(options, ahead, &mut say)?;
         return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
     }
     if std::env::args().nth(1).is_some_and(|only| only == "caustics") {

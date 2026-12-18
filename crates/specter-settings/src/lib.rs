@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(settings.look(), (false, Vec::new()));
         // Someone else writes the file
         std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(settings.path(), "SPECTER_SCALE=0.75\nSPECTER_CONTRAST=x\n").unwrap();
+        std::fs::write(settings.path(), "SPECTER_SCALE=0.75\nSPECTER_SCREEN=x\n").unwrap();
         let (changed, left) = settings.look();
         assert!(changed);
         assert_eq!(left.len(), 1);

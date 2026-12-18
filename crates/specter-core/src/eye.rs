@@ -1,4 +1,6 @@
-//! How the viewer's eye gets used to the light: from how much of the picture is how bright, what is shown as white.
+//! How the viewer's eye gets used to the light: from how brightly what it sees is lit, what is white, and of what colour.
+
+use crate::appearance;
 
 /// How many steps of brightness are told apart.
 pub const STEPS: usize = 128;
@@ -6,21 +8,32 @@ pub const STEPS: usize = 128;
 /// brighter than the other.
 pub const DARKEST: f32 = -22.0;
 pub const BRIGHTEST: f32 = 20.0;
+/// What the meter counts (shaders/eye.slang): how much of the picture is how bright; how much of it is lit how brightly
+/// (as bright as a white surface would be there); and for each of the latter, the sums of how red and how blue that light
+/// is, of its brightness, in `SHADES`.
+pub const METERED: usize = 4 * STEPS;
+pub const SHADES: f32 = 64.0;
 
-/// What an eye used to daylight makes of the usual brightness of what it sees, 1 being white; and how much less of it the
-/// darker that is: an eye never gets used to the dark so well that night looks like day.
-const KEY: f32 = 0.36;
-const DAY: f32 = 5000.0;
-const DIMMER: f32 = 0.11;
-/// It is never more than this: sunlit stone is to have room above it for what is brighter, and its own grain.
-const BRIGHT: f32 = 0.27;
 /// Darker than this, an eye gets no more used to it.
 const FAINTEST: f32 = 1e-4;
+/// Of the light falling on what is seen, an eye takes as white what falls on the brighter part: what lies between these
+/// shares of it, from the darkest. What is lit by the sun is white, what lies in the shade of it is not (and what glows
+/// itself, and the few brightest places, do not count).
+const WHITE_FROM: f32 = 0.6;
+const WHITE_TO: f32 = 0.9;
+/// Where nothing that is lit is seen, as the sky alone, the usual brightness is taken as this share of white.
+const USUAL: f32 = 0.2;
+/// The eye used to the day, before it has seen anything.
+const DAY: f32 = 25000.0;
 
 /// Seconds until most of it is used to more light, and to less: what it sees with, and its pupil. (Really it is minutes
 /// to all of the dark.)
 const NERVES: [f32; 2] = [1.5, 3.0];
 const PUPIL: [f32; 2] = [1.0, 3.0];
+/// How it gets used to the colour of light: most of it in seconds, the rest within a minute or so (90 % after one,
+/// Fairchild and Reniff, 1995). The share of the first, and seconds for each.
+const QUICK: f32 = 0.6;
+const COLOUR: [f32; 2] = [2.0, 43.0];
 
 /// Those, as they may be chosen: seconds to more light and to less.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,48 +51,125 @@ impl Default for Speeds {
 const ENOUGH: f32 = 0.2;
 const THERE: f32 = 0.02;
 
-/// How wide the pupil is open where so many candela per square meter fill what one sees: how much light it lets in, as a
-/// power of two. The formula is Stanley and Davies' of 1995.
-fn pupil(brightness: f32) -> f32 {
+/// How wide the pupil is open, in millimeters, where so many candela per square meter fill what one sees. The formula is
+/// Stanley and Davies' of 1995.
+fn pupil_wide(brightness: f32) -> f32 {
     /// Square degrees a screen stands for.
     const SEEN: f32 = 5000.0;
-    let closes = (brightness * SEEN / 846.0).powf(0.41);
-    2.0 * (7.75 - 5.75 * closes / (closes + 2.0)).log2()
+    let closes = (brightness.max(0.0) * SEEN / 846.0).powf(0.41);
+    7.75 - 5.75 * closes / (closes + 2.0)
 }
 
-/// What the brightness of things is multiplied by to be shown, as powers of two: by what the eye sees with, and by its
-/// pupil. A spot of light moves only the pupil, and that has not far to go.
-fn wanted(counts: &[u32]) -> [f32; 2] {
+/// How much light the pupil lets in, as a power of two.
+fn pupil(brightness: f32) -> f32 {
+    2.0 * pupil_wide(brightness).log2()
+}
+
+/// How large it is then, in square millimeters: candela per square meter times this are trolands.
+pub fn pupil_area(brightness: f32) -> f32 {
+    std::f32::consts::PI / 4.0 * pupil_wide(brightness).powi(2)
+}
+
+/// The middle of each step, as a power of two.
+fn middle(step: usize) -> f32 {
     let each = (BRIGHTEST - DARKEST) / (STEPS - 2) as f32;
-    let middle = |step: usize| DARKEST + (step as f32 - 0.5) * each;
-    let all: f32 = counts.iter().map(|count| *count as f32).sum();
-    let darkest = FAINTEST.log2();
-    // How bright it is on average from one share of the picture to another, the darkest first
-    let between = |from: f32, to: f32| {
-        let (mut below, mut sum, mut weight) = (0.0, 0.0, 0.0);
-        for (step, count) in counts.iter().enumerate() {
-            let above = below + *count as f32;
-            let within = (above.min(to * all) - below.max(from * all)).max(0.0);
-            sum += within * middle(step).max(darkest);
-            weight += within;
-            below = above;
-        }
-        if weight > 0.0 { sum / weight } else { darkest }
-    };
-    let level = between(0.4, 0.8);
-    let key = (KEY.log2() + DIMMER * (level - DAY.log2())).min(BRIGHT.log2());
-    let light = counts.iter().enumerate().skip(1);
-    let mean =
-        light.map(|(step, count)| *count as f32 * middle(step).exp2()).sum::<f32>() / all.max(1.0);
-    [key - level - pupil(level.exp2()), pupil(mean.max(FAINTEST))]
+    DARKEST + (step as f32 - 0.5) * each
 }
 
-/// As bright a share of white as what is of the usual brightness is shown, to an eye that multiplies light by this.
-pub fn grey(exposure: f32) -> f32 {
-    // (`wanted`, the other way round)
-    let day = KEY.log2() - DIMMER * DAY.log2();
-    let level = (day - exposure.log2()) / (1.0 - DIMMER);
-    (day + DIMMER * level).exp2().min(BRIGHT)
+/// For each step, how much of `counts` lies between the shares `from` and `to` of all, from the darkest.
+fn between(counts: &[u32], from: f32, to: f32) -> impl Iterator<Item = (usize, f32)> + '_ {
+    let all: f32 = counts.iter().map(|count| *count as f32).sum();
+    counts.iter().enumerate().scan(0.0, move |below, (step, count)| {
+        let above = *below + *count as f32;
+        let within = (above.min(to * all) - below.max(from * all)).max(0.0);
+        *below = above;
+        Some((step, within))
+    })
+}
+
+/// How bright it is on average there, as a power of two; or nothing, where nothing is.
+fn level(counts: &[u32], from: f32, to: f32) -> Option<f32> {
+    let darkest = FAINTEST.log2();
+    let (sum, weight) = between(counts, from, to)
+        .fold((0.0, 0.0), |(sum, weight), (step, within)| {
+            (sum + within * middle(step).max(darkest), weight + within)
+        });
+    (weight > 0.0).then(|| sum / weight)
+}
+
+/// What the eye wants: what brightness is multiplied by so that white is 1, as powers of two, by what it sees with and by
+/// its pupil; and the colour of the light it takes as white, as powers of two of red and blue to its brightness. A spot
+/// of light moves only the pupil, and that has not far to go.
+fn wanted(counts: &[u32]) -> ([f32; 2], [f32; 2]) {
+    let bright = &counts[..STEPS];
+    let lit = counts.get(STEPS..2 * STEPS).unwrap_or(&[]);
+    let all: f32 = bright.iter().map(|count| *count as f32).sum();
+    let seen: f32 = lit.iter().map(|count| *count as f32).sum();
+    // (the light falling on what is seen, as long as enough of that is seen; else what is usual)
+    let white = match level(lit, WHITE_FROM, WHITE_TO) {
+        Some(white) if seen >= 0.01 * all => white,
+        _ => level(bright, 0.4, 0.8).map_or(FAINTEST.log2(), |level| level) - USUAL.log2(),
+    }
+    .max((FAINTEST / USUAL).log2());
+    let mut colour = [0.0; 2];
+    if seen >= 0.01 * all {
+        let (mut sums, mut weight) = ([0.0; 2], 0.0);
+        for (step, within) in between(lit, WHITE_FROM, WHITE_TO) {
+            let count = lit[step] as f32;
+            if within > 0.0 && count > 0.0 {
+                for (sum, at) in sums.iter_mut().zip([2, 3]) {
+                    *sum += within
+                        * counts.get(at * STEPS + step).map_or(SHADES, |shades| *shades as f32)
+                        / count;
+                }
+                weight += within;
+            }
+        }
+        if weight > 0.0 {
+            colour = sums.map(|sum| (sum / weight / SHADES).clamp(1.0 / 16.0, 16.0).log2());
+        }
+    }
+    let usual = white + USUAL.log2();
+    let mean = bright
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(step, count)| *count as f32 * middle(step).exp2())
+        .sum::<f32>()
+        / all.max(1.0);
+    ([-white - pupil(usual.exp2()), pupil(mean.max(FAINTEST))], colour)
+}
+
+/// What brightness is multiplied by so that the white the eye is used to is 1, for one that multiplies it by `exposure` for
+/// the screen (as `Eye::exposure`).
+fn to_white(exposure: f32) -> f32 {
+    // (`exposure` is that times `appearance::shown` of the light it is used to, which grows as a power of that below
+    // where it is 1)
+    let at = |times: f32| times * appearance::shown(USUAL / times);
+    let (mut low, mut high) = (exposure.ln() - 1.0, exposure.ln() + 40.0);
+    if at(low.exp()) > exposure {
+        return exposure;
+    }
+    for _ in 0..60 {
+        let half = (low + high) / 2.0;
+        if at(half.exp()) > exposure {
+            high = half;
+        } else {
+            low = half;
+        }
+    }
+    ((low + high) / 2.0).exp()
+}
+
+/// How bright the white an eye that multiplies brightness by `exposure` for the screen is used to is, in candela per
+/// square meter: as bright as a white surface in the light that falls on most of what it sees.
+pub fn white(exposure: f32) -> f32 {
+    1.0 / to_white(exposure)
+}
+
+/// And how bright it is usually around what it looks at: the light it is used to (CAM16's L_A).
+pub fn adapting(exposure: f32) -> f32 {
+    USUAL * white(exposure)
 }
 
 /// Something that goes where it has to be: slowly at first, then fast, then slowly again.
@@ -108,8 +198,9 @@ impl Slow {
     }
 }
 
-/// How much brighter than to an eye used to the light there the traced picture holds it, at least and at most. The
-/// cleaning loses detail in what is darker than that, and what is brighter does not fit in half a float.
+/// How brightly lit the traced picture holds things, of how brightly lit an eye used to the light there would show them,
+/// at least and at most. The cleaning loses detail in what is darker than that, and what is brighter does not fit in half
+/// a float.
 const LEAST: f32 = 1.0 / 128.0;
 const MOST: f32 = 256.0;
 
@@ -127,11 +218,6 @@ pub fn scale(mut now: f32, light: f32) -> f32 {
         now *= STEP;
     }
     now
-}
-
-/// How bright what is usually seen is, in candela per square meter, to an eye that multiplies light by this.
-pub fn usual(exposure: f32) -> f32 {
-    grey(exposure) / exposure.max(f32::MIN_POSITIVE)
 }
 
 /// What looks at the scene.
@@ -204,7 +290,7 @@ impl Camera {
 /// screen adds up a part itself, and the rest is to be in the picture. Never less than a frame: what moves would be seen
 /// in steps, where an eye sees a trail.
 pub fn gathers(viewer: Viewer, exposure: f32, frame: f32) -> f32 {
-    let brightness = usual(exposure);
+    let brightness = adapting(exposure);
     match viewer {
         Viewer::Eye => (sums(brightness) - sums(SCREEN)).max(frame),
         Viewer::Camera => Camera::metered(brightness).shutter,
@@ -216,8 +302,12 @@ pub fn gathers(viewer: Viewer, exposure: f32, frame: f32) -> f32 {
 pub struct Eye {
     nerves: Slow,
     pupil: Slow,
-    /// What it is going to multiply brightness by, as a power of two.
+    /// What it is going to multiply brightness by so that white is 1, as a power of two.
     wants: f32,
+    /// How red and how blue the light it is used to is, of its brightness, as powers of two: as it gets used to it
+    /// quickly, and slowly.
+    quick: [f32; 2],
+    slow: [f32; 2],
     /// It has not seen anything yet of what it looks at now.
     opens: bool,
     pub speeds: Speeds,
@@ -225,9 +315,17 @@ pub struct Eye {
 
 impl Default for Eye {
     fn default() -> Self {
-        let pupil = Slow { at: pupil(DAY), ..Slow::default() };
-        let nerves = Slow { at: (BRIGHT / DAY).log2() - pupil.at, ..Slow::default() };
-        Eye { nerves, pupil, wants: nerves.at + pupil.at, opens: true, speeds: Speeds::default() }
+        let pupil = Slow { at: pupil(USUAL * DAY), ..Slow::default() };
+        let nerves = Slow { at: -DAY.log2() - pupil.at, ..Slow::default() };
+        Eye {
+            nerves,
+            pupil,
+            wants: nerves.at + pupil.at,
+            quick: [0.0; 2],
+            slow: [0.0; 2],
+            opens: true,
+            speeds: Speeds::default(),
+        }
     }
 }
 
@@ -237,26 +335,43 @@ impl Eye {
         self.opens = true;
     }
 
-    /// It sees so much of each brightness, for so many seconds.
+    /// It sees so much of each brightness, and of light, for so many seconds (`counts` as `METERED` says).
     pub fn see(&mut self, counts: &[u32], seconds: f32) {
-        let [nerves, pupil] = wanted(counts);
+        let ([nerves, pupil], colour) = wanted(counts);
         self.wants = nerves + pupil;
         if std::mem::take(&mut self.opens) {
             self.nerves = Slow { at: nerves, ..Slow::default() };
             self.pupil = Slow { at: pupil, ..Slow::default() };
+            (self.quick, self.slow) = (colour, colour);
         }
         self.nerves.go(nerves, seconds, self.speeds.nerves);
         self.pupil.go(pupil, seconds, self.speeds.pupil);
+        for (at, takes) in [(&mut self.quick, COLOUR[0]), (&mut self.slow, COLOUR[1])] {
+            let gone = 1.0 - (-seconds.max(0.0) / takes).exp();
+            for (now, to) in at.iter_mut().zip(colour) {
+                *now += (to - *now) * gone;
+            }
+        }
     }
 
-    /// What brightness is multiplied by for the screen, where 1 is white.
+    /// What brightness is multiplied by for the screen, where 1 is its white: white is shown as that, but in the dark.
     pub fn exposure(&self) -> f32 {
-        (self.nerves.at + self.pupil.at).exp2()
+        let times = (self.nerves.at + self.pupil.at).exp2();
+        times * appearance::shown(USUAL / times)
     }
 
     /// The same once it is used to the light there is.
     pub fn used(&self) -> f32 {
-        self.wants.exp2()
+        let times = self.wants.exp2();
+        times * appearance::shown(USUAL / times)
+    }
+
+    /// The colour of the light it takes as white, as a screen tells it, as bright as 1.
+    pub fn white(&self) -> [f32; 3] {
+        let [red, blue] =
+            std::array::from_fn(|i| (QUICK * self.quick[i] + (1.0 - QUICK) * self.slow[i]).exp2());
+        let [r, g, b] = appearance::LUMINANCE;
+        [red, ((1.0 - r * red - b * blue) / g).max(0.0), blue]
     }
 }
 
@@ -264,37 +379,85 @@ impl Eye {
 mod tests {
     use super::*;
 
-    /// A picture with so many parts of each brightness.
-    fn picture(parts: &[(f32, u32)]) -> [u32; STEPS] {
-        let mut counts = [0; STEPS];
+    fn step(brightness: f32) -> usize {
+        let each = (BRIGHTEST - DARKEST) / (STEPS - 2) as f32;
+        ((brightness.log2() - DARKEST) / each + 1.0).clamp(0.0, 127.0) as usize
+    }
+
+    /// A picture with so many parts of each brightness, and nothing known of how it is lit.
+    fn picture(parts: &[(f32, u32)]) -> Vec<u32> {
+        let mut counts = vec![0; METERED];
         for (brightness, count) in parts {
-            let each = (BRIGHTEST - DARKEST) / (STEPS - 2) as f32;
-            let step = ((brightness.log2() - DARKEST) / each + 1.0).clamp(0.0, 127.0);
-            counts[step as usize] += count;
+            counts[step(*brightness)] += count;
         }
         counts
     }
 
-    fn opened(parts: &[(f32, u32)]) -> f32 {
+    /// One of surfaces that send back so much of the light, lit so brightly, of that colour: so many of each.
+    fn lit(parts: &[(f32, f32, [f32; 3], u32)]) -> Vec<u32> {
+        let mut counts = vec![0; METERED];
+        for (light, back, colour, count) in parts {
+            counts[step(light * back)] += count;
+            let at = step(*light);
+            counts[STEPS + at] += count;
+            let bright: f32 = (0..3).map(|i| appearance::LUMINANCE[i] * colour[i]).sum();
+            counts[2 * STEPS + at] += (colour[0] / bright * SHADES) as u32 * count;
+            counts[3 * STEPS + at] += (colour[2] / bright * SHADES) as u32 * count;
+        }
+        counts
+    }
+
+    fn opened(counts: &[u32]) -> Eye {
         let mut eye = Eye::default();
-        eye.see(&picture(parts), 0.0);
-        eye.exposure()
+        eye.see(counts, 0.0);
+        eye
+    }
+
+    #[test]
+    fn white_is_what_is_lit_white() {
+        // Snow and coal in the same sun: the same white
+        let snow = opened(&lit(&[(30000.0, 0.9, [1.0; 3], 100)]));
+        let coal = opened(&lit(&[(30000.0, 0.05, [1.0; 3], 100)]));
+        assert!((white(snow.exposure()) / 30000.0 - 1.0).abs() < 0.1, "{}", white(snow.exposure()));
+        // (but for the pupil, which snow closes more)
+        assert!((snow.exposure() / coal.exposure()).log2().abs() < 0.3);
+        // A sunlit street with a fifth of it in shade: white is what the sun lights
+        let street = opened(&lit(&[(30000.0, 0.3, [1.0; 3], 80), (3000.0, 0.3, [1.0; 3], 20)]));
+        assert!((white(street.exposure()) / 30000.0 - 1.0).abs() < 0.15);
+        // And the colour of that light
+        let lamp = opened(&lit(&[(100.0, 0.5, [1.3, 0.95, 0.4], 100)]));
+        let colour = lamp.white();
+        assert!(
+            (colour[0] / 1.3 * 0.95 - colour[1]).abs() < 0.05 && colour[2] < 0.5 * colour[0],
+            "{colour:?}"
+        );
     }
 
     #[test]
     fn night_stays_darker_than_day() {
-        let shown = [0.001, 1.0, 100.0, 5000.0].map(|level| level * opened(&[(level, 100)]));
-        assert!(shown.is_sorted() && shown[0] > 0.02 && (0.2..0.3).contains(&shown[3]));
+        let shown = [0.001, 1.0, 100.0, 5000.0]
+            .map(|level| level * opened(&picture(&[(level, 100)])).exposure());
+        assert!(
+            shown.is_sorted() && shown[0] > 0.02 && (0.15..0.25).contains(&shown[3]),
+            "{shown:?}"
+        );
         // Where there is nothing at all, the eye opens as far as it can, and no further
-        let blind = opened(&[(0.0, 100)]);
-        assert!(blind.is_finite() && (blind / opened(&[(1e-5, 100)]) - 1.0).abs() < 0.01);
+        let blind = opened(&picture(&[(0.0, 100)])).exposure();
+        assert!(
+            blind.is_finite()
+                && (blind / opened(&picture(&[(1e-5, 100)])).exposure() - 1.0).abs() < 0.01
+        );
     }
 
     #[test]
-    fn the_usual_brightness_is_known_by_what_light_is_multiplied_by() {
-        for level in [0.01_f32, 1.0, 100.0, 5000.0] {
-            let exposure = opened(&[(level, 100)]);
-            assert!((grey(exposure) / (level * exposure) - 1.0).abs() < 0.2, "{level}");
+    fn white_is_known_by_what_light_is_multiplied_by() {
+        for level in [0.001_f32, 0.01, 1.0, 100.0, 5000.0] {
+            let exposure = opened(&picture(&[(level, 100)])).exposure();
+            assert!(
+                (adapting(exposure) / level - 1.0).abs() < 0.2,
+                "{level} {}",
+                adapting(exposure)
+            );
         }
     }
 
@@ -327,11 +490,11 @@ mod tests {
         let mut last = start;
         for _ in 0..3000 {
             eye.see(&room, 1.0 / 150.0);
-            assert_eq!(eye.used(), opened(&[(10.0, 100)]));
+            assert_eq!(eye.used(), opened(&room).exposure());
             assert!(eye.exposure() >= last);
             last = eye.exposure();
         }
-        assert!((last / opened(&[(10.0, 100)]) - 1.0).abs() < 0.03);
+        assert!((last / opened(&room).exposure() - 1.0).abs() < 0.03);
         // Little changes leave it as it is
         eye.see(&picture(&[(10.0, 97), (30.0, 3)]), 1.0);
         assert_eq!(eye.exposure(), last);
@@ -345,13 +508,14 @@ mod tests {
         assert!((sums(1e-4) - 0.1).abs() < 1e-4 && (sums(5000.0) - 0.025).abs() < 1e-4);
         assert!((0.024..0.028).contains(&sums(SCREEN)));
         let frame = 1.0 / 150.0;
-        let at = |level: f32| gathers(Viewer::Eye, opened(&[(level, 100)]), frame);
+        let at =
+            |level: f32| gathers(Viewer::Eye, opened(&picture(&[(level, 100)])).exposure(), frame);
         let [night, dusk, room, day] = [1e-3, 0.1, 10.0, 5000.0].map(at);
         assert!(night > dusk && dusk > room && room >= day);
         // In daylight the eye at the screen does it all, but for a frame
         assert_eq!(day, frame);
         assert!((0.06..0.075).contains(&night), "{night}");
-        assert_eq!(gathers(Viewer::Eye, opened(&[(5000.0, 100)]), 0.05), 0.05);
+        assert_eq!(gathers(Viewer::Eye, opened(&picture(&[(5000.0, 100)])).exposure(), 0.05), 0.05);
     }
 
     #[test]
@@ -372,13 +536,36 @@ mod tests {
         // Darker than it can be made out, the shutter stays as long as it goes
         let night = Camera::metered(0.01);
         assert!(night.iso == 6400.0 && night.shutter == 1.0 / 15.0);
-        assert_eq!(gathers(Viewer::Camera, 1.0, 0.01), Camera::metered(usual(1.0)).shutter);
+        assert_eq!(gathers(Viewer::Camera, 1.0, 0.01), Camera::metered(adapting(1.0)).shutter);
+    }
+
+    #[test]
+    fn colour_comes_in_seconds_and_the_rest_in_a_minute() {
+        let daylight = lit(&[(1000.0, 0.5, [1.0; 3], 100)]);
+        let lamp = lit(&[(1000.0, 0.5, [1.4, 0.92, 0.35], 100)]);
+        let mut eye = opened(&daylight);
+        let red = |eye: &Eye| eye.white()[0].log2();
+        let all = red(&opened(&lamp));
+        let mut after = |seconds: f32| {
+            (0..(seconds * 60.0) as u32).for_each(|_| eye.see(&lamp, 1.0 / 60.0));
+            red(&eye) / all
+        };
+        let [first, minute] = [after(5.0), after(55.0)];
+        assert!((0.5..0.75).contains(&first) && (0.85..0.97).contains(&minute), "{first} {minute}");
+    }
+
+    #[test]
+    fn the_white_eye_and_the_screen_agree() {
+        for times in [1e-5_f32, 1e-3, 0.1, 10.0, 1000.0] {
+            let exposure = times * appearance::shown(USUAL / times);
+            assert!((to_white(exposure) / times - 1.0).abs() < 1e-3, "{times}");
+        }
     }
 
     #[test]
     fn the_scale_stays_from_sun_to_dim_rooms() {
-        let used = |level| opened(&[(level, 100)]);
-        let [sun, room, dim, night] = [12000.0, 100.0, 0.2, 1e-4].map(used);
+        let used = |level| opened(&picture(&[(level, 100)])).used();
+        let [sun, room, dim, night] = [8000.0, 100.0, 0.2, 1e-4].map(used);
         for light in [sun, room, dim] {
             assert_eq!(scale(EVERYDAY, light), EVERYDAY);
         }

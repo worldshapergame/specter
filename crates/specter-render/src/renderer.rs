@@ -20,6 +20,7 @@ use crate::{Error, Light, Options, Result, learned, matter, reload};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
+use specter_core::appearance;
 use specter_core::display::Display;
 use specter_core::eye::{self, Viewer};
 use specter_core::levels::{Outside, Upright, Usual, sunlight};
@@ -130,10 +131,6 @@ struct Frame {
     deeps: u64,
     dents: u64,
     grains: u64,
-    /// As bright a share of white as what is of the usual brightness is shown, and the power to which light is taken
-    /// around that.
-    grey: f32,
-    contrast: f32,
     /// For each texture, how often it was seen larger than it is: in frames that `LOOKING` is set for.
     looked: u64,
     /// How much deeper the reliefs of surfaces are than found.
@@ -149,6 +146,61 @@ struct Frame {
     paths: u64,
     blur_tiles: u64,
     blurred: u64,
+    /// How light looks, in the scene and then on the screen.
+    seeing: Seeing,
+}
+
+/// `Viewing` in shaders/scene.slang: `appearance::Viewing`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Conditions {
+    gains: [f32; 3],
+    lit: f32,
+    bright: f32,
+    power: f32,
+    white: f32,
+    tint: f32,
+    pale: f32,
+    surround: f32,
+}
+
+impl From<appearance::Viewing> for Conditions {
+    fn from(viewing: appearance::Viewing) -> Self {
+        let appearance::Viewing { gains, lit, bright, power, white, tint, pale, surround } =
+            viewing;
+        Conditions { gains, lit, bright, power, white, tint, pale, surround }
+    }
+}
+
+/// `Seeing` there: `appearance::Look`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Seeing {
+    to_cones: [[f32; 3]; 3],
+    scene: Conditions,
+    screen: Conditions,
+    from_cones: [[f32; 3]; 3],
+    cones: f32,
+    rods: [f32; 3],
+    knee: f32,
+    shown: f32,
+}
+
+impl From<appearance::Look> for Seeing {
+    fn from(look: appearance::Look) -> Self {
+        let appearance::Look { to_cones, scene, screen, from_cones, cones, rods, knee, shown } =
+            look;
+        Seeing {
+            to_cones,
+            scene: scene.into(),
+            screen: screen.into(),
+            from_cones,
+            cones,
+            rods,
+            knee,
+            shown,
+        }
+    }
 }
 
 /// Where in `State` the number of things that glow is.
@@ -180,7 +232,7 @@ const LATER: u64 = 2 * SEEN;
 /// `Dented` there, for each of the three that may have one.
 const DENTS: u64 = 3 * 16;
 /// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
-const METER: u64 = 4 * eye::STEPS as u64;
+const METER: u64 = 4 * eye::METERED as u64;
 const METERED: u32 = 4;
 /// The brightness of the sky's picture, the first thing in `State`, is read back after that, and then its brightest.
 const METERED_SIZE: u64 = METER + 8;
@@ -835,7 +887,7 @@ impl Renderer {
             }
             let Some((seconds, cut)) = slot.look.take() else { continue };
             let Some(counts) = slot.metered.bytes() else { continue };
-            let mut read = [0u32; eye::STEPS];
+            let mut read = [0u32; eye::METERED];
             let (meter, sky) = counts.split_at(METER as usize);
             bytemuck::cast_slice_mut(&mut read).copy_from_slice(meter);
             self.sky_seen = bytemuck::pod_read_unaligned(&sky[..4]);
@@ -1101,6 +1153,21 @@ impl Renderer {
             View::Color => self.options.exposure.unwrap_or_else(|| self.eye.exposure()),
             _ => 1.0,
         };
+        // How it looks: to an eye used to the white of the light it sees, as bright as `exposure` says
+        let seeing = match shot.view {
+            View::Color => {
+                let white = eye::white(exposure);
+                let colour = self.eye.white().map(|part| part * white);
+                let look = appearance::look(
+                    colour,
+                    eye::adapting(exposure),
+                    self.options.screen,
+                    self.options.room,
+                );
+                look.into()
+            }
+            _ => Seeing::zeroed(),
+        };
         let (flame, burns) = self.store.levels.flame();
         // (what the light there is asks for, not yet the eye: so if this changes, it does with the light itself)
         let held = eye::scale(self.held, self.options.exposure.unwrap_or_else(|| self.eye.used()));
@@ -1280,7 +1347,7 @@ impl Renderer {
                 let seconds = (now - last.when).as_secs_f32().max(1e-4);
                 let gathers = eye::gathers(self.options.viewer, exposure, seconds);
                 let told = &mut self.gathered;
-                *told = (told.0 + gathers, told.1 + eye::usual(exposure), told.2 + 1);
+                *told = (told.0 + gathers, told.1 + eye::adapting(exposure), told.2 + 1);
                 if told.2 == 600 {
                     specter_core::say!(
                         "motion blur: light gathered over {:.1} ms by {}, used to {:.3} cd/m²",
@@ -1352,8 +1419,6 @@ impl Renderer {
                 deeps: store.deeps.address,
                 dents: images.dents.address,
                 grains: store.grains.as_ref().map_or(0, |grains| grains.address()),
-                grey: eye::grey(exposure),
-                contrast: self.options.contrast,
                 looked: self.looked.address,
                 deeper: self.options.depth,
                 unused: 0,
@@ -1363,6 +1428,7 @@ impl Renderer {
                 paths: images.paths.address,
                 blur_tiles: self.blurs.as_ref().map_or(0, |blurs| blurs.tiles.address),
                 blurred: self.blurs.as_ref().map_or(0, |blurs| blurs.blurred.address),
+                seeing,
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);

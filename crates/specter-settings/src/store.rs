@@ -181,7 +181,7 @@ mod tests {
     fn presets() {
         let presets = Presets { folder: folder("presets") };
         assert!(presets.names().is_empty());
-        let (values, _) = Values::parse("SPECTER_CONTRAST=1\n");
+        let (values, _) = Values::parse("SPECTER_SCREEN=250\n");
         presets.save("Fast one", &values).unwrap();
         presets.save("another", &Values::default()).unwrap();
         assert_eq!(presets.names(), ["another", "Fast one"]);

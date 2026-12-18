@@ -458,6 +458,34 @@ struct State
 
 static const uint HANDS = 8;
 
+// What CIE's model of how colours look (CAM16) needs to know of a viewer: how they are used to light, in what is around.
+// As specter_core::appearance::Viewing.
+struct Viewing
+{
+    float3 gains;   // what each of the three is multiplied by, for the white they are used to
+    float lit;      // F_L
+    float bright;   // N_bb, which is also N_cb
+    float power;    // c times z: the power lightness goes with
+    float white;    // A_w: what white sends on
+    float tint;     // 50000 / 13 times N_c times N_cb
+    float pale;     // (1.64 - 0.29^n)^0.73
+    float surround; // c
+};
+
+// From light where 1 is the white the eye is used to, to light where 1 is the screen's white: as
+// specter_core::appearance::Look.
+struct Seeing
+{
+    float3 toCones[3]; // from light, with what the rods add, to what CAM16 adapts in for the viewer in the scene
+    Viewing scene;
+    Viewing screen;
+    float3 fromCones[3]; // from what CAM16 adapts in for the viewer at the screen to light as the screen tells it
+    float cones; // how much of what the eye sees the cones see (CIE 191's m)
+    float3 rods; // what the rods see, of each of what they take of light
+    float knee;  // lightness from here on is rolled into the screen's white
+    float shown; // what the screen's light is multiplied by at last
+};
+
 struct Frame
 {
     Eye eye;
@@ -514,8 +542,6 @@ struct Frame
     // each pixel, and only if it says that it is SEEN_DENTED
     Dented* dents;
     Grain* grains; // one for each kind of material; or nothing
-    float grey;     // as bright a share of white as what is of the usual brightness is shown,
-    float contrast; // and the power to which light is taken around that
     // For each texture, how often it was seen larger than it is, where drawing it finer shows: if FRAME_LOOKING says so
     uint* looked;
     float deeper; // how much deeper the reliefs of surfaces are than found: 1 as found, 0 flat
@@ -529,6 +555,7 @@ struct Frame
     // For each tile of the shown picture, the longest of those in it, in shown pixels
     float4* blurTiles;
     float4* blurred; // what the blur makes of each shown pixel
+    Seeing seeing;     // how light looks, in the scene and then on the screen (appearance.slang)
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
