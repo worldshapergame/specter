@@ -2393,6 +2393,133 @@ fn charted(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// The camera that sees the whole ColorChecker of [`chart`].
+fn chart_camera() -> Camera {
+    let tangent = 0.75;
+    Camera {
+        position: [0.0; 3],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, -1.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        tangent: [16.0 / 9.0 * tangent, tangent],
+    }
+}
+
+/// The pixels in the middle of a square of [`chart`], as [`chart_camera`] sees it, by row and column.
+fn chart_pixels(number: usize) -> impl Iterator<Item = usize> {
+    let camera = chart_camera();
+    let [y, z] = chart_place(number);
+    let pixel = |along: f32, of: u32, tangent: f32| along / (CHART * tangent) * of as f32 / 2.0;
+    let (middle_x, middle_y) = (
+        (WIDTH as f32 / 2.0 - pixel(y, WIDTH, camera.tangent[0])) as i32,
+        (HEIGHT as f32 / 2.0 - pixel(z, HEIGHT, camera.tangent[1])) as i32,
+    );
+    let reach = (0.6 * pixel(CHART_HALF, HEIGHT, camera.tangent[1])) as i32;
+    (-reach..=reach).flat_map(move |dy| {
+        (-reach..=reach).map(move |dx| ((middle_y + dy) * WIDTH as i32 + middle_x + dx) as usize)
+    })
+}
+
+/// CIE illuminant A, the light of a tungsten lamp (CIE 15:2018), relative, at a wavelength in nm.
+fn illuminant_a(nm: f64) -> f64 {
+    const C2: f64 = 1.435e7;
+    100.0 * (560.0 / nm).powi(5) * (C2 / (2848.0 * 560.0)).exp_m1() / (C2 / (2848.0 * nm)).exp_m1()
+}
+
+/// The ColorChecker of [`chart`] in the light of a tungsten lamp (CIE illuminant A) far behind the camera, as lit as a
+/// room at home, all the way to the screen. Beside it, what its measured colours look like in the lamp's true light to an
+/// eye standing there (`appearance::Look`: white balance and all, for the light of a white there), on the same screen.
+/// The squares are given as colours, so what Specter makes of their light from those is part of what is off.
+fn lamp_charted(options: Options, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let to_xyz = specter_core::display::srgb_to_xyz();
+    let to_srgb =
+        specter_core::display::inverse(&to_xyz).unwrap_or(specter_core::display::IDENTITY);
+    // (the lamp's colour as linear sRGB, as bright as 1)
+    let lamp = specter_core::display::apply(&to_srgb, seen_under(&[1.0; 81], &illuminant_a));
+    let (mut scene, _) = chart();
+    // (from behind the camera and above it, so that all squares get alike of it: a white that faces it 100 cd/m2)
+    let towards = [-0.9f32, 0.0, 0.436];
+    let length = towards.iter().map(|part| part * part).sum::<f32>().sqrt();
+    let towards = towards.map(|part| part / length);
+    let strength = 0.1 * std::f32::consts::PI / -towards[0];
+    scene.sun = Some(Sun {
+        towards,
+        strength: lamp.map(|part| part as f32 * strength),
+        radius: SUN_RADIUS,
+        style: 0,
+    });
+    let mut renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, options)?;
+    let loaded = renderer.store().load(&scene)?;
+    renderer.show(Some(loaded));
+    let shot = Shot { camera: chart_camera(), width: WIDTH, height: HEIGHT, view: View::Color };
+    let tables = Tables::new(
+        &specter_core::display::Display::assumed(),
+        Viewing::of(options.screen, options.room),
+    );
+    // (what the screen gives and the light there, as the mean of the frames once the eye got used to it)
+    let count = (WIDTH * HEIGHT) as usize;
+    let (mut given, mut lit) = (vec![[0.0f64; 3]; count], vec![[0.0f64; 3]; count]);
+    let (frames, from) = (96, 24);
+    for frame in 0..frames {
+        let codes = renderer.still(&shot, Game::default())?;
+        if frame >= from {
+            for (sum, pixel) in given.iter_mut().zip(codes.chunks_exact(4)) {
+                for (i, sum) in sum.iter_mut().enumerate() {
+                    *sum += tables.light(i, pixel[i]);
+                }
+            }
+            for (sum, one) in lit.iter_mut().zip(renderer.light()?.1) {
+                for (i, sum) in sum.iter_mut().enumerate() {
+                    *sum += f64::from(one[i]);
+                }
+            }
+        }
+    }
+    let square = |pixels: &[[f64; 3]], number: usize| {
+        let (mut sum, mut many) = ([0.0; 3], 0.0);
+        for at in chart_pixels(number) {
+            sum = std::array::from_fn(|i| sum[i] + pixels[at][i]);
+            many += 1.0;
+        }
+        sum.map(|sum| sum / many / f64::from(frames - from))
+    };
+    // How bright a white is there: of the two lightest greys under the chart, their light over what they give back
+    let brightness = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let white_there = [28, 29]
+        .iter()
+        .map(|number| brightness(square(&lit, *number)) / f64::from(GREYS[number - 24]))
+        .sum::<f64>()
+        / 2.0;
+    let look = appearance::look(
+        lamp.map(|part| (part * white_there) as f32),
+        (0.2 * white_there) as f32,
+        options.screen,
+        options.room,
+    );
+    let white = specter_core::display::apply(&to_xyz, [1.0; 3]);
+    let (mut sum, mut worst) = (0.0, (0.0f64, String::new()));
+    for (number, (name, reflects)) in colorchecker().into_iter().enumerate() {
+        let wanted = specter_core::display::apply(&to_srgb, seen_under(&reflects, &illuminant_a));
+        let wanted = look.show(wanted.map(|part| part as f32)).map(f64::from);
+        let wanted = specter_core::display::apply(&to_xyz, tables.shown_exactly(wanted));
+        let shown = specter_core::display::apply(&to_xyz, square(&given, number));
+        let off = screen::delta_e(screen::lab(wanted, white), screen::lab(shown, white));
+        sum += off;
+        if off > worst.0 {
+            worst = (off, name);
+        }
+    }
+    let mean = sum / 24.0;
+    let (most, name) = worst;
+    let what = format!(
+        "ColorChecker under a tungsten lamp (white {white_there:.0} cd/m2), as an eye there sees it, on the screen: mean \
+         ΔE2000 {mean:.2} (to be at most 2), most {most:.2} at {name}"
+    );
+    let found = [mean as f32, most as f32, 0.0];
+    say(&what, found, [found[0].min(2.0), found[1], 0.0], 0.0);
+    Ok(())
+}
+
 /// A colour for each pixel.
 type Colours = Vec<[f32; 3]>;
 
@@ -2613,6 +2740,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (or only what the screen is given)
     if std::env::args().nth(1).is_some_and(|only| only == "screen") {
         charted(&mut renderer, &mut say)?;
+        lamp_charted(options, &mut say)?;
         return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
     }
     // (or only what paths from the sun bring)
@@ -3029,6 +3157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0.0,
     );
     charted(&mut renderer, &mut say)?;
+    lamp_charted(options, &mut say)?;
     sighted(options, &mut say)?;
 
     let squares = renderer.store().load(&flush())?;

@@ -17,6 +17,7 @@
 use crate::Result;
 use crate::gpu::{Gpu, Image};
 use ash::vk;
+use specter_core::appearance::Room;
 use specter_core::display::{self, Display, Matrix};
 use specter_core::spectral;
 use std::f64::consts::PI;
@@ -61,6 +62,18 @@ pub struct Viewing {
 impl Default for Viewing {
     fn default() -> Self {
         Viewing { white: 200.0, surround: DIM }
+    }
+}
+
+impl Viewing {
+    /// A screen whose white is `white` cd/m², in a room: as `SPECTER_SCREEN` and `SPECTER_ROOM` say.
+    pub fn of(white: f32, room: Room) -> Viewing {
+        let surround = match room {
+            Room::Dark => DARK,
+            Room::Dim => DIM,
+            Room::Average => AVERAGE,
+        };
+        Viewing { white: f64::from(white), surround }
     }
 }
 

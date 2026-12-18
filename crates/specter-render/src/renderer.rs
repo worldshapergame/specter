@@ -766,8 +766,8 @@ impl Renderer {
                 triangles: Kernel::new(device, layout, built("moving_triangles"))?.pipeline,
             };
             // (the screen the sRGB standard has in mind, until the one shown on is known)
-            let screen =
-                screen::images(gpu, &Tables::new(&Display::assumed(), Viewing::default()))?;
+            let viewing = Viewing::of(options.screen, options.room);
+            let screen = screen::images(gpu, &Tables::new(&Display::assumed(), viewing))?;
             let mut slots = Vec::new();
             for set in sets {
                 let image = |image: &Image| {

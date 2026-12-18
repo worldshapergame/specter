@@ -1264,17 +1264,25 @@ fn wanted() -> bool {
     specter_settings::var("SPECTER_ON").as_deref() != Some("off")
 }
 
-/// The screen the game's window is shown on, and what `SPECTER_DISPLAY` asks: the renderer gets the tables for them
-/// (crates/specter-render/src/screen.rs) once it is made, and again whenever either changes, looked at every second.
+/// The screen the game's window is shown on, what `SPECTER_DISPLAY` asks, and how bright the screen and the room around
+/// it are (`SPECTER_SCREEN`, `SPECTER_ROOM`): the renderer gets the tables for them (crates/specter-render/src/screen.rs)
+/// once it is made, and again whenever any of them changes, looked at every second. (Here, not where frames are made:
+/// the tables take a part of a second to work out.)
 fn follow_screen(shared: &Weak<Shared>, window: isize) {
     let mut shown = None;
     loop {
         let Some(shared) = shared.upgrade() else { return };
-        let now = (display::monitor(window), specter_settings::var("SPECTER_DISPLAY"));
+        let options = Options::chosen();
+        let now = (
+            display::monitor(window),
+            specter_settings::var("SPECTER_DISPLAY"),
+            options.screen,
+            options.room,
+        );
         if shown.as_ref() != Some(&now) && shared.with(|_| ()).is_some() {
             let display = Display::chosen(window, now.1.as_deref());
             say!("{display}");
-            let tables = Tables::new(&display, Viewing::default());
+            let tables = Tables::new(&display, Viewing::of(options.screen, options.room));
             match shared.with(|renderer| renderer.show_on(&tables)) {
                 Some(Ok(())) => shown = Some(now),
                 Some(Err(error)) => {
