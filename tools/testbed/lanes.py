@@ -16,7 +16,9 @@ a game more only while the card has ROOM left for it.
 
 A timed run (--timed) has the card to itself, so that its times compare: from the moment it asks, no new test game
 starts; once every lane is free it holds runs/timing.txt, which keeps new lanes (and builds) waiting until it is over.
-The times of a test game beside others say nothing; tour.py says when a game had company.
+It also waits for proof.exe, still.exe and builds to end, which use the card or the processor without a lane; they in
+turn should not start while runs/timing.txt is there. The times of a test game beside others say nothing; tour.py
+says when a game had company.
 
 No lane is taken while the player plays or is about to: runs/play/playing.txt names a running play.py, or a Garry's Mod
 runs that is none of the test copies. Source keeps its video settings in the registry, shared by every copy of the game:
@@ -207,6 +209,17 @@ def room():
         return None
 
 
+# What else uses the card or the processor and would change a timed run's times: a timed run waits for these to end
+BUSY = ("proof.exe", "still.exe", "cargo.exe", "rustc.exe", "slangc.exe")
+
+
+def busy():
+    """Names of what runs of BUSY."""
+    with contextlib.suppress(psutil.Error):
+        return sorted({p.info["name"] for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() in BUSY})
+    return []
+
+
 def _why_not(timed, now):
     if why := player():
         return f"the player first: {why}"
@@ -216,7 +229,9 @@ def _why_not(timed, now):
     if timed:
         if next_ and next_["pid"] != os.getpid():
             return f"another timed run is next: {next_['who']}"
-        return f"waiting for the test games to end: {', '.join(s['who'] for s in now.values())}" if now else None
+        if now:
+            return f"waiting for the test games to end: {', '.join(s['who'] for s in now.values())}"
+        return f"waiting for {', '.join(names)} to end" if (names := busy()) else None
     if next_:
         return f"a timed run is next: {next_['who']}"
     if len(now) >= LANES:
