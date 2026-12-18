@@ -1519,6 +1519,33 @@ const SLOTS: usize = 3;
 /// How many frames Specter's own way makes between two of the game's at most.
 const OWN_MOST: u32 = 3;
 
+/// Whether a maker of frames between is wanted: the one chosen, or with `Auto` DLSS where the card has NGX and FSR
+/// where DLSS is not (no NGX, or it failed). Specter's own way needs neither.
+fn wants(generating: bool, by: By, kind: Kind, ngx: bool, dlss_failed: bool) -> bool {
+    generating
+        && match (by, kind) {
+            (By::Auto, Kind::Dlss) | (By::Dlss, Kind::Dlss) | (By::Fsr, Kind::Fsr) => true,
+            (By::Auto, Kind::Fsr) => dlss_failed || !ngx,
+            _ => false,
+        }
+}
+
+/// Who makes the frames between, of how many each maker that is ready can make (0: not ready), and whether Specter's
+/// own way can; and the most frames between that can be made.
+fn maker(dlss: u32, fsr: u32, own: bool) -> (Option<(Kind, u32)>, u32) {
+    let by = match (dlss, fsr) {
+        (1.., _) => Some((Kind::Dlss, dlss)),
+        (0, 1..) => Some((Kind::Fsr, fsr)),
+        _ => None,
+    };
+    let most = match (by, own) {
+        (Some((_, most)), _) => most,
+        (None, true) => OWN_MOST,
+        (None, false) => 0,
+    };
+    (by, most)
+}
+
 impl Shower {
     fn run(presenter: Shared<Presenter>) {
         let shower = Shower::new(presenter.clone());
@@ -1857,16 +1884,12 @@ impl Shower {
         // Specter's own way where its picture is there and the screen's format is one the kernel writes
         let choices = Choices::now();
         let generating = choices.generate != Generate::Fixed(0);
-        let wants_dlss = generating && matches!(choices.by, By::Auto | By::Dlss);
+        let wants_dlss = wants(generating, choices.by, Kind::Dlss, presenter.ngx, false);
         if wants_dlss {
             self.dlss.want(presenter.ngx.then_some(presenter.vendor));
         }
-        let wants_fsr = generating
-            && match choices.by {
-                By::Fsr => true,
-                By::Auto => self.dlss.why_not().is_some() || !presenter.ngx,
-                By::Dlss | By::Specter => false,
-            };
+        let dlss_failed = self.dlss.why_not().is_some();
+        let wants_fsr = wants(generating, choices.by, Kind::Fsr, presenter.ngx, dlss_failed);
         if wants_fsr {
             self.fsr.want(Some(presenter.vendor));
         }
@@ -1875,19 +1898,11 @@ impl Shower {
             if wanted && fits && number != 0 { maker.ready() } else { 0 }
         };
         let (dlss, fsr) = (can(&mut self.dlss, wants_dlss), can(&mut self.fsr, wants_fsr));
-        let by = match (dlss, fsr) {
-            (1.., _) => Some((Kind::Dlss, dlss)),
-            (0, 1..) => Some((Kind::Fsr, fsr)),
-            _ => None,
-        };
         let own = self.warper.is_some()
             && warp::screen_bytes(frame.chain.format).is_some()
             && number != 0;
-        crate::can_make(match (by, own) {
-            (Some((_, most)), _) => most,
-            (None, true) => OWN_MOST,
-            (None, false) => 0,
-        });
+        let (by, most) = maker(dlss, fsr, own);
+        crate::can_make(most);
         self.tell_making(&choices, by.map(|(kind, _)| kind), own, fits);
         let count = crate::between();
         if let Some((kind, _)) = by
@@ -2565,6 +2580,44 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_is_wanted_to_make_frames_between() {
+        use Kind::{Dlss, Fsr};
+        // (by, kind, ngx, DLSS failed): wanted
+        let cases = [
+            (By::Auto, Dlss, true, false, true),
+            (By::Auto, Fsr, true, false, false),
+            (By::Auto, Fsr, true, true, true),
+            (By::Auto, Dlss, false, false, true),
+            (By::Auto, Fsr, false, false, true),
+            (By::Dlss, Dlss, true, false, true),
+            (By::Dlss, Fsr, true, true, false),
+            (By::Dlss, Fsr, false, false, false),
+            (By::Fsr, Dlss, true, false, false),
+            (By::Fsr, Fsr, true, false, true),
+            (By::Specter, Dlss, true, false, false),
+            (By::Specter, Fsr, false, false, false),
+        ];
+        for (by, kind, ngx, failed, wanted) in cases {
+            assert_eq!(
+                wants(true, by, kind, ngx, failed),
+                wanted,
+                "{by:?} {kind:?} ngx {ngx} failed {failed}"
+            );
+            assert!(!wants(false, by, kind, ngx, failed), "none while frames between are off");
+        }
+    }
+
+    #[test]
+    fn the_ready_maker_makes_them() {
+        let kind = |made: (Option<(Kind, u32)>, u32)| (made.0.map(|(kind, _)| kind), made.1);
+        assert_eq!(kind(maker(3, 1, true)), (Some(Kind::Dlss), 3));
+        assert_eq!(kind(maker(1, 1, false)), (Some(Kind::Dlss), 1));
+        assert_eq!(kind(maker(0, 1, true)), (Some(Kind::Fsr), 1));
+        assert_eq!(kind(maker(0, 0, true)), (None, OWN_MOST));
+        assert_eq!(kind(maker(0, 0, false)), (None, 0));
+    }
 
     #[test]
     fn present_ids_rise() {

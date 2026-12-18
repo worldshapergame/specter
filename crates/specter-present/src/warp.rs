@@ -604,4 +604,295 @@ mod tests {
         assert_eq!(size_of::<Params>(), (3 * 3 * 4 + 2 * 4 + 4) * 4);
         assert!(size_of::<Params>() as u64 <= STRIDE);
     }
+
+    type Any<T> = Result<T, Box<dyn std::error::Error>>;
+
+    const WIDE: u32 = 160;
+    const HIGH: u32 = 120;
+    /// Where the frame has a panel over the scene: columns, then rows.
+    const PANEL: ([u32; 2], [u32; 2]) = ([8, 32], [8, 24]);
+
+    /// A camera at the origin turned `yaw` about up, then `pitch` about its right, as wide as 77 degrees.
+    fn turned(yaw: f32, pitch: f32) -> Camera {
+        let ((sy, cy), (sp, cp)) = (yaw.sin_cos(), pitch.sin_cos());
+        Camera {
+            position: [0.0; 3],
+            forward: [sy * cp, sp, cy * cp],
+            right: [cy, 0.0, -sy],
+            up: [-sy * sp, cp, -cy * sp],
+            tangent: [0.8, 0.6],
+        }
+    }
+
+    /// The way through a point of a pinhole camera's picture (0 to 1 across, from the upper left).
+    fn ray(camera: &Camera, at: [f32; 2]) -> [f32; 3] {
+        let x = (2.0 * at[0] - 1.0) * camera.tangent[0];
+        let y = (1.0 - 2.0 * at[1]) * camera.tangent[1];
+        std::array::from_fn(|i| camera.forward[i] + x * camera.right[i] + y * camera.up[i])
+    }
+
+    /// Where a pinhole camera sees along a way.
+    fn project(camera: &Camera, way: [f32; 3]) -> [f32; 2] {
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let ahead = dot(way, camera.forward);
+        [
+            0.5 + 0.5 * dot(way, camera.right) / (ahead * camera.tangent[0]),
+            0.5 - 0.5 * dot(way, camera.up) / (ahead * camera.tangent[1]),
+        ]
+    }
+
+    /// The warp kernel on the card, against pinhole cameras worked out here: a camera turned since the frame was made
+    /// sees, at each pixel, what the frame's camera saw along the same way; the game's panels stay where they are.
+    /// Needs a Vulkan card: `cargo test -p specter-present --release -- --ignored`.
+    #[test]
+    #[ignore = "needs a Vulkan card"]
+    fn the_kernel_turns_the_frame_as_a_pinhole_camera_does() {
+        let (made, shown) = (turned(0.0, 0.0), turned(3f32.to_radians(), -2f32.to_radians()));
+        // SAFETY: all made there is freed there, after the card is idle.
+        let output = unsafe { warp_on_the_card(&made, &shown) }.expect("the card");
+        let (mut checked, mut worst) = (0, 0.0f32);
+        let in_panel = |x: u32, y: u32| {
+            (PANEL.0[0]..PANEL.0[1]).contains(&x) && (PANEL.1[0]..PANEL.1[1]).contains(&y)
+        };
+        for y in 0..HIGH {
+            for x in 0..WIDE {
+                let at = [(x as f32 + 0.5) / WIDE as f32, (y as f32 + 0.5) / HIGH as f32];
+                let pixel = &output[4 * (y * WIDE + x) as usize..][..4];
+                let got = |c: usize| f32::from(pixel[c]) / 255.0;
+                // The panel unturned, the scene turned: the ramp read where the frame's camera saw this way
+                let (want, blue) = if in_panel(x, y) {
+                    (at, 1.0)
+                } else {
+                    let from = project(&made, ray(&shown, at));
+                    let inside =
+                        |v: f32, n: u32| (1.0 / n as f32..=1.0 - 1.0 / n as f32).contains(&v);
+                    if !inside(from[0], WIDE) || !inside(from[1], HIGH) {
+                        continue;
+                    }
+                    (from, 0.25)
+                };
+                let apart = (got(0) - want[0]).abs().max((got(1) - want[1]).abs());
+                assert!(
+                    apart <= 1.5 / 255.0 && (got(2) - blue).abs() <= 1.0 / 255.0,
+                    "pixel {x},{y}: got {pixel:?}, want {want:?} and blue {blue}"
+                );
+                (checked, worst) = (checked + 1, worst.max(apart));
+            }
+        }
+        assert!(checked > WIDE * HIGH * 3 / 4, "only {checked} pixels checked");
+        // (the turn moves the picture by some 6 pixels: far more than the error allowed)
+        let moved = project(&made, ray(&shown, [0.5, 0.5]));
+        assert!(
+            (moved[0] - 0.5).abs() * WIDE as f32 > 5.0,
+            "the test's turn is too small: {moved:?}"
+        );
+        eprintln!(
+            "{checked} pixels as a pinhole camera has them, at most {:.2} of 255 apart",
+            worst * 255.0
+        );
+    }
+
+    /// Runs the warp of a ramp (red across, green down; a panel in blue) from `made` to `shown` on the first card,
+    /// and answers the RGBA8 bytes written.
+    ///
+    /// # Safety
+    /// Plain Vulkan; all made is freed again.
+    unsafe fn warp_on_the_card(made: &Camera, shown: &Camera) -> Any<Vec<u8>> {
+        // SAFETY: by the caller's word.
+        unsafe {
+            let entry = ash::Entry::load()?;
+            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+            let instance = entry
+                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
+            let result = (|| {
+                let cards = instance.enumerate_physical_devices()?;
+                let physical = *cards.first().ok_or("no card")?;
+                let family = instance
+                    .get_physical_device_queue_family_properties(physical)
+                    .iter()
+                    .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    .ok_or("no queue for compute")? as u32;
+                let has = instance.get_physical_device_features(physical);
+                let features = vk::PhysicalDeviceFeatures::default()
+                    .shader_storage_image_write_without_format(
+                        has.shader_storage_image_write_without_format == vk::TRUE,
+                    );
+                let queues = [vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&[1.0])];
+                let extensions = [ash::khr::swapchain::NAME.as_ptr()];
+                let info = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .enabled_extension_names(&extensions)
+                    .enabled_features(&features);
+                let device = instance.create_device(physical, &info, None)?;
+                let memory = instance.get_physical_device_memory_properties(physical);
+                let result = run(&device, &memory, family, made, shown);
+                device.destroy_device(None);
+                result
+            })();
+            instance.destroy_instance(None);
+            result
+        }
+    }
+
+    /// # Safety
+    /// The device is live.
+    unsafe fn run(
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        family: u32,
+        made: &Camera,
+        shown: &Camera,
+    ) -> Any<Vec<u8>> {
+        // SAFETY: by the caller's word; the card is idle before anything is freed.
+        unsafe {
+            let extent = vk::Extent2D { width: WIDE, height: HIGH };
+            let texels = (WIDE * HIGH) as usize;
+            let float4 = vk::Format::R32G32B32A32_SFLOAT;
+            let sampled = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+            let frame = image(device, memory, &[], (extent, float4), sampled)?;
+            let scene = image(device, memory, &[], (extent, float4), sampled)?;
+            let motion = image(device, memory, &[], (extent, vk::Format::R32G32_SFLOAT), sampled)?;
+            let both = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+            let target = image(device, memory, &[], (extent, vk::Format::R8G8B8A8_UNORM), both)?;
+            let size = 16 * texels as u64;
+            let upload = Mapped::new(device, memory, 3 * size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let download =
+                Mapped::new(device, memory, 4 * texels as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
+            let floats = std::slice::from_raw_parts_mut(upload.bytes.cast::<f32>(), 3 * 4 * texels);
+            for y in 0..HIGH {
+                for x in 0..WIDE {
+                    let at = 4 * (y * WIDE + x) as usize;
+                    let ramp = [(x as f32 + 0.5) / WIDE as f32, (y as f32 + 0.5) / HIGH as f32];
+                    let panel = (PANEL.0[0]..PANEL.0[1]).contains(&x)
+                        && (PANEL.1[0]..PANEL.1[1]).contains(&y);
+                    floats[at..at + 4].copy_from_slice(&[
+                        ramp[0],
+                        ramp[1],
+                        if panel { 1.0 } else { 0.25 },
+                        1.0,
+                    ]);
+                    floats[4 * texels + at..][..4].copy_from_slice(&[ramp[0], ramp[1], 0.25, 1.0]);
+                }
+            }
+            // (the motion stays nought: the buffer is made cleared)
+            let pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+                None,
+            )?;
+            let commands = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            let mut warper = Warper::new(device, memory, 1)?;
+            device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default())?;
+            let barrier = |image, old, new| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(COLOR)
+            };
+            let all = vk::PipelineStageFlags::ALL_COMMANDS;
+            let wait = |barriers: &[vk::ImageMemoryBarrier]| {
+                device.cmd_pipeline_barrier(
+                    commands,
+                    all,
+                    all,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    barriers,
+                )
+            };
+            let (undefined, filled) =
+                (vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let general = vk::ImageLayout::GENERAL;
+            wait(&[
+                barrier(frame.image, undefined, filled),
+                barrier(scene.image, undefined, filled),
+                barrier(motion.image, undefined, filled),
+            ]);
+            let copy = |at: u64| {
+                [vk::BufferImageCopy::default()
+                    .buffer_offset(at)
+                    .image_subresource(LAYERS)
+                    .image_extent(vk::Extent3D { width: WIDE, height: HIGH, depth: 1 })]
+            };
+            device.cmd_copy_buffer_to_image(commands, upload.buffer, frame.image, filled, &copy(0));
+            device.cmd_copy_buffer_to_image(
+                commands,
+                upload.buffer,
+                scene.image,
+                filled,
+                &copy(size),
+            );
+            device.cmd_copy_buffer_to_image(
+                commands,
+                upload.buffer,
+                motion.image,
+                filled,
+                &copy(2 * size),
+            );
+            wait(&[
+                // (the frame as DXVK presents it)
+                barrier(frame.image, filled, vk::ImageLayout::PRESENT_SRC_KHR),
+                barrier(scene.image, filled, general),
+                barrier(motion.image, filled, general),
+            ]);
+            let params = Params {
+                made: Look::of(made),
+                before: Look::of(made),
+                shown: Look::of(shown),
+                sizes: [WIDE as f32, HIGH as f32, WIDE as f32, HIGH as f32],
+                sizes2: [WIDE as f32, HIGH as f32, WIDE as f32, HIGH as f32],
+                along: 0.0,
+                flags: SCENE,
+                pad: [0; 2],
+            };
+            let inputs = Inputs {
+                frame: (frame.image, frame.view),
+                real: (frame.image, frame.view),
+                scene: scene.view,
+                motion: motion.view,
+                target: (target.image, extent),
+                params,
+            };
+            warper.record(device, memory, commands, 0, inputs)?;
+            let read = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            wait(&[barrier(target.image, vk::ImageLayout::PRESENT_SRC_KHR, read)]);
+            device.cmd_copy_image_to_buffer(
+                commands,
+                target.image,
+                read,
+                download.buffer,
+                &copy(0),
+            );
+            device.end_command_buffer(commands)?;
+            let queue = device.get_device_queue(family, 0);
+            let buffers = [commands];
+            device.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&buffers)],
+                vk::Fence::null(),
+            )?;
+            device.queue_wait_idle(queue)?;
+            let bytes = std::slice::from_raw_parts(download.bytes, 4 * texels).to_vec();
+            warper.free(device);
+            device.destroy_command_pool(pool, None);
+            upload.free(device);
+            download.free(device);
+            for made in [frame, scene, motion, target] {
+                made.free(device);
+            }
+            Ok(bytes)
+        }
+    }
 }

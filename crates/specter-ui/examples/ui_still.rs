@@ -232,7 +232,7 @@ fn main() -> Any<()> {
             ("default", "key 0D\nwait 1\npoint SPECTER_EXPOSURE default\n", 30),
             ("unset", "click\nwait 2\n", 8),
             // (the frames shown: cap, vertical sync, warp and frame generation)
-            ("frames", "unfold Frames\nwait 2\npoint SPECTER_FRAMEGEN\n", 30),
+            ("frames", "unfold Frames\nwait 2\nwheel -6\nwait 2\npoint SPECTER_FRAMEGEN\n", 30),
             ("closed", "key 1B\nwait 1\nkey 1B\n", 4),
         ];
         for (shot, script, frames) in steps {
