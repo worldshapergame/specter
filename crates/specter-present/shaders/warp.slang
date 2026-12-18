@@ -8,7 +8,7 @@
 // maker of frames between (DLSS, FSR) made is turned the same way: its panels are told from the game's own frame.
 // The steps start on what was here and stay on it if it stood still, so something nearer that comes here from around
 // is looked for too, and shown in front. Where no place is found (something moved off what was behind it, which the
-// game's frame never saw), the farthest thing nearby is shown there: what is behind goes on behind what moved.
+// game's frame never saw, or moved unlike all around it), the frame is shown there as it was: never what is behind.
 
 // A camera: right and up as long as the tangents of half the picture, as shaders/scene.slang's Eye has them.
 struct Look
@@ -202,27 +202,11 @@ void main(uint3 id: SV_DispatchThreadID)
                     }
                 }
             }
-            // Found no place: what is seen now was behind something in the game's frame. Of the places around, as far
-            // as the steps missed by, the farthest is shown.
-            float reach = misses(warp, start, from);
-            if (nearest < 0 && scene_known)
-            {
-                float2 best = from;
-                float nearest = near(warp, from);
-                for (int around = 0; around < 8; around++)
-                {
-                    float angle = around * 0.7853982;
-                    float2 there = from + float2(cos(angle), sin(angle)) * min(reach, 64) / traced;
-                    float thereNear = near(warp, there);
-                    if (thereNear < nearest)
-                    {
-                        nearest = thereNear;
-                        best = there;
-                    }
-                }
-                // (at the middle of its own texel: the fill never takes in some of what is near)
-                from = (floor(best * traced) + 0.5) / traced;
-            }
+            // Found no place (what is seen now was behind something in the game's frame, or moves too much and too
+            // unlike its neighbours to follow, as fire does): the frame is shown there as it was, turned with the
+            // camera only. Never what lies behind, which would show through the edges of what moved.
+            if (nearest < 0)
+                from = start;
         }
         // (the scene alone where there is Specter's picture: the panels over it stay out of the turned one). Where what
         // is taken lies under something the game drew over the scene (fire, smoke, sprites: they have no motion of

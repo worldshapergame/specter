@@ -719,12 +719,12 @@ mod tests {
 
     /// A frame made between the game's, half a frame on: a near block moving right over a far ramp is carried on
     /// along its motion, in front of the ramp where it moves onto it, and what it moved off (which the game's frame
-    /// never saw) is filled from what is farther, not smeared from the block. Texels marked as newly seen go as those
-    /// around them: no far ramp shows through them. Needs a Vulkan card:
-    /// `cargo test -p specter-present --release -- --ignored`.
+    /// never saw) is shown as the game's frame had it: never the far ramp behind, which would show through the
+    /// block's edge. Texels marked as newly seen go as those around them: no far ramp shows through them. Needs a
+    /// Vulkan card: `cargo test -p specter-present --release -- --ignored`.
     #[test]
     #[ignore = "needs a Vulkan card"]
-    fn what_moved_off_the_far_things_is_filled_from_them() {
+    fn what_moved_off_is_shown_as_the_frame_had_it() {
         let still = turned(0.0, 0.0);
         let case = Case { made: still, shown: still, along: 0.5, block: Some(BLOCK_MOVES) };
         // SAFETY: all made there is freed there, after the card is idle.
@@ -736,10 +736,13 @@ mod tests {
                 let pixel = &output[4 * (y * WIDE + x) as usize..][..4];
                 let got = |c: usize| f32::from(pixel[c]) / 255.0;
                 if x < BLOCK.0[0] + on {
-                    // What the block moved off: far, so the ramp's blue, not the block's
+                    // What the block moved off: the block as the game's frame had it there, not the ramp behind
+                    let want = x as f32 + 0.5;
                     assert!(
-                        (got(2) - 0.25).abs() <= 1.0 / 255.0,
-                        "pixel {x},{y} uncovered: {pixel:?}"
+                        (got(0) - want / WIDE as f32).abs() <= 1.5 / 255.0
+                            && (got(2) - 1.0).abs() <= 1.0 / 255.0,
+                        "pixel {x},{y} uncovered: {pixel:?}, want red {}",
+                        want / WIDE as f32
                     );
                     uncovered += 1;
                 } else {
@@ -765,7 +768,7 @@ mod tests {
             "marked pixel {x},{y}: {pixel:?}, want red {red}"
         );
         eprintln!(
-            "{uncovered} pixels uncovered filled from what is farther, {carried} carried on with the block"
+            "{uncovered} pixels uncovered shown as the frame had them, {carried} carried on with the block"
         );
     }
 
