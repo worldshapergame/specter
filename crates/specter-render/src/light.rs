@@ -233,7 +233,7 @@ pub fn metals(gpu: &Gpu) -> Result<[Image; 2]> {
 }
 
 /// Puts all there is into an image, and makes it ready to be read.
-fn fill(gpu: &Gpu, image: Image, extent: vk::Extent3D, bytes: &[u8]) -> Result<Image> {
+pub(crate) fn fill(gpu: &Gpu, image: Image, extent: vk::Extent3D, bytes: &[u8]) -> Result<Image> {
     gpu.once(|work| {
         let staging = gpu.staging("table staging", bytes)?;
         let from = staging.raw;

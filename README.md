@@ -39,6 +39,12 @@ about 100,000 lux in the sun, a few hundred under a lamp, a screen of 500 candel
 used to each place as yours would. `SPECTER_LEVELS=game` keeps the game's own balance instead. Where no light gets to it
 is black, either way.
 
+**Your screen:** Specter reads how your screen shows colours, from the colour profile Windows keeps for it, else from what
+the screen says of itself (as Windows' own colour management does), else taking it to be an sRGB screen at gamma 2.2;
+the log says which. It gives each pixel the codes that make your screen give that light, with no banding in dark
+gradients, and shows a colour more intense than your screen can as the nearest it can that looks as light and of the
+same hue. `SPECTER_DISPLAY` can name `gamma2.2`, `piecewise` (the sRGB curve, as before) or a profile's path instead.
+
 ## Frames
 
 Specter shows the game's frames itself. By default it shows no more frames a second than the screen does, each waiting

@@ -6,7 +6,10 @@
 //! - The same over a floor in a colour, by the eight wavelengths.
 //! - Metal floors in a white room, smooth and rough: what is measured of each metal.
 //! - Floors with bumps: nothing is lost on them, they lean the way their picture says, and nothing shines through.
-//! - A sealed room under the open sky at noon: nothing at all gets in.
+//! - A sealed room under the open sky at noon: nothing at all gets in, and the screen is given code 0 everywhere.
+//! - The 24 colours of the ColorChecker, as measured, in daylight: what the screen gives of them looks as they do (the
+//!   finished picture's codes, through the screen's curve, beside CIELAB of the measured spectra); its greys stay grey
+//!   in every pixel.
 //! - Surfaces that lie in one plane: the smallest is seen over the rest, everywhere, and through it the next larger.
 //! - Sheets that only add light, two in one plane and one across: all of them are seen, and no ray goes round for ever.
 //! - What has depth only as a picture of heights: as the same built of triangles (`proof depth` for that alone;
@@ -33,6 +36,7 @@
 use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
 use specter_core::{gloss, metals, optics, spectral};
+use specter_render::screen::{self, Tables, Viewing};
 use specter_render::{Game, Gpu, Light, Options, Renderer, Shot, View};
 use std::sync::Arc;
 
@@ -2161,6 +2165,227 @@ fn lamp_mirrored(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// How far the ColorChecker is from the camera of [`charted`], how wide each of its squares is, and how far apart they are.
+const CHART: f32 = 80.0;
+const CHART_HALF: f32 = 8.0;
+const CHART_APART: f32 = 20.0;
+
+/// The 24 colours of the ColorChecker (ISO 17321-1, as Ohta measured them), each as light as it reflects of each
+/// wavelength, every 5 nm from 380 to 780: data/colour/colorchecker.csv.
+fn colorchecker() -> Vec<(String, Vec<f64>)> {
+    let file = include_str!("../../../../data/colour/colorchecker.csv");
+    let mut lines = file.lines();
+    let names: Vec<String> =
+        lines.next().unwrap_or_default().split(',').skip(1).map(str::to_owned).collect();
+    let rows: Vec<Vec<f64>> = lines
+        .map(|line| line.split(',').skip(1).filter_map(|n| n.trim().parse().ok()).collect())
+        .collect();
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (name.clone(), rows.iter().map(|row| row.get(i).copied().unwrap_or(0.0)).collect())
+        })
+        .collect()
+}
+
+/// CIE 1931 XYZ of a reflectance (every 5 nm from 380 to 780) under a light (a function of the wavelength in nm), a
+/// perfect white being Y = 1.
+fn seen_under(reflects: &[f64], light: &dyn Fn(f64) -> f64) -> [f64; 3] {
+    let file = include_str!("../../../../data/spectral/cie.csv");
+    let (mut xyz, mut white) = ([0.0; 3], 0.0);
+    for (line, reflects) in file.lines().skip(1).zip(reflects) {
+        let row: Vec<f64> = line.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+        let power = light(row[0]);
+        for (i, part) in xyz.iter_mut().enumerate() {
+            *part += row[1 + i] * power * reflects;
+        }
+        white += row[2] * power;
+    }
+    xyz.map(|part| part / white)
+}
+
+/// Daylight D65, relative (CIE), at a wavelength in nm, from data/spectral/cie.csv.
+fn d65(nm: f64) -> f64 {
+    let file = include_str!("../../../../data/spectral/cie.csv");
+    file.lines()
+        .skip(1)
+        .map(|line| line.split(',').filter_map(|n| n.trim().parse().ok()).collect::<Vec<f64>>())
+        .find(|row| (row[0] - nm).abs() < 0.5)
+        .map_or(0.0, |row| row[4])
+}
+
+/// Greys under the ColorChecker of [`chart`], from nearly black to nearly white.
+const GREYS: [f32; 6] = [0.0004, 0.002, 0.01, 0.05, 0.25, 0.8];
+
+/// The ColorChecker, as it looks in daylight (D65, the screen's own white): each colour as a square of its own, 6 across
+/// and 4 down, facing the camera, of what it looks like as linear sRGB (but for what lies beyond what sRGB has: a
+/// surface has no less than nothing of a colour); and a row of [`GREYS`] under it. Also what each colour looks like (CIE
+/// XYZ, white Y = 1).
+fn chart() -> (Scene, Vec<Square>) {
+    let mut scene = Scene { units_per_meter: 40.0, ..Scene::default() };
+    let to_xyz = specter_core::display::srgb_to_xyz();
+    let to_srgb =
+        specter_core::display::inverse(&to_xyz).unwrap_or(specter_core::display::IDENTITY);
+    let white = specter_core::display::apply(&to_xyz, [1.0; 3]);
+    let daylight = seen_under(&[1.0; 81], &d65);
+    let mut seen = Vec::new();
+    let colours = colorchecker().into_iter().map(|(name, reflects)| {
+        let xyz = seen_under(&reflects, &d65);
+        (name, std::array::from_fn(|i| xyz[i] * white[i] / daylight[i]))
+    });
+    let greys = GREYS.iter().map(|grey| {
+        (
+            format!("grey {grey}"),
+            [f64::from(*grey) * white[0], f64::from(*grey), f64::from(*grey) * white[2]],
+        )
+    });
+    for (number, (name, xyz)) in colours.chain(greys).enumerate() {
+        let xyz: [f64; 3] = xyz;
+        let rgb =
+            specter_core::display::apply(&to_srgb, xyz).map(|part| part.clamp(0.0, 1.0) as f32);
+        let rgb = if number >= 24 { [GREYS[number - 24]; 3] } else { rgb };
+        // (a tint is as a texture holds a colour: encoded the sRGB way)
+        let encoded = rgb.map(|part| {
+            if part <= 0.0031308 { part * 12.92 } else { 1.055 * part.powf(1.0 / 2.4) - 0.055 }
+        });
+        let [y, z] = chart_place(number);
+        let mesh = scene.meshes.len() as u32;
+        let (texture, mut material) = material([255; 3], 0);
+        (material.base, material.tint) = (Some(mesh), encoded);
+        let vertices = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| Vertex {
+            position: [CHART, y + CHART_HALF * a, z + CHART_HALF * b],
+            normal: [-1.0, 0.0, 0.0],
+            uv: [0.5; 2],
+            second: 0.0,
+        });
+        scene.meshes.push(Mesh {
+            name: name.clone(),
+            vertices: vertices.to_vec(),
+            indices: vec![0, 2, 1, 0, 3, 2],
+            parts: vec![Part { material: mesh, first_index: 0, indices: 6 }],
+            ..Mesh::default()
+        });
+        let transform = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        scene.instances.push(Instance { mesh, transform, layer: Layer::World });
+        scene.textures.push(texture);
+        scene.materials.push(material);
+        seen.push((name, xyz, rgb));
+    }
+    (scene, seen)
+}
+
+/// A square of [`chart`]: its name, what it looks like (CIE XYZ, white Y = 1), and as linear sRGB.
+type Square = (String, [f64; 3], [f32; 3]);
+
+/// Where the middle of a square of the ColorChecker is, across (y) and up (z): row by row from the top left, as it is
+/// held up.
+fn chart_place(number: usize) -> [f32; 2] {
+    let (across, down) = ((number % 6) as f32, (number / 6) as f32);
+    [(2.5 - across) * CHART_APART, (2.0 - down) * CHART_APART]
+}
+
+/// The ColorChecker of [`chart`], its colours as they are (the plain view, without light), on the screen the sRGB standard
+/// has in mind: what the screen gives for the finished picture's codes, averaged over the middle of each square, beside
+/// what each colour looks like. And whether its greys are grey in every pixel.
+fn charted(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let (scene, seen) = chart();
+    let scene = renderer.store().load(&scene)?;
+    renderer.show(Some(scene));
+    let tangent = 0.75;
+    let camera = Camera {
+        position: [0.0; 3],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, -1.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        tangent: [16.0 / 9.0 * tangent, tangent],
+    };
+    let shot = Shot { camera, width: WIDTH, height: HEIGHT, view: View::Plain };
+    let mut codes = Vec::new();
+    for _ in 0..4 {
+        codes = renderer.still(&shot, Game::default())?;
+    }
+    if let Some(folder) = std::env::var_os("SPECTER_PICTURES") {
+        let mut file = format!("P6 {WIDTH} {HEIGHT} 255\n").into_bytes();
+        file.extend(codes.chunks(4).flat_map(|pixel| pixel[..3].to_vec()));
+        std::fs::write(std::path::Path::new(&folder).join("chart.ppm"), file)?;
+    }
+    let tables = Tables::new(&specter_core::display::Display::assumed(), Viewing::default());
+    let (width, light) = renderer.light()?;
+    let mut input_off = 0.0f32;
+    let to_xyz = specter_core::display::srgb_to_xyz();
+    let white = specter_core::display::apply(&to_xyz, [1.0; 3]);
+    let (mut sum, mut worst) = (0.0, (0.0f64, String::new()));
+    // (of the greys: pixels not grey, how far from grey their light was, and pixels not as their light says)
+    let (mut not_grey, mut spread, mut unlike, mut greys) = (0, 0.0f32, 0, 0);
+    for (number, (name, xyz, rgb)) in seen.iter().enumerate() {
+        let [y, z] = chart_place(number);
+        let pixel = |along: f32, of: u32, tangent: f32| along / (CHART * tangent) * of as f32 / 2.0;
+        let (middle_x, middle_y) = (
+            WIDTH as f32 / 2.0 - pixel(y, WIDTH, camera.tangent[0]),
+            HEIGHT as f32 / 2.0 - pixel(z, HEIGHT, tangent),
+        );
+        let reach = (0.6 * pixel(CHART_HALF, HEIGHT, tangent)) as i32;
+        let traced = light[middle_y as usize * width as usize + middle_x as usize];
+        input_off = (0..3).map(|i| (traced[i] - rgb[i]).abs()).fold(input_off, f32::max);
+        let (mut given, mut count) = ([0.0f64; 3], 0.0);
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                let (x, y) = (middle_x as i32 + dx, middle_y as i32 + dy);
+                let at = 4 * (y as usize * WIDTH as usize + x as usize);
+                let code = [codes[at], codes[at + 1], codes[at + 2]];
+                for (i, sum) in given.iter_mut().enumerate() {
+                    *sum += tables.light(i, code[i]);
+                }
+                count += 1.0;
+                // (the greys at the bottom: the codes as the light there says, with the threshold of that pixel,
+                // unless the threshold is so close to where the code changes that a rounding could change it)
+                if number >= 24 && width == WIDTH {
+                    greys += 1;
+                    let there = light[y as usize * width as usize + x as usize];
+                    let there: [f32; 3] = std::array::from_fn(|i| there[i].clamp(0.0, 1.0));
+                    let most = there.iter().copied().fold(0.0, f32::max);
+                    let least = there.iter().copied().fold(1.0, f32::min);
+                    spread = spread.max((most - least) / most.max(1e-6));
+                    not_grey += usize::from(code[0] != code[1] || code[1] != code[2]);
+                    let threshold = screen::threshold(x as u32, y as u32);
+                    unlike += usize::from((0..3).any(|i| {
+                        let at = |threshold: f64| tables.code(i, f64::from(there[i]), threshold);
+                        let (low, high) = (at(threshold - 1e-3), at(threshold + 1e-3));
+                        low == high && code[i] != low
+                    }));
+                }
+            }
+        }
+        let given = specter_core::display::apply(&to_xyz, given.map(|sum| sum / count));
+        if number >= 24 {
+            continue;
+        }
+        let off = screen::delta_e(screen::lab(*xyz, white), screen::lab(given, white));
+        sum += off;
+        if off > worst.0 {
+            worst = (off, name.clone());
+        }
+    }
+    let mean = sum / 24.0;
+    let (most, name) = (worst.0, worst.1);
+    println!("      (what the screen was to show of them was off by at most {input_off:.5})");
+    let what = format!(
+        "ColorChecker in daylight on the screen: mean ΔE2000 {mean:.3} (to be at most 1), most {most:.2} at {name} (at most 2.5)"
+    );
+    let found = [mean as f32, most as f32, 0.0];
+    say(&what, found, [found[0].min(1.0), found[1].min(2.5), 0.0], 0.0);
+    // (a grey that is not quite grey in the light may show as two codes side by side, as often as its light says)
+    let what = format!(
+        "ColorChecker greys on the screen, pixels not as their light says: {unlike} of {greys} ({not_grey} not grey, \
+         from light up to {:.2}% from grey)",
+        100.0 * spread
+    );
+    let found = [unlike as f32, if greys > 0 { 0.0 } else { 1.0 }, 0.0];
+    say(&what, found, [0.0; 3], 0.0);
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = Options::from_env();
     options.model = None;
@@ -2191,6 +2416,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if std::env::args().nth(1).is_some_and(|only| only == "depth") {
         return depths(&mut renderer, &mut slow, &mut say);
+    }
+    // (or only what the screen is given)
+    if std::env::args().nth(1).is_some_and(|only| only == "screen") {
+        charted(&mut renderer, &mut say)?;
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
     }
     // (or only what paths from the sun bring)
     // (or only colours that part)
@@ -2591,6 +2821,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dark = light(&mut renderer, &sealed, ahead)?;
     let lit = dark.iter().filter(|pixel| pixel.iter().any(|value| *value != 0.0)).count();
     say(&format!("sealed room, pixels not black: {lit}"), [lit as f32; 3], [0.0; 3], 0.0);
+    let shot = Shot { camera: ahead, width: WIDTH, height: HEIGHT, view: View::Color };
+    let codes = renderer.still(&shot, Game::default())?;
+    let given = codes.chunks(4).filter(|pixel| pixel[..3].iter().any(|code| *code != 0)).count();
+    say(
+        &format!("sealed room, pixels not code 0 on the screen: {given}"),
+        [given as f32; 3],
+        [0.0; 3],
+        0.0,
+    );
+    charted(&mut renderer, &mut say)?;
 
     let squares = renderer.store().load(&flush())?;
     renderer.show(Some(squares));

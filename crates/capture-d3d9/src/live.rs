@@ -8,17 +8,19 @@ use crate::sky::Sky;
 use crate::{dxvk, trace};
 use ash::vk;
 use specter_core::carried::Carried;
+use specter_core::display::{self, Display};
 use specter_core::game::{Drawing, Game};
 use specter_core::known::Known;
 use specter_core::say;
 use specter_core::scene::Lamp;
 use specter_core::view;
+use specter_render::screen::{Tables, Viewing};
 use specter_render::{Captured, Gpu, Options, QueueLock, Renderer, Shot, Target, View};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
 // Places in the function tables of Direct3D 9's objects, as Microsoft's d3d9.h orders them
@@ -272,6 +274,11 @@ impl Live {
             known: Mutex::new(None),
             stranger: game.is_none(),
         });
+        {
+            let shared = Arc::downgrade(&shared);
+            let work = move || follow_screen(&shared, window);
+            std::thread::Builder::new().name("specter screen".into()).spawn(work).ok()?;
+        }
         let (wishes, wished) = channel();
         let loader = {
             let (shared, game) = (shared.clone(), game.clone());
@@ -1255,6 +1262,31 @@ impl std::fmt::Display for Counted {
 /// Whether Specter's picture is wanted rather than the game's own (`SPECTER_ON=off`).
 fn wanted() -> bool {
     specter_settings::var("SPECTER_ON").as_deref() != Some("off")
+}
+
+/// The screen the game's window is shown on, and what `SPECTER_DISPLAY` asks: the renderer gets the tables for them
+/// (crates/specter-render/src/screen.rs) once it is made, and again whenever either changes, looked at every second.
+fn follow_screen(shared: &Weak<Shared>, window: isize) {
+    let mut shown = None;
+    loop {
+        let Some(shared) = shared.upgrade() else { return };
+        let now = (display::monitor(window), specter_settings::var("SPECTER_DISPLAY"));
+        if shown.as_ref() != Some(&now) && shared.with(|_| ()).is_some() {
+            let display = Display::chosen(window, now.1.as_deref());
+            say!("{display}");
+            let tables = Tables::new(&display, Viewing::default());
+            match shared.with(|renderer| renderer.show_on(&tables)) {
+                Some(Ok(())) => shown = Some(now),
+                Some(Err(error)) => {
+                    say!("screen: {error}");
+                    shown = Some(now);
+                }
+                None => {}
+            }
+        }
+        drop(shared);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// The loading thread: makes the renderer, then gets ready whatever place the game goes to.

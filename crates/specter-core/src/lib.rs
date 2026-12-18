@@ -2,6 +2,7 @@
 
 pub mod carried;
 pub mod clues;
+pub mod display;
 pub mod eye;
 pub mod game;
 pub mod glass;

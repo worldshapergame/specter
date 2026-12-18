@@ -519,6 +519,16 @@ pub static KNOBS: &[Knob] = &[
         effect: Effect::Restart,
         help: "Grain of real materials, finer and finer however close the eye comes.",
     },
+    // The screen it is shown on
+    Knob {
+        name: "SPECTER_DISPLAY",
+        label: "Screen",
+        section: "Screen",
+        kind: Kind::Text,
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "auto: as the screen's colour profile says, else as the screen says of itself; gamma2.2; piecewise (the sRGB curve, as before); or the path of a colour profile (.icc).",
+    },
     // Changing Specter while it runs
     Knob {
         name: "SPECTER_LIVE",

@@ -12,6 +12,7 @@ use crate::kept::{Kept, Resting};
 use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
 use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
+use crate::screen::{self, Tables, Viewing};
 use crate::sky_sun::SkySun;
 use crate::spare::Spare;
 use crate::store::{Shown, Still, Store};
@@ -19,6 +20,7 @@ use crate::{Error, Light, Options, Result, learned, matter, reload};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
+use specter_core::display::Display;
 use specter_core::eye::{self, Viewer};
 use specter_core::levels::{Outside, Upright, Usual, sunlight};
 use specter_core::scene::{Beam, Camera, Lamp, SUN_RADIUS, Sun};
@@ -370,6 +372,8 @@ const TRACED: [(&str, vk::Format); 7] = [
 /// Where the table of what surfaces give back is bound, with its sampler behind it, and then those of their gloss and of
 /// metals.
 const SURFACES: u32 = 11;
+/// Where shaders/screen.slang's tables are bound: the screen's edge, then its numbers.
+const SCREEN: u32 = SURFACES + 6;
 const CLEAN: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 /// The renderer's kernels by the name of their shader, with the code built in.
@@ -518,6 +522,8 @@ pub struct Renderer {
     /// The last frame whose times are in there.
     timed: u32,
     picture: Option<Image>,
+    /// shaders/screen.slang's tables, for the screen the picture is shown on: its edge and its numbers.
+    screen: Vec<Image>,
     /// What left the scene since the last frame, held by the next one until it is done.
     leaving: Held,
     /// Which code each kernel was made from, for kernels that change while the game runs.
@@ -539,6 +545,8 @@ impl Renderer {
         kinds.extend([vk::DescriptorType::SAMPLED_IMAGE; 2]);
         kinds.push(vk::DescriptorType::SAMPLER);
         kinds.extend([vk::DescriptorType::SAMPLED_IMAGE; 3]);
+        kinds.extend([vk::DescriptorType::SAMPLED_IMAGE; 2]);
+        debug_assert_eq!(kinds.len(), SCREEN as usize + 2);
         let bindings: Vec<_> = (0..)
             .zip(&kinds)
             .map(|(number, kind)| {
@@ -614,6 +622,9 @@ impl Renderer {
                 vertices: Kernel::new(device, layout, built("moving_vertices"))?.pipeline,
                 triangles: Kernel::new(device, layout, built("moving_triangles"))?.pipeline,
             };
+            // (the screen the sRGB standard has in mind, until the one shown on is known)
+            let screen =
+                screen::images(gpu, &Tables::new(&Display::assumed(), Viewing::default()))?;
             let mut slots = Vec::new();
             for set in sets {
                 let image = |image: &Image| {
@@ -728,12 +739,22 @@ impl Renderer {
                 last: Vec::new(),
                 timed: 0,
                 picture: None,
+                screen,
                 leaving: Held::default(),
                 live: reload::Seen::built(KERNELS.map(|(name, _)| name)),
                 again: Vec::new(),
                 store,
             })
         }
+    }
+
+    /// Shows the picture on this screen from the next frame on (shaders/screen.slang): what colours it shows, and what
+    /// light its codes give. Waits while the tables go to the card.
+    pub fn show_on(&mut self, tables: &Tables) -> Result<()> {
+        let new = screen::images(&self.store.gpu, tables)?;
+        let old = std::mem::replace(&mut self.screen, new);
+        self.leaving.images.extend(old);
+        Ok(())
     }
 
     /// What loads scenes, for a thread of its own.
@@ -1370,6 +1391,23 @@ impl Renderer {
                         .image_info(info),
                 );
             }
+            let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            let tables: Vec<_> = self
+                .screen
+                .iter()
+                .map(|image| {
+                    [vk::DescriptorImageInfo::default().image_view(image.view).image_layout(read)]
+                })
+                .collect();
+            for (binding, info) in (SCREEN..).zip(&tables) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(slot.set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(info),
+                );
+            }
             device.update_descriptor_sets(&writes, &[]);
 
             let new = vk::ImageLayout::UNDEFINED;
@@ -1751,6 +1789,7 @@ impl Drop for Renderer {
         self.glows.retire(&mut self.leaving);
         self.closed.retire(&mut self.leaving);
         self.leaving.images.extend(self.picture.take());
+        self.leaving.images.append(&mut self.screen);
         if let Some(traced) = self.traced.take() {
             traced.retire(&mut self.leaving);
         }

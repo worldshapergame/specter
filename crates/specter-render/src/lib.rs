@@ -19,6 +19,7 @@ mod moving;
 mod options;
 mod reload;
 mod renderer;
+pub mod screen;
 mod shelf;
 mod sky_sun;
 mod spare;
