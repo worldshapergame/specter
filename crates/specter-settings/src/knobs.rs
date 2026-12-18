@@ -383,7 +383,7 @@ pub static KNOBS: &[Knob] = &[
             unit: "times",
             unset: None,
         },
-        usual: 4.0,
+        usual: 2.0,
         effect: Effect::Now,
         help: "How much deeper than found the dents and reliefs of surfaces are; 0 makes them flat.",
     },

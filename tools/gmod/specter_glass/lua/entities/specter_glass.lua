@@ -244,13 +244,14 @@ for i, shape in ipairs(SHAPES) do SHAPE_VALUES[shape.noun:sub(1, 1):upper() .. s
 function ENT:SetupDataTables()
     self:NetworkVar("Int", 0, "Kind", { KeyName = "kind", Edit = { type = "Combo", order = 1, category = "Glass", title = "Kind (sets all below)", values = KIND_VALUES } })
     self:NetworkVar("Float", 0, "IOR", { KeyName = "ior", Edit = { type = "Float", order = 2, category = "Glass", title = "Index of refraction (589 nm)", min = 1, max = 3 } })
-    self:NetworkVar("Vector", 0, "Tint", { KeyName = "tint", Edit = { type = "VectorColor", order = 3, category = "Glass", title = "Colour it takes on" } })
+    self:NetworkVar("Vector", 0, "Tint", { KeyName = "tint", Edit = { type = "VectorColor", order = 3, category = "Glass", title = "Colour seen through it" } })
     self:NetworkVar("Float", 1, "Depth", { KeyName = "depth", Edit = { type = "Float", order = 4, category = "Glass", title = "... over this many units of it", min = 1, max = 2000 } })
     self:NetworkVar("Int", 1, "Shape", { KeyName = "shape", Edit = { type = "Combo", order = 10, category = "Shape", title = "Shape", values = SHAPE_VALUES } })
     self:NetworkVar("Float", 2, "Size", { KeyName = "size", Edit = { type = "Float", order = 11, category = "Shape", title = "Size", min = 0.25, max = 4 } })
     self:NetworkVar("Float", 3, "Density")
     if SERVER then
         self:NetworkVarNotify("Kind", self.KindChosen)
+        self:NetworkVarNotify("Tint", self.Tinted)
         self:NetworkVarNotify("Shape", self.Reshaped)
         self:NetworkVarNotify("Size", self.Reshaped)
         self:NetworkVarNotify("Density", self.Reshaped)
@@ -268,10 +269,12 @@ end
 
 function ENT:Takes(which)
     local kind = KINDS[which] or KINDS[1]
+    self.taking = true
     self:SetIOR(kind.n)
     self:SetTint(Vector(kind.tint[1], kind.tint[2], kind.tint[3]))
     self:SetDepth(kind.depth)
     self:SetDensity(kind.density)
+    self.taking = false
 end
 
 -- ---------------------------------------------------------------------------------------------------------------------
@@ -294,6 +297,14 @@ if SERVER then
 
     function ENT:KindChosen(_, old, new)
         if self.ready and old ~= new then self:Takes(new) end
+    end
+
+    -- A colour chosen for it is the one seen through it: light takes it on over as much of it as a line goes through
+    -- on the whole (its mean chord), not over the depth its kind had
+    function ENT:Tinted(_, old, new)
+        if not self.ready or self.taking or old == new then return end
+        local it = shaped(self:GetShape(), math.Clamp(self:GetSize(), 0.25, 4))
+        self:SetDepth(math.Clamp(it.chord, 1, 2000))
     end
 
     function ENT:Reshaped(_, old, new)

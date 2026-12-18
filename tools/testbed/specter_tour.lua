@@ -4,7 +4,8 @@
 -- A stop with `turn` turns so many degrees a frame, and one with `from` comes from there, to end as the others stand.
 -- A stop with `outside` is wherever the map shows most of its sky over open ground, the same in every run.
 -- A thing of kind `lamp` is the lamp tool's: `texture`, `fov`, `far` and `brightness` as it has them.
--- A stop with `changes` does something to its things at given frames after settling: moves, turns, colours or takes away;
+-- A stop with `changes` does something to its things at given frames after settling: moves, turns, colours, sets a value
+-- of theirs (`set`) or takes away;
 -- or `fire`s an input at the map's own things of a `class` (doors by default) `within` so far of `near`.
 -- A thing with `material` is painted with it, as the game's material tool does.
 -- A stop with `play` is seen through the player's own eyes, hands and panels included, and `press` holds keys down there.
@@ -129,6 +130,10 @@ if SERVER then
         if change.move then ent:SetPos(ent:GetPos() + Vector(unpack(change.move))) end
         if change.turn then ent:SetAngles(ent:GetAngles() + Angle(0, change.turn, 0)) end
         if change.color then ent:SetColor(Color(unpack(change.color))) end
+        -- (a value of its own, as { Tint = { 1, 0.3, 0.3 } } calls its SetTint with that as a vector)
+        for key, value in pairs(change.set or {}) do
+            ent["Set" .. key](ent, istable(value) and Vector(unpack(value)) or value)
+        end
         if change.model then ent:SetModel(change.model) end
         if change.remove then ent:Remove() end
     end)

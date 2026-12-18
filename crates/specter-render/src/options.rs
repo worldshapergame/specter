@@ -52,8 +52,8 @@ const CONTRAST: f32 = 1.15;
 /// quarters, 0.3%).
 const SHARP: f32 = 0.0;
 
-/// Dents and reliefs four times as deep as they are found: the player's choice (2026-12-17).
-const DEPTH: f32 = 4.0;
+/// Dents and reliefs twice as deep as they are found: the player's choice (2026-12-18; four before).
+const DEPTH: f32 = 2.0;
 
 impl Default for Options {
     fn default() -> Self {

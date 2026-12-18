@@ -1951,7 +1951,9 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
     // A texture whose every colour it multiplies with nothing, and whose alpha says where the surface is, makes it
     // black there, whatever light or fog is added after
     let colour = |value: &Value| matches!(value.part, Some((which, _)) if which < ALPHA);
-    if look.own_alpha && zeroed & 0b111 == 0b111 && !out[..3].iter().all(colour) {
+    // (only where none of its colours is left: a pure colour leaves some of them out, and a shader may also multiply
+    // its texture with a tint of nothing it adds nothing of, as a glow it does not have)
+    if look.own_alpha && zeroed & 0b111 == 0b111 && !out[..3].iter().any(colour) {
         look.paint_alpha = first(paints, out[3].paints, true);
         return Some(look);
     }
@@ -1987,6 +1989,9 @@ fn shown(code: &Code, given: Given, texture: Option<usize>) -> Option<Look> {
             // of it)
             (Some(_), Value { known: Some(known), .. })
                 if known.abs() <= LEAST || given.channel.is_some() => {}
+            // (and so where it adds something else to that nothing, as what is around mirrored in it: that is no
+            // colour of the surface's own)
+            (Some(_), Value { known: None, part: None, .. }) if zeroed & 1 << i != 0 => {}
             (Some(_), _) => return None,
             (None, _) => return None,
         }
@@ -2364,7 +2369,8 @@ pub(crate) mod tests {
     }
 
     /// A texture tinted with a pure colour, which leaves some colours out altogether: it is that colour, not black,
-    /// and not what cannot be told. (Glass of deep blue said so, and showed black)
+    /// and not what cannot be told, even where the shader also multiplies its texture with a glow of nothing. (Glass of
+    /// deep blue said so, and showed black)
     #[test]
     fn a_texture_tinted_with_a_pure_colour() {
         use register::*;
@@ -2374,6 +2380,11 @@ pub(crate) mod tests {
             &[
                 declare,
                 sample,
+                // (a glow it does not have: its texture times a tint of nothing, added at the end)
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 1, RGB), from(TEMPORARY, 0, PLAIN), from(CONSTANT, 2, PLAIN)],
+                ),
                 step(
                     op::MUL,
                     &[to(TEMPORARY, 0, ALL), from(TEMPORARY, 0, PLAIN), from(CONSTANT, 1, PLAIN)],
@@ -2382,11 +2393,31 @@ pub(crate) mod tests {
                     op::MUL,
                     &[to(TEMPORARY, 0, RGB), from(TEMPORARY, 0, PLAIN), from(ADDRESS, 2, PLAIN)],
                 ),
+                step(
+                    op::ADD,
+                    &[to(TEMPORARY, 0, RGB), from(TEMPORARY, 0, PLAIN), from(TEMPORARY, 1, PLAIN)],
+                ),
+                // (and what is around mirrored in it, in a faint tint, added over all its colours: where the tint
+                // leaves a colour out, that is all there is of it)
+                step(op::DCL, &[1 << 31 | 3 << 27, to(SAMPLER, 1, ALL)]),
+                step(
+                    op::TEX,
+                    &[to(TEMPORARY, 2, ALL), from(ADDRESS, 1, PLAIN), from(SAMPLER, 1, PLAIN)],
+                ),
+                step(
+                    op::MAD,
+                    &[
+                        to(TEMPORARY, 0, RGB),
+                        from(TEMPORARY, 2, PLAIN),
+                        from(CONSTANT, 3, PLAIN),
+                        from(TEMPORARY, 0, PLAIN),
+                    ],
+                ),
                 step(op::MOV, &[to(PIXEL_OUT, 0, ALL), from(TEMPORARY, 0, PLAIN)]),
             ],
         );
-        for color in [[0.0, 0.5, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.8]] {
-            let constants = [[0.0; 4], [color[0], color[1], color[2], 0.9]];
+        for color in [[0.0, 0.5, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.8], [0.0, 0.07, 0.83]] {
+            let constants = [[0.0; 4], [color[0], color[1], color[2], 0.9], [0.0; 4], [0.04; 4]];
             let seen = look(&code, &constants, &[], &[], &Traits::default()).expect("a look");
             assert_eq!((seen.tint, seen.glow), (plain(color), Share::default()), "{color:?}");
             assert_eq!((seen.texture, seen.alpha), (Some(0), Alpha::Texture(0.9)));
