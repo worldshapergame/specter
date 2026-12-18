@@ -59,6 +59,12 @@ Anti-Lag 2 where that is there, and Specter's own timer elsewhere.
 
   DLSS and FSR make each frame from the game's last two, so they show moments up to a frame past; the warp then turns
   each to the newest mouse input, so turning still answers at once. The menu says who makes them, and why not another.
+- **Motion blur** (`SPECTER_BLUR`, in the menu's "Eye" section): an eye or a camera gathers light over a stretch of
+  time, and each point blurs along the path it really took meanwhile: turning things in arcs, a bright lamp into a
+  trail that holds all its light. Seen by an eye (`SPECTER_VIEWER`, the usual), that time follows the light, from about
+  0.1 s in the dark to 0.025 s in daylight (Bloch's law), less what your own eye adds looking at the screen and never
+  less than a frame; the eye holds still on what is in the middle of the screen, so turning alone does not blur.
+  `SPECTER_VIEWER=camera` chooses shutter and ISO as an automatic camera at f/2.8 does, and blurs its own turning too.
 
 **AMD cards and Linux:** everything Specter does runs on Vulkan, so it needs no NVIDIA part. Without NVIDIA's NGX there
 is no Ray Reconstruction, as in a build without its SDK, and frames between are made by FSR or Specter's own. On Linux,

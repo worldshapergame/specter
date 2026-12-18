@@ -129,6 +129,88 @@ pub fn scale(mut now: f32, light: f32) -> f32 {
     now
 }
 
+/// How bright what is usually seen is, in candela per square meter, to an eye that multiplies light by this.
+pub fn usual(exposure: f32) -> f32 {
+    grey(exposure) / exposure.max(f32::MIN_POSITIVE)
+}
+
+/// What looks at the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Viewer {
+    #[default]
+    Eye,
+    /// One that chooses its shutter and sensitivity by the light, as a camera left to itself does.
+    Camera,
+}
+
+/// For how long an eye adds up the light it gets before it sees it, in seconds, where so many candela per square meter
+/// fill what it sees: its critical duration, within which only the sum of the light counts (Bloch's law). About a tenth
+/// of a second in the dark (Barlow 1958) and a quarter of that in daylight (Graham and Margaria 1935), and in between
+/// evenly on the logarithm of both.
+fn sums(brightness: f32) -> f32 {
+    const DARK: (f32, f32) = (0.01, 0.1);
+    const LIT: (f32, f32) = (100.0, 0.025);
+    let way = (brightness.max(1e-9).log10() - DARK.0.log10()) / (LIT.0.log10() - DARK.0.log10());
+    let way = way.clamp(0.0, 1.0);
+    let way = way * way * (3.0 - 2.0 * way);
+    (DARK.1.ln() + (LIT.1.ln() - DARK.1.ln()) * way).exp()
+}
+
+/// How bright a screen in a room is on average where it shows the usual brightness, in candela per square meter: the eye
+/// of who looks at it adds up so much of what it shows by itself.
+const SCREEN: f32 = 50.0;
+
+/// A camera, as it chooses for itself where what it sees is mostly so many candela per square meter: the aperture stays
+/// open as far as it goes, the sensitivity is the least until the shutter would have to stay open longer than one can
+/// hold a camera still, then more up to the most it has, then the shutter stays open longer up to as long as it can be.
+/// By the exposure equation N²/t = L·S/K, with K = 12.5 as cameras meter (ISO 2720).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    /// The aperture, as the focal length over its width.
+    pub f_number: f32,
+    /// The sensitivity, ISO.
+    pub iso: f32,
+    /// Seconds the shutter is open.
+    pub shutter: f32,
+}
+
+impl Camera {
+    const F_NUMBER: f32 = 2.8;
+    const METERED: f32 = 12.5;
+    const LEAST_ISO: f32 = 100.0;
+    const MOST_ISO: f32 = 6400.0;
+    const HELD: f32 = 1.0 / 60.0;
+    const LONGEST: f32 = 1.0 / 15.0;
+
+    pub fn metered(brightness: f32) -> Self {
+        let brightness = brightness.max(1e-9);
+        let n = Self::F_NUMBER;
+        // Seconds the shutter is open for a sensitivity, and the sensitivity for so many seconds
+        let open = |iso: f32| n * n * Self::METERED / (brightness * iso);
+        let iso = |seconds: f32| n * n * Self::METERED / (brightness * seconds);
+        let (iso, shutter) = if open(Self::LEAST_ISO) <= Self::HELD {
+            (Self::LEAST_ISO, open(Self::LEAST_ISO))
+        } else if iso(Self::HELD) <= Self::MOST_ISO {
+            (iso(Self::HELD), Self::HELD)
+        } else {
+            (Self::MOST_ISO, open(Self::MOST_ISO).min(Self::LONGEST))
+        };
+        Camera { f_number: n, iso, shutter }
+    }
+}
+
+/// For how long light is gathered into one picture, in seconds, where the usual brightness is shown multiplied by
+/// `exposure` and a frame lasts `frame` seconds. An eye adds up longer in the dark; of that, the eye that looks at the
+/// screen adds up a part itself, and the rest is to be in the picture. Never less than a frame: what moves would be seen
+/// in steps, where an eye sees a trail.
+pub fn gathers(viewer: Viewer, exposure: f32, frame: f32) -> f32 {
+    let brightness = usual(exposure);
+    match viewer {
+        Viewer::Eye => (sums(brightness) - sums(SCREEN)).max(frame),
+        Viewer::Camera => Camera::metered(brightness).shutter,
+    }
+}
+
 /// An eye, from frame to frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Eye {
@@ -256,6 +338,41 @@ mod tests {
         eye.open();
         eye.see(&day, 0.0);
         assert!((eye.exposure() / start - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn an_eye_gathers_longer_in_the_dark() {
+        assert!((sums(1e-4) - 0.1).abs() < 1e-4 && (sums(5000.0) - 0.025).abs() < 1e-4);
+        assert!((0.024..0.028).contains(&sums(SCREEN)));
+        let frame = 1.0 / 150.0;
+        let at = |level: f32| gathers(Viewer::Eye, opened(&[(level, 100)]), frame);
+        let [night, dusk, room, day] = [1e-3, 0.1, 10.0, 5000.0].map(at);
+        assert!(night > dusk && dusk > room && room >= day);
+        // In daylight the eye at the screen does it all, but for a frame
+        assert_eq!(day, frame);
+        assert!((0.06..0.075).contains(&night), "{night}");
+        assert_eq!(gathers(Viewer::Eye, opened(&[(5000.0, 100)]), 0.05), 0.05);
+    }
+
+    #[test]
+    fn a_camera_chooses_as_the_exposure_equation_says() {
+        let lit = |camera: Camera, brightness: f32| {
+            camera.f_number.powi(2) / camera.shutter * Camera::METERED / (brightness * camera.iso)
+        };
+        // Sun, room, dim, night: the least sensitivity, then the shutter held, then all of it
+        let sun = Camera::metered(5000.0);
+        assert!(sun.iso == 100.0 && (sun.shutter - 0.98 / 5000.0).abs() < 1e-6);
+        let room = Camera::metered(10.0);
+        assert!(room.shutter == 1.0 / 60.0 && (room.iso - 588.0).abs() < 0.5);
+        let dim = Camera::metered(0.5);
+        assert!(dim.iso == 6400.0 && (dim.shutter - 0.0153 / 0.5).abs() < 1e-4);
+        for (camera, brightness) in [(sun, 5000.0), (room, 10.0), (dim, 0.5)] {
+            assert!((lit(camera, brightness) - 1.0).abs() < 1e-3);
+        }
+        // Darker than it can be made out, the shutter stays as long as it goes
+        let night = Camera::metered(0.01);
+        assert!(night.iso == 6400.0 && night.shutter == 1.0 / 15.0);
+        assert_eq!(gathers(Viewer::Camera, 1.0, 0.01), Camera::metered(usual(1.0)).shutter);
     }
 
     #[test]

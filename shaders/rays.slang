@@ -93,6 +93,11 @@ struct Hit
         return placesAt(instance, part, triangle, corner, toWorld);
     }
 
+    Course course()
+    {
+        return courseAt(instance, part, triangle, corner, toWorld);
+    }
+
     // The side of the triangle that the ray met.
     float3 flat()
     {

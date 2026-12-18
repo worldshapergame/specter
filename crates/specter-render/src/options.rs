@@ -1,6 +1,6 @@
 //! What may be chosen about the picture.
 
-use specter_core::eye::Speeds;
+use specter_core::eye::{Speeds, Viewer};
 use specter_core::levels::Levels;
 use specter_vendor::reconstruction::Model;
 
@@ -38,6 +38,10 @@ pub struct Options {
     pub parts: bool,
     /// How fast the eye gets used to more light and to less.
     pub eye: Speeds,
+    /// What looks at the scene.
+    pub viewer: Viewer,
+    /// Whether what moves while light is gathered streaks along the way it went.
+    pub blur: bool,
 }
 
 /// On a screen in a room, far darker than what it shows, a picture with the contrast of the light itself looks dull
@@ -71,6 +75,8 @@ impl Default for Options {
             caustics: 1 << 17,
             parts: true,
             eye: Speeds::default(),
+            viewer: Viewer::Eye,
+            blur: true,
         }
     }
 }
@@ -143,6 +149,11 @@ impl Options {
             levels,
             jitter,
             eye,
+            viewer: match find("SPECTER_VIEWER").as_deref() {
+                Some("camera") => Viewer::Camera,
+                _ => usual.viewer,
+            },
+            blur: find("SPECTER_BLUR").map_or(usual.blur, |blur| blur != "off"),
         }
     }
 
@@ -195,6 +206,11 @@ mod tests {
         assert_eq!(shown("SPECTER_EYE_DARKER"), Some(usual.eye.nerves[1]));
         assert_eq!(shown("SPECTER_PUPIL_CLOSES"), Some(usual.eye.pupil[0]));
         assert_eq!(shown("SPECTER_PUPIL_OPENS"), Some(usual.eye.pupil[1]));
+        assert_eq!(shown("SPECTER_BLUR"), Some(f32::from(u8::from(usual.blur))));
+        let viewer = Options::read(|name| (name == "SPECTER_VIEWER").then(|| "camera".into()));
+        assert_eq!(viewer, Options { viewer: Viewer::Camera, ..usual });
+        let still = Options::read(|name| (name == "SPECTER_BLUR").then(|| "off".into()));
+        assert_eq!(still, Options { blur: false, ..usual });
         // And what it lets be typed is what is taken here, and past that the nearest that is
         // (the frames section is read by the presenter, specter-present, not here)
         for knob in specter_settings::KNOBS.iter().filter(|knob| knob.section != "Frames") {

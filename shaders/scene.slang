@@ -447,6 +447,13 @@ struct State
     float3 eyeFrom;
     // In how many frames in a row the nearest face seen said the eye is in other than it is taken to be in
     uint eyeDoubt;
+    // What the middle of the picture showed, as the frame before found it: how far from the eye, 0 the sky; and how far
+    // it seemed to have gone since the one before that
+    float gazeAway;
+    float3 gazeStep;
+    // Where the eye was half the time light is gathered for ago, and all of it, as it turns its own way while the head
+    // turns; and as it turns with the head, as it does for what the viewer holds: shaders/hand.slang, for this frame
+    Eye blurEyes[4];
 };
 
 static const uint HANDS = 8;
@@ -514,6 +521,14 @@ struct Frame
     float deeper; // how much deeper the reliefs of surfaces are than found: 1 as found, 0 flat
     uint unused;
     Caustics caustics; // read where FRAME_CAUSTICS says so
+    // For how many frames back light is gathered into this picture, 0: none; and what gathers it, BLUR_EYE or BLUR_CAMERA
+    float blur;
+    uint blurBy;
+    // For each traced pixel, where what it shows was half that time ago and all of it, in its pixels from where it is now
+    float4* paths;
+    // For each tile of the shown picture, the longest of those in it, in shown pixels
+    float4* blurTiles;
+    float4* blurred; // what the blur makes of each shown pixel
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
@@ -766,6 +781,111 @@ Places placesAt(uint instance, uint part, uint triangle, float2 corner, float3x4
     at = old[v.x].position * w.x + old[v.y].position * w.y + old[v.z].position * w.z;
     places.before = mul(m.before, float4(at, 1));
     return places;
+}
+
+// The turn a matrix that turns makes, as its axis as long as its angle.
+float3 turnOf(float3x3 r)
+{
+    float3 axis = float3(r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]);
+    float sine = length(axis) / 2;
+    float cosine = (r[0][0] + r[1][1] + r[2][2] - 1) / 2;
+    return sine > 1e-7 ? axis * (atan2(sine, cosine) / (2 * sine)) : axis / 2;
+}
+
+// `v` turned by that.
+float3 turnedBy(float3 v, float3 by)
+{
+    float angle = length(by);
+    if (angle < 1e-7)
+        return v + cross(by, v);
+    float3 axis = by / angle;
+    float c = cos(angle);
+    return v * c + cross(axis, v) * sin(angle) + axis * (dot(axis, v) * (1 - c));
+}
+
+// What undoes a matrix.
+float3x3 undone(float3x3 m)
+{
+    float3 x = cross(m[1], m[2]), y = cross(m[2], m[0]), z = cross(m[0], m[1]);
+    return transpose(float3x3(x, y, z)) / dot(m[0], x);
+}
+
+// Where a point of a surface goes while light is gathered. What it is on turns evenly and moves evenly, as it did from a
+// frame ago to now, and bends evenly: so a wheel's rim goes round, as a straight way from where it was to where it is
+// does not.
+struct Course
+{
+    float3 at;    // where it is from where what it is on is, now
+    float3 bends; // and how much further off that was a frame ago, but for the turn
+    float3 turn;  // the turn from now to a frame ago, as its axis as long as its angle
+    float3 now;   // where what it is on is
+    float3 step;  // and how far off that was a frame ago
+
+    // Where it was so many frames ago (and on as it went, beyond one)
+    float3 back(float frames)
+    {
+        return now + step * frames + turnedBy(at + bends * frames, turn * frames);
+    }
+};
+
+Course courseAt(uint instance, uint part, uint triangle, float2 corner, float3x4 toWorld)
+{
+    Instance m = frame.instances[instance];
+    Part p = m.parts[part];
+    uint first = p.firstIndex + triangle * 3;
+    uint3 v = uint3(m.indices[first], m.indices[first + 1], m.indices[first + 2]);
+    float3 w = float3(1 - corner.x - corner.y, corner);
+    float3 at = m.vertices[v.x].position * w.x + m.vertices[v.y].position * w.y + m.vertices[v.z].position * w.z;
+    float3x3 turned = (float3x3)toWorld;
+    Course path;
+    path.at = mul(turned, at);
+    path.now = float3(toWorld[0].w, toWorld[1].w, toWorld[2].w);
+    path.bends = 0;
+    path.turn = 0;
+    path.step = 0;
+    if (p.shift == NOT_SEEN)
+        return path;
+    Vertex* old = m.verticesBefore;
+    v = uint3(int3(v) + p.shift);
+    float3 was = old[v.x].position * w.x + old[v.y].position * w.y + old[v.z].position * w.z;
+    path.bends = mul(turned, was - at);
+    path.turn = turnOf(mul((float3x3)m.before, undone(turned)));
+    path.step = float3(m.before[0].w, m.before[1].w, m.before[2].w) - path.now;
+    return path;
+}
+
+static const uint BLUR_EYE = 0;
+static const uint BLUR_CAMERA = 1;
+
+// Where the eye was so many frames ago, as it went from where it was a frame ago to where it is evenly. An eye that
+// looks at something turns against the head to stay on it (and does not see while it jumps to the next), so all it
+// turns is towards what it looks at from where it is: `gaze` is that, or 0 for what is as far as the sky. A camera, and
+// an eye with what the viewer holds, turns as the head does.
+Eye eyeBack(Eye now, Eye before, float frames, bool follows, float3 gaze, float3 gazeStep)
+{
+    Eye eye = now;
+    eye.position = now.position + (before.position - now.position) * frames;
+    float3 turn;
+    if (follows)
+    {
+        if (all(gaze == 0))
+            return eye;
+        float3 was = normalize(gaze - gazeStep * frames - eye.position);
+        float3 is = normalize(gaze - now.position);
+        float3 axis = cross(is, was);
+        float sine = length(axis);
+        turn = sine > 1e-7 ? axis * (atan2(sine, dot(is, was)) / sine) : axis;
+    }
+    else
+    {
+        float3x3 from = float3x3(normalize(now.right), normalize(now.up), normalize(now.forward));
+        float3x3 to = float3x3(normalize(before.right), normalize(before.up), normalize(before.forward));
+        turn = turnOf(mul(transpose(to), from)) * frames;
+    }
+    eye.forward = turnedBy(now.forward, turn);
+    eye.right = turnedBy(now.right, turn);
+    eye.up = turnedBy(now.up, turn);
+    return eye;
 }
 
 // What a surface is where a ray meets it.

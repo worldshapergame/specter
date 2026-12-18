@@ -19,6 +19,10 @@ struct Guide
     uint normal;
     float away;    // how far from the eye it seems to be
     float3 step;   // and how far it seems to have gone since the last frame
+    // Where it seemed to be half the time light is gathered for ago, and all of it, from where it seems to be now
+    float3 halfway;
+    float3 all;
+    bool held;     // the viewer holds it
 };
 
 // From the world to where what is seen in mirrors seems to be: any number of them only turn it, and leave it the right way
@@ -97,7 +101,7 @@ struct Sight
     Guide guide;
 
     [mutating]
-    void see(Hit hit, float3 shown, float mirrors, Bands sheen, float rough, float share)
+    void see(Hit hit, float3 shown, float mirrors, Bands sheen, float rough, float share, bool held)
     {
         float weight = clear.brightness() * share;
         if (weight <= guide.weight)
@@ -111,6 +115,16 @@ struct Sight
         guide.away = gone + hit.distance;
         Places places = hit.places();
         guide.step = turn.of(places.now - places.before);
+        guide.held = held;
+        guide.halfway = 0;
+        guide.all = 0;
+        if (frame->blur > 0)
+        {
+            Course path = hit.course();
+            float3 now = path.back(0);
+            guide.halfway = turn.of(path.back(frame->blur / 2) - now);
+            guide.all = turn.of(path.back(frame->blur) - now);
+        }
     }
 
     // A surface that gives back this much of the light that falls on it evenly, and `mirrors` as from many tiny mirrors,
@@ -328,7 +342,7 @@ struct Sight
                         Gloss gloss = faceOfMedium(m, s);
                         here.gloss = gloss.pack();
                         float mirrors = givenBack(gloss, upright);
-                        see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors);
+                        see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors, (layer & LAYER_HELD) != 0);
                         mirror(here, Dent.none(), mirrors, mirrors, Bands(1), gloss.rough, true);
                         here.gloss = 0;
                     }
@@ -474,7 +488,8 @@ struct Sight
             here.gloss = gloss.pack();
             bool add = (m.flags & MATERIAL_ADD) != 0;
             if (!add)
-                see(hit, shown.color, mirrors, sheen, gloss.rough, mirrors + (1 - mirrors) * a);
+                see(hit, shown.color, mirrors, sheen, gloss.rough, mirrors + (1 - mirrors) * a,
+                    (layer & LAYER_HELD) != 0);
             if (mirrors > 0 && gloss.rough < POLISHED && frame->view == VIEW_COLOR)
             {
                 mirror(here, dent, mirrors, once, sheen, gloss.rough, false);
@@ -598,6 +613,14 @@ void main(uint3 id : SV_DispatchThreadID)
         float2 motion = frame->before.findAlong(along, size) - eye.findAlong(along, size);
         motionGuide[pixel] = motion;
         mirroredGuide[pixel] = motion;
+        if (frame->blur > 0)
+        {
+            Eye* then = &state->blurEyes[0];
+            float2 here = eye.findAlong(along, size);
+            frame->paths[number] = float4(then[0].findAlong(along, size), then[1].findAlong(along, size)) - here.xyxy;
+            if (all(pixel == frame->size / 2))
+                state->gazeAway = 0;
+        }
         return;
     }
     float3 now = eye.position + along * guide.away;
@@ -614,4 +637,16 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 motion = frame->before.find(before, size) - eye.find(now, size);
     motionGuide[pixel] = motion;
     mirroredGuide[pixel] = motion;
+    if (frame->blur > 0)
+    {
+        // (as the eye was then: what the viewer holds goes with the head)
+        Eye* then = &state->blurEyes[guide.held ? 2 : 0];
+        float2 here = eye.find(now, size);
+        frame->paths[number] = float4(then[0].find(now + guide.halfway, size), then[1].find(now + guide.all, size)) - here.xyxy;
+        if (all(pixel == frame->size / 2))
+        {
+            state->gazeAway = guide.away;
+            state->gazeStep = guide.step;
+        }
+    }
 }

@@ -56,7 +56,7 @@ PLACED = ("d3d9", "specter", "nvngx", "amd_fidelityfx", "dxgi", "sl.", "trace-")
 # What each run makes, or the game writes as it runs: not taken from lane 0 at all
 OWN = {"garrysmod/data/specter", "garrysmod/console.log", "crashes", "bin/win64/specter.log",
        "bin/win64/gmod_win64_d3d9.log", "garrysmod/lua/autorun/specter_tour.lua",
-       "garrysmod/lua/autorun/specter_film.lua", "chromium.log", "GPUCache"}
+       "garrysmod/lua/autorun/specter_film.lua", "chromium.log", "GPUCache", "bin/win64/specter_settings.txt"}
 GAMES = ("gmod_win64.exe", "gmod.exe", "hl2.exe")
 
 

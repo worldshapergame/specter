@@ -235,6 +235,19 @@ void findEyeIn(uint lane)
 void main(uint lane : SV_GroupIndex)
 {
     findEyeIn(lane);
+    if (lane == 1 && frame->blur > 0)
+    {
+        // Where the eye was while light was gathered, for primary
+        State* state = frame->state;
+        Eye now = frame->eye;
+        bool follows = frame->blurBy == BLUR_EYE;
+        float3 gaze = state->gazeAway > 0 ? now.position + normalize(now.forward) * state->gazeAway : 0;
+        for (uint i = 0; i < 4; i++)
+        {
+            float frames = frame->blur * (i % 2 == 0 ? 0.5 : 1);
+            state->blurEyes[i] = eyeBack(now, frame->before, frames, follows && i < 2, gaze, state->gazeStep);
+        }
+    }
     if (lane != 0)
         return;
     for (uint i = frame->lampsFixed; i < frame->lampCount; i++)

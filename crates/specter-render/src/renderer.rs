@@ -19,7 +19,7 @@ use crate::{Error, Light, Options, Result, learned, matter, reload};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
-use specter_core::eye;
+use specter_core::eye::{self, Viewer};
 use specter_core::levels::{Outside, Upright, Usual, sunlight};
 use specter_core::scene::{Beam, Camera, Lamp, SUN_RADIUS, Sun};
 use specter_core::spectral::{self, Bands, brightness};
@@ -139,6 +139,14 @@ struct Frame {
     unused: u32,
     /// The sun's light that water and clear solids bend, or mirrors turn, where `CAUSTICS` says so.
     caustics: caustics::Lists,
+    /// For how many frames back light is gathered into this picture, 0: none; and whether a camera gathers it.
+    blur: f32,
+    blur_by: u32,
+    /// Where what each traced pixel shows was while light was gathered; the longest of that for each tile of the shown
+    /// picture; and what the blur makes of each shown pixel.
+    paths: u64,
+    blur_tiles: u64,
+    blurred: u64,
 }
 
 /// Where in `State` the number of things that glow is.
@@ -183,8 +191,15 @@ const SPOTS: u32 = 32 * 18 * 16;
 const SPOTTED: u64 = 8 * SPOTS as u64;
 /// And what the slow way adds up there.
 const SUM: u64 = 16;
+/// Where what a pixel shows was while light was gathered, two pairs of floats; and the same for each tile, that the blur
+/// makes of a pixel, and how many pixels a tile is wide and high.
+const PATHS: u64 = 16;
+const BLURRED: u64 = 16;
+const BLUR_TILE: u32 = 16;
+/// The blur goes back no further than so many frames, where frames come far sooner than light is gathered.
+const BLUR_FRAMES: f32 = 32.0;
 /// `State` there, with room to grow.
-const STATE: u64 = 256;
+const STATE: u64 = 512;
 
 /// A number below 1 that no earlier one is close to, for each number from 1: Halton's.
 fn spread_out(mut number: u32, base: u32) -> f32 {
@@ -317,12 +332,28 @@ struct Traced {
     dents: Buffer,
     /// For the slow way, what it has come to so far.
     sum: Option<Buffer>,
+    /// Where what each pixel shows was while light was gathered: half that time ago, and all of it.
+    paths: Buffer,
+}
+
+/// What the blur makes of each shown pixel, and the longest way anything went in each tile.
+struct Blurs {
+    size: [u32; 2],
+    blurred: Buffer,
+    tiles: Buffer,
 }
 
 impl Traced {
     fn retire(self, held: &mut Held) {
         held.images.extend(self.images);
-        held.buffers.extend([self.seen, self.later, self.shines, self.depths, self.dents]);
+        held.buffers.extend([
+            self.seen,
+            self.later,
+            self.shines,
+            self.depths,
+            self.dents,
+            self.paths,
+        ]);
         held.buffers.extend(self.sum);
     }
 }
@@ -347,7 +378,7 @@ macro_rules! built_in {
         [$(($name, include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &[u8])),*]
     };
 }
-const KERNELS: [(&str, &[u8]); 26] = built_in![
+const KERNELS: [(&str, &[u8]); 29] = built_in![
     "sky",
     "sky_sun",
     "hand",
@@ -365,6 +396,9 @@ const KERNELS: [(&str, &[u8]); 26] = built_in![
     "gather",
     "dazzle",
     "glare",
+    "blur_tiles",
+    "blur",
+    "blur_back",
     "eye",
     "spread",
     "finish",
@@ -411,6 +445,9 @@ pub struct Renderer {
     gather: Kernel,
     dazzle: Kernel,
     glare: Kernel,
+    blur_tiles: Kernel,
+    blur: Kernel,
+    blur_back: Kernel,
     meter: Kernel,
     spread: Kernel,
     finish: Kernel,
@@ -471,6 +508,10 @@ pub struct Renderer {
     traced: Option<Traced>,
     /// The cleaned one, as large as what is shown, and whether it was never used.
     clean: Option<(Image, bool)>,
+    /// What the blur needs, as large as what is shown.
+    blurs: Option<Blurs>,
+    /// Since it was last told: the seconds light was gathered over, the brightness the eye was used to, and frames.
+    gathered: (f32, f32, u32),
     times: Times,
     /// Each part of the last frame the card is done with, in milliseconds.
     last: Vec<(&'static str, f32)>,
@@ -552,6 +593,9 @@ impl Renderer {
             let gather = Kernel::new(device, layout, built("gather"))?;
             let dazzle = Kernel::new(device, layout, built("dazzle"))?;
             let glare = Kernel::new(device, layout, built("glare"))?;
+            let blur_tiles = Kernel::new(device, layout, built("blur_tiles"))?;
+            let blur = Kernel::new(device, layout, built("blur"))?;
+            let blur_back = Kernel::new(device, layout, built("blur_back"))?;
             let meter = Kernel::new(device, layout, built("eye"))?;
             let spread = Kernel::new(device, layout, built("spread"))?;
             let finish = Kernel::new(device, layout, built("finish"))?;
@@ -630,6 +674,9 @@ impl Renderer {
                 gather,
                 dazzle,
                 glare,
+                blur_tiles,
+                blur,
+                blur_back,
                 meter,
                 spread,
                 finish,
@@ -674,6 +721,8 @@ impl Renderer {
                 before: None,
                 traced: None,
                 clean: None,
+                blurs: None,
+                gathered: (0.0, 0.0, 0),
                 times: Times::default(),
                 last: Vec::new(),
                 timed: 0,
@@ -878,6 +927,7 @@ impl Renderer {
             let [seen, later] = [buffer("seen", SEEN)?, buffer("later", LATER)?];
             let [shines, depths] = [buffer("shines", SEEN)?, buffer("depths", DEPTHS)?];
             let dents = buffer("dents", DENTS)?;
+            let paths = buffer("paths", PATHS)?;
             let slow = self.options.light == Light::Truth;
             let sum = slow.then(|| buffer("sum", SUM)).transpose()?;
             let mut images = Vec::new();
@@ -893,8 +943,32 @@ impl Renderer {
             if let Ok(images) = images.try_into() {
                 let fresh = true;
                 self.traced =
-                    Some(Traced { images, fresh, seen, later, shines, depths, dents, sum });
+                    Some(Traced { images, fresh, seen, later, shines, depths, dents, sum, paths });
             }
+        }
+        if self.blurs.as_ref().is_none_or(|blurs| blurs.size != shown) {
+            if let Some(old) = self.blurs.take() {
+                self.leaving.buffers.extend([old.blurred, old.tiles]);
+            }
+            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let pixels = u64::from(shown[0]) * u64::from(shown[1]);
+            let tiles = shown.map(|size| u64::from(size.div_ceil(BLUR_TILE)));
+            let blurred =
+                gpu.buffer("blurred", pixels * BLURRED, storage, MemoryLocation::GpuOnly)?;
+            let tiles = gpu.buffer(
+                "blur tiles",
+                tiles[0] * tiles[1] * PATHS,
+                storage,
+                MemoryLocation::GpuOnly,
+            );
+            let tiles = match tiles {
+                Ok(tiles) => tiles,
+                Err(error) => {
+                    gpu.free(blurred);
+                    return Err(error);
+                }
+            };
+            self.blurs = Some(Blurs { size: shown, blurred, tiles });
         }
         // (without a cleaner there is still something to name in its place, as small as can be)
         let size = of(if cleaned { shown } else { [1, 1] });
@@ -957,6 +1031,9 @@ impl Renderer {
             "gather" => &mut self.gather.pipeline,
             "dazzle" => &mut self.dazzle.pipeline,
             "glare" => &mut self.glare.pipeline,
+            "blur_tiles" => &mut self.blur_tiles.pipeline,
+            "blur" => &mut self.blur.pipeline,
+            "blur_back" => &mut self.blur_back.pipeline,
             "eye" => &mut self.meter.pipeline,
             "spread" => &mut self.spread.pipeline,
             "finish" => &mut self.finish.pipeline,
@@ -1174,6 +1251,25 @@ impl Renderer {
 
             let camera = &shot.camera;
             let before = self.before.as_ref().filter(|_| !cut).map_or(camera, |last| &last.camera);
+            // For how many frames back light is gathered: as long as the eye or camera gathers it, in frames as long as
+            // the last one took
+            let gathered = self.options.blur && shot.view == View::Color && !truth && !cut;
+            let blur = self.before.as_ref().filter(|_| gathered).map_or(0.0, |last| {
+                let seconds = (now - last.when).as_secs_f32().max(1e-4);
+                let gathers = eye::gathers(self.options.viewer, exposure, seconds);
+                let told = &mut self.gathered;
+                *told = (told.0 + gathers, told.1 + eye::usual(exposure), told.2 + 1);
+                if told.2 == 600 {
+                    specter_core::say!(
+                        "motion blur: light gathered over {:.1} ms by {}, used to {:.3} cd/m²",
+                        1000.0 * told.0 / told.2 as f32,
+                        if self.options.viewer == Viewer::Camera { "a camera" } else { "an eye" },
+                        told.1 / told.2 as f32
+                    );
+                    *told = (0.0, 0.0, 0);
+                }
+                (gathers / seconds).min(BLUR_FRAMES)
+            });
             let mut frame = Frame {
                 eye: Eye::of(camera),
                 before: Eye::of(before),
@@ -1240,6 +1336,11 @@ impl Renderer {
                 deeper: self.options.depth,
                 unused: 0,
                 caustics: self.caustics.lists(self.options.caustics, truth),
+                blur,
+                blur_by: (self.options.viewer == Viewer::Camera).into(),
+                paths: images.paths.address,
+                blur_tiles: self.blurs.as_ref().map_or(0, |blurs| blurs.tiles.address),
+                blurred: self.blurs.as_ref().map_or(0, |blurs| blurs.blurred.address),
             };
             let general = vk::ImageLayout::GENERAL;
             let views = std::iter::once(picture).chain(&images.images).chain([&*clean]);
@@ -1411,6 +1512,12 @@ impl Renderer {
                 gpu::transitions(device, commands, &list, read, general);
                 gpu::full_barrier(device, commands);
                 slot.clock.part(gpu, commands, "cleaning");
+            }
+            if blur > 0.0 {
+                run(&self.blur_tiles, shown.map(|size| size.div_ceil(BLUR_TILE)));
+                run(&self.blur, shown);
+                run(&self.blur_back, shown);
+                slot.clock.part(gpu, commands, "blur");
             }
             let bytes = slot.numbers.bytes();
             let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
@@ -1647,6 +1754,9 @@ impl Drop for Renderer {
             traced.retire(&mut self.leaving);
         }
         self.leaving.images.extend(self.clean.take().map(|(clean, _)| clean));
+        if let Some(blurs) = self.blurs.take() {
+            self.leaving.buffers.extend([blurs.blurred, blurs.tiles]);
+        }
         let store = self.store.clone();
         let gpu = &store.gpu;
         store.free(&mut self.leaving);

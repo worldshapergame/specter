@@ -101,7 +101,12 @@ def main():
     # (what a menu kept beside the DLL would change what is measured without saying so)
     kept = PLACE / "specter_settings.txt"
     if kept.exists():
-        sys.exit(f"{kept} is there: move it away, or every picture shows what it sets")
+        # (one the menu saved with nothing changed, as when somebody opened it in a test game, sets nothing)
+        lines = kept.read_text(errors="replace").splitlines()
+        if not [line for line in lines if "=" in line and not line.startswith("#")]:
+            kept.unlink()
+        else:
+            sys.exit(f"{kept} is there: move it away, or every picture shows what it sets")
     out = ROOT / "runs" / args.name
     if out.exists():
         shutil.rmtree(out)
@@ -173,6 +178,15 @@ def main():
     print(f"{args.name}: {verdict} after {time.time() - start:.0f} s in lane {LANE}")
     if company:
         print(f"  (not alone on the card: {', '.join(sorted(company))}; its times do not compare, --timed for those)")
+    log = out / "specter.log"
+    if not args.stock and log.exists():
+        said = log.read_text(encoding="utf-8", errors="replace")
+        begun, ready = re.search(r"begun at ([\d.]+)", said), re.search(r"^ *([\d.]+)  renderer ready in", said, re.M)
+        shots = sorted(picture.stat().st_mtime for picture in out.glob("*.png"))
+        if begun and shots and (not ready or float(begun[1]) + float(ready[1]) > shots[0]):
+            # (a new build makes its kernels first, for up to a minute, and the game shows itself as it is meanwhile)
+            print("  (Specter was not ready before the first picture, which shows the plain game: give the tour a"
+                  " longer `wait`)")
     if (out / "times.json").exists():
         card = {} if args.stock else parts(out, plan["frames"])
         for row in json.loads((out / "times.json").read_text()):

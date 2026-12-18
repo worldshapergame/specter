@@ -383,6 +383,24 @@ pub static KNOBS: &[Knob] = &[
     },
     // The eye
     Knob {
+        name: "SPECTER_VIEWER",
+        label: "Seen by",
+        section: "Eye",
+        kind: Kind::Choice(&[(None, "an eye"), (Some("camera"), "a camera")]),
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "What looks at the scene: a person's eye, or a camera that chooses its shutter and sensitivity by the light.",
+    },
+    Knob {
+        name: "SPECTER_BLUR",
+        label: "Motion blur",
+        section: "Eye",
+        kind: Kind::Toggle { on: None, off: OFF },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "What moves while the eye or camera gathers light streaks along the way it went, longer in the dark.",
+    },
+    Knob {
         name: "SPECTER_EYE_BRIGHTER",
         label: "Getting used to bright",
         section: "Eye",
