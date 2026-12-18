@@ -12,6 +12,9 @@ static const uint OPTICS_REMAKE = 4;  // the spread changed: make its waves anew
 static const uint OPTICS_FOCUS = 8;   // depth of field
 static const uint OPTICS_GRAIN = 16;  // the sensor's noise
 static const uint OPTICS_SUN = 32;    // the sun is spread too
+static const uint OPTICS_CORONA = 64; // the eye's lens breaks what it scatters into needles
+static const uint OPTICS_NIGHT = 128; // the eye, adapted to the dark, sees less finely
+static const uint OPTICS_GHOSTS = 256; // the lens draws ghosts of what is bright
 
 static const uint NEAR_WIDE = 1024;
 static const uint NEAR_HIGH = 512;
@@ -26,6 +29,21 @@ static const float FIRST = 1e-6;
 static const float PER_DOUBLING = 32;
 static const uint RADII = 704;
 static const uint INNER = 4;
+static const uint SUN_STEPS = 128;
+static const float SUN_REACH = 12;
+// The light the ghosts are of: its finest level as wide and high as this, a far texel to each texel
+static const uint GHOST_WIDE = 256;
+static const uint GHOST_HIGH = 128;
+static const uint GHOST_LEVELS = 4;
+
+// Where in `Optics::ghostLight` a level begins.
+uint ghostLevel(uint level)
+{
+    uint at = 0;
+    for (uint l = 0; l < level; l++)
+        at += (GHOST_WIDE >> l) * (GHOST_HIGH >> l);
+    return at;
+}
 
 Optics* optics()
 {
@@ -41,6 +59,13 @@ uint2 pictureSize()
 float3 pictureRaw(uint2 pixel)
 {
     return frame->cleaned != 0 ? clean[pixel].rgb : light[pixel].rgb;
+}
+
+// The light beyond what the traced picture holds there (`showFound`).
+float3 overAt(uint2 pixel)
+{
+    uint2 traced = min(uint2(float2(pixel) * float2(frame->size) / float2(pictureSize())), frame->size - 1);
+    return optics()->over[traced.y * frame->size.x + traced.x].rgb;
 }
 
 // The same as the lens draws it: with what is nearer or further than where it is focused blurred (`dof`).
@@ -111,7 +136,7 @@ float3 spreading(uint2 pixel)
 {
     if (any(pixel >= pictureSize()) || seesSun(pixel))
         return 0;
-    float3 c = pictureAt(pixel);
+    float3 c = pictureAt(pixel) + overAt(pixel);
     if ((optics()->flags & OPTICS_CAMERA) != 0)
         return max(c, 0);
     return max(c - optics()->white, 0);
@@ -131,13 +156,67 @@ float raysOf(float angle)
     return PI * on / (2 * o->blades * o->faces);
 }
 
-// The light per steradian this far (radians) from where a point lands, this way on the picture, as a share of it.
-float3 spreadAt(float angle, float way)
+// The ciliary corona (Simpson 1953): what the eye's lens scatters off the particles in it comes out as speckle, grains
+// a wavelength over the pupil wide; and as each wavelength's speckle is as large as it is long, in white light each
+// grain runs out from the light, blue to red, into a needle. How much more of that light comes this way (`way`, at
+// `angle` from the light) than on average, in each channel, taken over a place `width` wide: the grains in it, across
+// and along, are averaged, and the needles stand out as one over the root of how many there are.
+static const float NEEDLE_ROWS = 0.25;  // how long a needle runs within a channel: in powers of 2 of the angle
+static const float3 NEEDLE_COLOURS = float3(610, 550, 465);  // the middle wavelength of each channel, nm
+
+float3 needlesOf(float angle, float way, float width)
+{
+    Optics* o = optics();
+    float grain = 550e-9 / max(o->pupil, 1e-4);
+    float along = max(0.2 * angle, width);
+    float strength = rsqrt(max(width / grain, 1) * max(along / grain, 1));
+    float turn = way / (2 * PI);
+    turn -= floor(turn);
+    float3 out;
+    for (uint c = 0; c < 3; c++)
+    {
+        // (each wavelength's speckle as far out as it is long)
+        float u = log2(max(angle, 1e-9) * 550 / NEEDLE_COLOURS[c]) / NEEDLE_ROWS;
+        float row = floor(u);
+        float f = smoothstep(0, 1, u - row);
+        float sum = 0;
+        for (uint i = 0; i < 2; i++)
+        {
+            float r = row + i;
+            float around = max(floor(2 * PI * exp2(r * NEEDLE_ROWS) / max(width, grain)), 1);
+            Random random = Random(uint2(uint(turn * around), uint(int(r) + 4096)), 0, 0xc0c0a);
+            sum += (i == 0 ? 1 - f : f) * -log(1 - random.next());
+        }
+        out[c] = 1 + (sum - 1) * strength;
+    }
+    return out;
+}
+
+// The light per steradian this far (radians) from where a point lands, as a share of it; and how much of it is
+// spread by the edges of an iris, or broken into needles by an eye's lens.
+float4 spreadTable(float angle)
 {
     float place = clamp(log2(max(angle / FIRST, 1)) * PER_DOUBLING, 0, RADII - 1.001);
     uint low = uint(place);
-    float4 v = lerp(optics()->table[low], optics()->table[low + 1], place - low);
-    return v.rgb * (1 + v.a * (raysOf(way) - 1));
+    return lerp(optics()->table[low], optics()->table[low + 1], place - low);
+}
+
+// Of a spread's light, so far from where it lands: what goes this way on the picture, over a place `width` wide.
+float3 shaped(float4 v, float angle, float way, float width)
+{
+    Optics* o = optics();
+    if ((o->flags & OPTICS_CAMERA) != 0)
+        return v.rgb * (1 + v.a * (raysOf(way) - 1));
+    if ((o->flags & OPTICS_CORONA) != 0 && v.a > 0)
+        return v.rgb * (1 + v.a * (needlesOf(angle, way, width) - 1));
+    return v.rgb;
+}
+
+// The light per steradian this far (radians) from where a point lands, this way on the picture, as a share of it, over
+// a place `width` wide.
+float3 spreadAt(float angle, float way, float width)
+{
+    return shaped(spreadTable(angle), angle, way, width);
 }
 
 // ----- Fourier transforms in the memory a group shares -----
@@ -146,6 +225,8 @@ static const uint FFT_MOST = 1024;
 static const uint FFT_THREADS = 256;
 // Up to four rows of FFT_MOST complex numbers
 groupshared float2 fftRows[4 * FFT_MOST];
+// The turns each pair is multiplied by: e^(i pi m / (n / 2)), worked out once a transform
+groupshared float2 fftTurns[FFT_MOST / 2];
 
 float2 times(float2 a, float2 b)
 {
@@ -162,22 +243,38 @@ uint reversed(uint i, uint bits)
 void transform(uint thread, uint n, uint count, float sign)
 {
     uint halves = n / 2;
+    uint halvesBits = firstbithigh(halves);
+    for (uint m = thread; m < halves; m += FFT_THREADS)
+    {
+        float angle = PI * float(m) / float(halves);
+        fftTurns[m] = float2(cos(angle), sin(angle));
+    }
+    uint halfBits = 0;
     for (uint half = 1; half < n; half *= 2)
     {
         GroupMemoryBarrierWithGroupSync();
         for (uint b = thread; b < halves * count; b += FFT_THREADS)
         {
-            uint row = b / halves, k = b % halves;
-            uint j = k % half;
-            uint i = row * FFT_MOST + (k / half) * 2 * half + j;
-            float angle = sign * PI * float(j) / float(half);
-            float2 t = times(float2(cos(angle), sin(angle)), fftRows[i + half]);
+            uint row = b >> halvesBits, k = b & (halves - 1);
+            uint j = k & (half - 1);
+            uint i = row * FFT_MOST + ((k >> halfBits) << (halfBits + 1)) + j;
+            float2 turn = fftTurns[j << (halvesBits - halfBits)];
+            float2 t = times(float2(turn.x, sign * turn.y), fftRows[i + half]);
             float2 a = fftRows[i];
             fftRows[i] = a + t;
             fftRows[i + half] = a - t;
         }
+        halfBits++;
     }
     GroupMemoryBarrierWithGroupSync();
+}
+
+// Whether anything is spread in this frame: an eye spreads only what is brighter than white, and often nothing is.
+// Then the grids hold nothing, as they would after the transforms too.
+bool nothingSpread()
+{
+    Optics* o = optics();
+    return (o->flags & OPTICS_CAMERA) == 0 && o->state[2] == 0;
 }
 
 uint bitsOf(uint n)

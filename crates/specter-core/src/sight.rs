@@ -321,12 +321,43 @@ pub fn eye_bends(nm: f64) -> f64 {
 }
 
 /// The eye that sees a picture: its pupil (diameter in metres), its age in years and how dark its iris is (as
-/// `cie_spread`).
+/// `cie_spread`), and whether its lens's fibres ring lights with a halo.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Eye {
     pub pupil: f64,
     pub age: f64,
     pub pigment: f64,
+    pub halo: bool,
+}
+
+/// The eye's lens is grown of fibres laid out from its middle, about this wide (metres); light diffracts off them as off
+/// a grating, into a ring wavelength / width from a light: the lenticular halo (Simpson 1953), seen round lights in the
+/// dark at about 3.5° in yellow, red outside, blue inside.
+pub const FIBRE: f64 = 9.4e-6;
+/// How much the fibres' widths differ, over their width: how wide the ring is.
+pub const FIBRE_SPREAD: f64 = 0.1;
+/// The share of the light the fibres put into the ring, with the pupil open as wide as it goes: faint, an estimate
+/// (Simpson saw it only round small bright lights against the dark).
+pub const HALO: f64 = 0.002;
+/// Narrower than this (metres) the pupil passes only the middle of the lens, where the fibres meet in sutures: there is
+/// no ring; wider, the ring takes a share by how much of the pupil lies outside it.
+pub const HALO_FROM: f64 = 3e-3;
+
+/// The share of the light an eye's lens puts into its halo.
+pub fn halo_share(eye: &Eye) -> f64 {
+    if !eye.halo {
+        return 0.0;
+    }
+    HALO * (1.0 - (HALO_FROM / eye.pupil.max(1e-6)).powi(2)).max(0.0)
+}
+
+/// The lenticular halo's light at this angle (radians) from a light, per steradian, as a share of the light, at this
+/// wavelength (nm): a ring at wavelength / FIBRE, as wide as the fibres differ.
+pub fn halo_at(angle: f64, nm: f64) -> f64 {
+    let middle = nm * 1e-9 / FIBRE;
+    let sigma = FIBRE_SPREAD * middle;
+    let apart = (angle - middle) / sigma;
+    (-0.5 * apart * apart).exp() / ((2.0 * PI).powf(1.5) * middle * sigma)
 }
 
 /// Pigments for `Eye::pigment`, by the colour of the iris.
@@ -442,6 +473,9 @@ pub struct Camera {
     pub pixels: f64,
     pub f_number: f64,
     pub blades: u32,
+    /// Whether the brightest ghosts of its lens are drawn (`ghosts`): their light is then taken from what reflects
+    /// between its surfaces evenly.
+    pub ghosts: bool,
 }
 
 impl Camera {
@@ -694,11 +728,17 @@ impl Spread {
         let [sharp, near, scattered] = cie_parts(eye.age, eye.pigment);
         let all = sharp + near + scattered;
         let shares = shares();
+        let halo = halo_share(eye);
+        let older = (eye.age / 70.0).powi(4);
         let table = (0..RADII)
             .map(|step| {
                 let angle = radius(step);
-                let [_, n, s] = cie_spread(angle.to_degrees(), eye.age, eye.pigment);
+                let degrees = angle.to_degrees();
+                let [_, n, s] = cie_spread(degrees, eye.age, eye.pigment);
                 let measured = (n + s) / all;
+                // What the lens scatters of that (CIE 146's 400 / (1 + (t / 0.1)^2), growing with age): off the
+                // particles in it, which spread light into fine needles round a light (the ciliary corona)
+                let lens = (1.0 + 1.6 * older) * 400.0 / (1.0 + (degrees / 0.1).powi(2)) / all;
                 let each: [f64; SAMPLES] = std::array::from_fn(|sample| {
                     let nm = wavelength(sample);
                     let units = eye.pupil / (nm * 1e-9);
@@ -707,11 +747,20 @@ impl Spread {
                     defocused(angle * units, b) * units * units
                 });
                 let mut out = [0.0f32; 4];
+                let mut needles = 0.0;
                 for (channel, out) in out.iter_mut().take(3).enumerate() {
                     let sharpest: f64 =
                         shares[channel].iter().zip(&each).map(|(share, each)| share * each).sum();
-                    *out = (sharp / all * sharpest + measured) as f32;
+                    let ring: f64 = (0..SAMPLES)
+                        .map(|sample| shares[channel][sample] * halo_at(angle, wavelength(sample)))
+                        .sum();
+                    let all = (1.0 - halo) * (sharp / all * sharpest + measured) + halo * ring;
+                    *out = all as f32;
+                    if channel == 1 {
+                        needles = (1.0 - halo) * lens / all.max(1e-30);
+                    }
                 }
+                out[3] = needles as f32;
                 out
             })
             .collect();
@@ -730,7 +779,12 @@ impl Spread {
             / (PI * SCATTER_FROM * SCATTER_FROM * (1.0 + (widest / SCATTER_FROM).powi(2)).ln());
         // What reflects between the surfaces lies over the picture nearly evenly, falling smoothly to nothing at the
         // widest (an edge there would draw a ring round a bright light): (1 - (angle/widest)^2)^2, a third of a disc
-        let evenly = 3.0 * REFLECTED / (PI * widest * widest);
+        let drawn = if camera.ghosts {
+            ghosts(camera.f_number).iter().take(GHOSTS).map(|ghost| ghost.light[1]).sum()
+        } else {
+            0.0
+        };
+        let evenly = 3.0 * (REFLECTED - drawn).max(0.0) / (PI * widest * widest);
         let table = (0..RADII)
             .map(|step| {
                 let angle = radius(step);
@@ -838,6 +892,246 @@ impl Spread {
         }
         sum
     }
+
+    /// The spread of a disc of light (the sun) so wide (its radius, an angle), at `SUN_STEPS` distances from its middle
+    /// evenly out to `SUN_REACH` radii: what its own spread is, averaged over the disc. Near a light as wide as the sun
+    /// is a point no longer: its core spreads it evenly over its disc, and its rings and rays are smoothed by it. `.a` is
+    /// as in `table`, of all the disc.
+    pub fn over_disc(&self, disc: f64) -> Vec<[f32; 4]> {
+        // All the light within each step of the table, for the part of the disc all round a place
+        let mut kept = vec![[0.0f64; 4]; RADII + 1];
+        let mut below = 0.0;
+        for step in 0..RADII {
+            let r = radius(step);
+            let middle = (below + r) / 2.0;
+            let value = self.at(middle);
+            let ring = 2.0 * PI * middle * (r - below);
+            kept[step + 1] = std::array::from_fn(|i| {
+                kept[step][i] + if i < 3 { value[i] * ring } else { value[1] * value[3] * ring }
+            });
+            below = r;
+        }
+        let within = |far: f64| -> [f64; 4] {
+            // (`kept[k]` holds what lies within `radius(k - 1)`, and the first nothing)
+            let place = if far <= FIRST {
+                (far / FIRST).powi(2)
+            } else {
+                (far / FIRST).log2() * PER_DOUBLING + 1.0
+            };
+            let place = place.min(RADII as f64);
+            let low = (place.floor() as usize).min(RADII - 1);
+            let part = place - low as f64;
+            std::array::from_fn(|i| kept[low][i] * (1.0 - part) + kept[low + 1][i] * part)
+        };
+        let area = PI * disc * disc;
+        (0..SUN_STEPS)
+            .map(|step| {
+                let d = step as f64 / (SUN_STEPS - 1) as f64 * SUN_REACH * disc;
+                // Rings round the place, as far as the disc reaches: all of those nearer than its edge, and of the rest
+                // the arc of each that lies on the disc
+                let mut sum = if d < disc { within(disc - d) } else { [0.0; 4] };
+                let (from, to) = ((d - disc).abs(), d + disc);
+                let steps = 256;
+                for i in 0..steps {
+                    // (more steps where the rings begin: there the spread may change fast)
+                    let (t0, t1) = (i as f64 / steps as f64, (i + 1) as f64 / steps as f64);
+                    let (r0, r1) = (from + (to - from) * t0 * t0, from + (to - from) * t1 * t1);
+                    let r = (r0 + r1) / 2.0;
+                    let across = ((r * r + d * d - disc * disc) / (2.0 * r * d).max(1e-300))
+                        .clamp(-1.0, 1.0);
+                    let arc = 2.0 * r * across.acos();
+                    let value = self.at(r);
+                    for (s, v) in
+                        sum.iter_mut().zip([value[0], value[1], value[2], value[1] * value[3]])
+                    {
+                        *s += v * arc * (r1 - r0);
+                    }
+                }
+                let green = sum[1].max(1e-300);
+                [sum[0] / area, sum[1] / area, sum[2] / area, sum[3] / green].map(|v| v as f32)
+            })
+            .collect()
+    }
+}
+
+/// How finely `Spread::over_disc` is worked out, and how far.
+pub const SUN_STEPS: usize = 128;
+pub const SUN_REACH: f64 = 12.0;
+
+// ----- Seeing in the dark -----
+
+/// The finest detail an eye adapted to so much light (cd/m²) sees, in cycles per degree: as measured of real eyes, from
+/// the cones' best in daylight to the rods' in the dark (Shaler 1937, as Ward Larson, Rushmeier and Piatko 1997 fit it).
+pub fn acuity(luminance: f64) -> f64 {
+    17.25 * (1.4 * luminance.max(1e-9).log10() + 0.35).atan() + 25.72
+}
+
+/// How far (a standard deviation, as an angle) an eye adapted to so much light smears what it sees: a Gaussian that
+/// keeps a tenth of the contrast of the finest detail it sees, as Ward Larson et al. 1997 take it.
+pub fn night_blur(luminance: f64) -> f64 {
+    (0.3416 / acuity(luminance).max(0.5)).to_radians()
+}
+
+// ----- Ghosts of a camera's lens -----
+
+/// A lens as a camera has it, of four groups about an iris (a double Gauss, as most normal lenses are: the Zemax sample
+/// "Double Gauss 28 degree field", after Smith, Modern Lens Design): each surface's radius (mm, + its middle behind
+/// it), the glass after it to the next (mm), the index of what lies after it (d line), and how wide it is (mm, half).
+/// The iris is a surface of its own, flat, that lets through what falls within it and reflects nothing.
+const DOUBLE_GAUSS: [(f64, f64, f64, f64); 11] = [
+    (54.153246, 8.746658, 1.6074, 29.225),
+    (152.52192, 0.5, 1.0, 28.141),
+    (35.950624, 14.0, 1.6204, 24.296),
+    (f64::INFINITY, 3.776966, 1.6034, 21.297),
+    (22.269925, 14.25, 1.0, 14.919),
+    (f64::INFINITY, 12.428, 1.0, 10.229),
+    (-25.685033, 3.776966, 1.6034, 13.188),
+    (f64::INFINITY, 10.833073, 1.6204, 16.6),
+    (-36.980221, 0.5, 1.0, 18.592),
+    (196.41767, 6.858, 1.6204, 21.448),
+    (-67.14755, 0.0, 1.0, 22.268),
+];
+/// Which of them is the iris.
+const IRIS_AT: usize = 5;
+/// The coating on each surface between glass and air: a quarter wave of magnesium fluoride at 550 nm, as on most lenses
+/// coated once (a lens coated many times over reflects less).
+const COATING: f64 = 1.38;
+/// How many ghosts are drawn: the brightest.
+pub const GHOSTS: usize = 16;
+/// The least a ghost is wide (radius, as a tangent): one drawn to a point by paraxial optics is no point, as the lens's
+/// aberrations spread it.
+const GHOST_LEAST: f64 = 2e-3;
+
+/// The light of a ray going from one surface to the next, as (height, index × slope), as the paraxial optics of a lens
+/// have it: what each surface and gap does to it is a 2 by 2 matrix.
+type Ray = [[f64; 2]; 2];
+
+fn times(a: Ray, b: Ray) -> Ray {
+    [
+        [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
+        [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
+    ]
+}
+
+/// Through a surface so curved (1 over its radius) from one index into another: a mirror is one into the negative of its
+/// own index, and the light then goes backwards.
+fn bent(curve: f64, from: f64, into: f64) -> Ray {
+    [[1.0, 0.0], [-curve * (into - from), 1.0]]
+}
+
+/// Across a gap so long (signed: backwards below 0) in glass of this index (signed as the light goes).
+fn across(gap: f64, index: f64) -> Ray {
+    [[1.0, gap / index], [0.0, 1.0]]
+}
+
+/// What one surface between these two indices reflects of each wavelength (nm): coated between glass and air, bare
+/// between two glasses (they are cemented).
+fn reflects(from: f64, into: f64, nm: f64) -> f64 {
+    if from > 1.0 && into > 1.0 {
+        return ((from - into) / (from + into)).powi(2);
+    }
+    let (a, b) = ((from - COATING) / (from + COATING), (COATING - into) / (COATING + into));
+    let twice = (PI * 550.0 / nm).cos();
+    (a * a + b * b + 2.0 * a * b * twice) / (1.0 + a * a * b * b + 2.0 * a * b * twice)
+}
+
+/// A ghost: light reflected back by one surface of a lens and forth again by another, drawn as an image of the iris.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ghost {
+    /// Where its middle is, as a share of where the light is drawn (both from the picture's middle, which it lies on a
+    /// line with): below 0 on the other side.
+    pub scale: f64,
+    /// How wide it is (radius, as a tangent: a share of the focal length).
+    pub radius: f64,
+    /// The share of the light that comes in through the lens that it holds, in each channel.
+    pub light: [f64; 3],
+}
+
+/// The ghosts of the lens, opened to this f-number, brightest first: as much light as each holds over its area.
+pub fn ghosts(f_number: f64) -> Vec<Ghost> {
+    let surfaces = DOUBLE_GAUSS;
+    let count = surfaces.len();
+    let index_before = |k: usize| if k == 0 { 1.0 } else { surfaces[k - 1].2 };
+    let curve = |k: usize| 1.0 / surfaces[k].0;
+    // Forward through all but the last surface's gap, with where the light crosses the iris
+    let mut whole = [[1.0, 0.0], [0.0, 1.0]];
+    let mut to_iris = whole;
+    for (k, &(_, gap, index, _)) in surfaces.iter().enumerate() {
+        if k == IRIS_AT {
+            to_iris = whole;
+        }
+        whole = times(bent(curve(k), index_before(k), index), whole);
+        if k + 1 < count {
+            whole = times(across(gap, index), whole);
+        }
+    }
+    let focal = -1.0 / whole[1][0];
+    let behind = -whole[0][0] / whole[1][0];
+    let entrance = focal / (2.0 * f_number);
+    let iris = to_iris[0][0].abs() * entrance;
+    let front = surfaces[0].3;
+    let shares = shares();
+    let mut found = Vec::new();
+    for second in 0..count {
+        for first in second + 1..count {
+            if first == IRIS_AT || second == IRIS_AT {
+                continue;
+            }
+            // Forward to `first`, reflected there back to `second`, reflected there forward again, to the sensor
+            let mut m = [[1.0, 0.0], [0.0, 1.0]];
+            let mut through: Option<Ray> = None;
+            for (k, &(_, gap, index, _)) in surfaces.iter().enumerate().take(first) {
+                if k == IRIS_AT && through.is_none() {
+                    through = Some(m);
+                }
+                m = times(across(gap, index), times(bent(curve(k), index_before(k), index), m));
+            }
+            let n = index_before(first);
+            m = times(bent(curve(first), n, -n), m);
+            for k in (second + 1..first).rev() {
+                m = times(across(-surfaces[k].1, -surfaces[k].2), m);
+                if k == IRIS_AT && through.is_none() {
+                    through = Some(m);
+                }
+                m = times(bent(curve(k), -surfaces[k].2, -index_before(k)), m);
+            }
+            let n = surfaces[second].2;
+            m = times(across(-surfaces[second].1, -n), m);
+            m = times(bent(curve(second), -n, n), m);
+            m = times(across(surfaces[second].1, n), m);
+            for (k, &(_, gap, index, _)) in surfaces.iter().enumerate().skip(second + 1) {
+                if k == IRIS_AT && through.is_none() {
+                    through = Some(m);
+                }
+                let gap = if k + 1 < count { gap } else { behind };
+                m = times(across(gap, index), times(bent(curve(k), index_before(k), index), m));
+            }
+            let Some(at_iris) = through else { continue };
+            if at_iris[0][0].abs() < 1e-9 {
+                continue;
+            }
+            // The iris lets through light that came in this wide, as large as it is seen back through the lens
+            let wide = (iris / at_iris[0][0].abs()).min(front);
+            let held = (wide / entrance).powi(2);
+            let radius = (m[0][0] * wide / focal).abs().max(GHOST_LEAST);
+            let scale = (m[0][1] - m[0][0] * at_iris[0][1] / at_iris[0][0]) / focal;
+            let light = std::array::from_fn(|channel| {
+                (0..SAMPLES)
+                    .map(|sample| {
+                        let nm = wavelength(sample);
+                        let (a, b) = (index_before(first), surfaces[first].2);
+                        let (c, d) = (index_before(second), surfaces[second].2);
+                        shares[channel][sample] * reflects(a, b, nm) * reflects(c, d, nm)
+                    })
+                    .sum::<f64>()
+                    * held
+            });
+            found.push(Ghost { scale, radius, light });
+        }
+    }
+    let bright = |ghost: &Ghost| ghost.light[1] / (ghost.radius * ghost.radius);
+    found.sort_by(|a, b| bright(b).total_cmp(&bright(a)));
+    found
 }
 
 #[cfg(test)]
@@ -921,15 +1215,48 @@ mod tests {
     }
 
     #[test]
+    fn halo_rings_lights_red_outside() {
+        // Each wavelength's ring holds all of its share
+        for nm in [450.0, 550.0, 650.0] {
+            let steps = 20000;
+            let wide = 0.2 / steps as f64;
+            let total: f64 = (0..steps)
+                .map(|i| (i as f64 + 0.5) * wide)
+                .map(|a| halo_at(a, nm) * 2.0 * PI * a.sin() * wide)
+                .sum();
+            assert!((total - 1.0).abs() < 0.01, "{nm} {total}");
+        }
+        let peak = |nm: f64| {
+            (0..2000)
+                .map(|i| i as f64 * 1e-4)
+                .max_by(|a, b| halo_at(*a, nm).total_cmp(&halo_at(*b, nm)))
+        };
+        let yellow = peak(575.0).unwrap().to_degrees();
+        assert!((yellow - 3.5).abs() < 0.1, "{yellow}");
+        assert!(peak(650.0) > peak(450.0));
+        // None through a narrow pupil, nor where it is not asked for
+        let eye = Eye { pupil: 2.5e-3, age: 25.0, pigment: 0.5, halo: true };
+        assert_eq!(halo_share(&eye), 0.0);
+        assert!(halo_share(&Eye { pupil: 7e-3, ..eye }) > 0.0015);
+        assert_eq!(halo_share(&Eye { pupil: 7e-3, halo: false, ..eye }), 0.0);
+    }
+
+    #[test]
     fn spreads_keep_light() {
-        let eye = Eye { pupil: 4e-3, age: 25.0, pigment: 0.5 };
+        let eye = Eye { pupil: 4e-3, age: 25.0, pigment: 0.5, halo: false };
         let cell = 2.0 * 2.0 * 1.0 / 1366.0;
         let spread = Spread::eye(&eye, cell);
         for all in spread.within(PI) {
             assert!((all - 1.0).abs() < 0.01, "{all}");
         }
+        // With the halo of a wide pupil too
+        let haloed = Spread::eye(&Eye { pupil: 7e-3, halo: true, ..eye }, cell);
+        for all in haloed.within(PI) {
+            assert!((all - 1.0).abs() < 0.01, "{all}");
+        }
         // The inner cells hold as much as the table says lies there
-        let camera = Camera { sensor: 0.036, pixels: 6000.0, f_number: 8.0, blades: 9 };
+        let camera =
+            Camera { sensor: 0.036, pixels: 6000.0, f_number: 8.0, blades: 9, ghosts: false };
         let spread_camera = Spread::camera(&camera, 1.0, 3.0, cell);
         for all in spread_camera.within(PI) {
             assert!((all - 1.0).abs() < 0.01, "{all}");
@@ -967,7 +1294,8 @@ mod tests {
         let open = Iris { blades: 9, widest: 1.0, inner: 1.0 };
         assert!((open.area() - PI).abs() < 1e-9 && (open.perimeter() - 2.0 * PI).abs() < 1e-9);
         assert!((open.rays(0.1) - 1.0).abs() < 1e-9 && (open.rays(2.0) - 1.0).abs() < 1e-9);
-        let camera = Camera { sensor: 0.036, pixels: 6000.0, f_number: 8.0, blades: 9 };
+        let camera =
+            Camera { sensor: 0.036, pixels: 6000.0, f_number: 8.0, blades: 9, ghosts: false };
         let iris = camera.iris();
         let wanted = PI * (WIDEST / 8.0f64).powi(2);
         assert!((iris.area() - wanted).abs() < 1e-6 * wanted);
@@ -998,7 +1326,8 @@ mod tests {
     #[test]
     fn blur_is_the_thin_lens_circle() {
         // On the sensor: c = A f |S2 - S1| / (S2 (S1 - f)); in pixels, over the pixel's width
-        let camera = Camera { sensor: 0.036, pixels: 6000.0, f_number: 2.8, blades: 9 };
+        let camera =
+            Camera { sensor: 0.036, pixels: 6000.0, f_number: 2.8, blades: 9, ghosts: false };
         let (tangent, focused, far, shown) = (1.0, 2.0, 0.6, 1366.0);
         let f = camera.focal(tangent, focused);
         let opening = f / camera.f_number;
@@ -1071,9 +1400,91 @@ mod tests {
             assert!((variance - mean).abs() < 0.04 * mean.max(1.0), "{mean}: {variance}");
         }
         // A full-frame camera at f/2.8, 1/60 s: thousands of electrons in a shown pixel of a dim room (1 cd/m²)
-        let camera = Camera { sensor: 0.036, pixels: 6000.0, f_number: 2.8, blades: 9 };
+        let camera =
+            Camera { sensor: 0.036, pixels: 6000.0, f_number: 2.8, blades: 9, ghosts: false };
         let grain = camera.grain(1366.0, 1.0 / 60.0);
         assert!((300.0..5000.0).contains(&grain.electrons[1]), "{grain:?}");
         assert!(grain.read[1] > 1.0);
+    }
+
+    #[test]
+    fn sun_disc_spreads_evenly_over_itself() {
+        let eye = Eye { pupil: 3e-3, age: 25.0, pigment: 0.5, halo: false };
+        let spread = Spread::eye(&eye, 2.0 * 2.0 / 1366.0);
+        let radius = 0.00465;
+        let disc = spread.over_disc(radius);
+        assert_eq!(disc.len(), SUN_STEPS);
+        // Within the disc nearly all its light, spread evenly over it: as bright as the disc is
+        let even = 1.0 / (PI * radius * radius);
+        let middle = f64::from(disc[0][1]);
+        assert!((0.8 * even..1.05 * even).contains(&middle), "{middle} {even}");
+        // Falling smoothly past its edge, and as a point's far out
+        for pair in disc.windows(2) {
+            assert!(pair[1][1] <= pair[0][1] * 1.0001, "{pair:?}");
+        }
+        let last = SUN_REACH * radius;
+        let point = spread.at(last)[1];
+        let far = f64::from(disc[SUN_STEPS - 1][1]);
+        assert!((far / point - 1.0).abs() < 0.03, "{far} {point}");
+    }
+
+    #[test]
+    fn eyes_see_less_in_the_dark() {
+        // Daylight: near 50 cycles per degree; moonlight about 5 (Shaler 1937)
+        assert!((44.0..50.0).contains(&acuity(100.0)), "{}", acuity(100.0));
+        assert!((3.0..8.0).contains(&acuity(0.01)), "{}", acuity(0.01));
+        assert!(night_blur(0.001) > 10.0 * night_blur(1000.0));
+    }
+
+    #[test]
+    fn ghosts_of_a_double_gauss() {
+        let found = ghosts(2.8);
+        // Every two surfaces that reflect: ten of them
+        assert_eq!(found.len(), 45);
+        for ghost in &found {
+            assert!(ghost.radius >= GHOST_LEAST && ghost.radius.is_finite(), "{ghost:?}");
+            assert!(ghost.scale.is_finite(), "{ghost:?}");
+            // Two coated reflections: a few in 100 000 of the light at most, but for the cemented ones far less
+            for light in ghost.light {
+                assert!((0.0..1e-3).contains(&light), "{ghost:?}");
+            }
+        }
+        // A quarter wave of magnesium fluoride on crown glass reflects about 0.65 % at 550 nm, more at both ends:
+        // ghosts are purple
+        let middle = reflects(1.0, 1.62, 550.0);
+        assert!((0.006..0.007).contains(&middle), "{middle}");
+        assert!(
+            reflects(1.0, 1.62, 420.0) > 2.0 * middle && reflects(1.0, 1.62, 690.0) > 1.5 * middle
+        );
+        let brightest = found[0];
+        assert!(
+            brightest.light[0] > brightest.light[1] && brightest.light[2] > brightest.light[1],
+            "{brightest:?}"
+        );
+        // All the light in them is a small part of what reflects between the surfaces (ISO 9358)
+        let all: f64 = found.iter().map(|ghost| ghost.light[1]).sum();
+        assert!((1e-4..REFLECTED).contains(&all), "{all}");
+    }
+
+    #[test]
+    fn double_gauss_focuses() {
+        // Light from far away along the axis comes together behind the lens, a focal length on from where it seems to
+        // bend; light that comes aslant is drawn as far from the middle as the tangent times the focal length
+        let surfaces = DOUBLE_GAUSS;
+        let mut whole: Ray = [[1.0, 0.0], [0.0, 1.0]];
+        for (k, &(r, gap, index, _)) in surfaces.iter().enumerate() {
+            let before = if k == 0 { 1.0 } else { surfaces[k - 1].2 };
+            whole = times(bent(1.0 / r, before, index), whole);
+            if k + 1 < surfaces.len() {
+                whole = times(across(gap, index), whole);
+            }
+        }
+        let focal = -1.0 / whole[1][0];
+        let behind = -whole[0][0] / whole[1][0];
+        assert!((80.0..120.0).contains(&focal), "{focal}");
+        assert!((20.0..80.0).contains(&behind), "{behind}");
+        let image = times(across(behind, 1.0), whole);
+        assert!(image[0][0].abs() < 1e-9);
+        assert!((image[0][1] / focal - 1.0).abs() < 1e-9, "{image:?}");
     }
 }

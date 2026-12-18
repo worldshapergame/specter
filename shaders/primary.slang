@@ -594,7 +594,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     if (sight.onScreen > 0)
         sight.found = sight.found + sight.flamed * frame->flaming(sight.onScreen);
-    light[pixel] = float4(exposed(sight.found), 1);
+    showFound(pixel, sight.found);
     uint number = sight.number;
     sight.lit.color = pack(sight.share * sight.weights, sight.random.next());
     sight.lit.clear = pack(sight.shareClear * sight.weights, sight.random.next());

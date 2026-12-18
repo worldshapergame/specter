@@ -38,17 +38,23 @@ float adapted(float2 at, float bright)
     float3 spot = float3(at * float2(SPOTS.xy) - 0.5, level + 1);
     float3 low = floor(spot);
     float3 part = spot - low;
-    float2 sum = 0;
+    // How bright it is around, at the power of two below and the one above: each the mean of what was counted there
+    float2 sums[2] = { float2(0), float2(0) };
     for (uint corner = 0; corner < 8; corner++)
     {
         uint3 up = corner >> uint3(0, 1, 2) & 1;
-        float3 share = select(up == 1, part, 1 - part);
+        float2 share = select(up.xy == 1, part.xy, 1 - part.xy);
         uint at = spotAt(uint3(clamp(low + float3(up), 0, float3(SPOTS - 1))));
-        sum += spread(at)[0] * (share.x * share.y * share.z);
+        sums[up.z] += spread(at)[0] * (share.x * share.y);
     }
-    if (sum.x <= 0)
+    if (sums[0].x <= 0 && sums[1].x <= 0)
         return 1;
-    float around = sum.y / sum.x / SPOT_PARTS;
+    float below = sums[0].x > 0 ? sums[0].y / sums[0].x : sums[1].y / sums[1].x;
+    float above = sums[1].x > 0 ? sums[1].y / sums[1].x : below;
+    // and between the two evenly, not by how many were counted in each: where fewer are brighter (round any light, whose
+    // spread falls with the square of the distance), the mean would leap towards the brighter in the last part of each
+    // power of two, faster than light rises there, and brighter light would be shown darker, in rings round it
+    float around = lerp(below, above, part.z) / SPOT_PARTS;
     float comes = MOST * (1 - exp(-around / MOST)) + LEFT * around;
     return exp2(min(comes - around, 0) * saturate(level + 1));
 }

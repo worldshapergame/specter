@@ -3297,7 +3297,8 @@ fn sighted(options: Options, say: Say) -> Result<(), Box<dyn std::error::Error>>
     }
     // What of it the spread keeps in the picture, as the card lays it out (each pixel as wide as at the middle)
     let pixel = 2.0 * f64::from(tangent[0]) / f64::from(WIDTH);
-    let eye = sight::Eye { pupil: f64::from(with.pupil()), age: 25.0, pigment: 0.5 };
+    let eye =
+        sight::Eye { pupil: f64::from(with.pupil()), age: 25.0, pigment: 0.5, halo: plain.halo };
     let spread = sight::Spread::eye(&eye, pixel);
     let near = 20.0;
     let mut kept = spread.within(near * pixel);
@@ -3353,8 +3354,13 @@ fn sighted(options: Options, say: Say) -> Result<(), Box<dyn std::error::Error>>
     let blurred =
         light_over(&mut lensed, &glowing(0.02, far as f32), Camera { tangent, ..camera }, 8)?;
     let (_, sensor, pixels) = sight::SENSORS[0];
-    let lens =
-        sight::Camera { sensor: sensor / 1000.0, pixels, f_number: sight::WIDEST, blades: 9 };
+    let lens = sight::Camera {
+        sensor: sensor / 1000.0,
+        pixels,
+        f_number: sight::WIDEST,
+        blades: 9,
+        ghosts: false,
+    };
     let pixel = 2.0 * f64::from(tangent[0]) / f64::from(WIDTH);
     let opening = lens.opening(f64::from(tangent[0]), 2.0);
     let wide = sight::blur_angle(opening, 2.0, far) / pixel;

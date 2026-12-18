@@ -490,7 +490,7 @@ macro_rules! built_in {
         [$(($name, include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &[u8])),*]
     };
 }
-const KERNELS: [(&str, &[u8]); 40] = built_in![
+const KERNELS: [(&str, &[u8]); 43] = built_in![
     "sky",
     "sky_sun",
     "hand",
@@ -531,6 +531,9 @@ const KERNELS: [(&str, &[u8]); 40] = built_in![
     "sight_apply",
     "dof_tiles",
     "dof",
+    "ghosts",
+    "acuity_rows",
+    "acuity",
 ];
 
 /// The code built in for the kernel NAME, which is one of `KERNELS`.
@@ -1862,6 +1865,7 @@ impl Renderer {
                     options: &self.options,
                     camera,
                     size: picture_size,
+                    traced,
                     pupil: self.eye.pupil(),
                     exposure,
                     held: self.held,

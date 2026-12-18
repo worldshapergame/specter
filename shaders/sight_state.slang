@@ -44,5 +44,9 @@ void main(uint3 id : SV_DispatchThreadID)
     if (below == TRIES / 2)
         o->state[1] = near;
     if (i == 0)
+    {
         o->state[0] = sum / TRIES;
+        // (nothing spread yet: glare_in says if there is)
+        o->state[2] = 0;
+    }
 }

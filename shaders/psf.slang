@@ -24,7 +24,7 @@ float3 inSquare(float2 middle, float wide, uint steps, bool far)
         float r = length(p);
         float share = far ? 1 - nearShare(r) : nearShare(r);
         if (share > 0)
-            sum += share * spreadAt(r * o->cellAngle, atan2(p.y, p.x));
+            sum += share * spreadAt(r * o->cellAngle, atan2(p.y, p.x), wide * o->cellAngle);
     }
     float side = step * o->cellAngle;
     return sum * side * side;

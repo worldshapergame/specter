@@ -48,6 +48,13 @@ pub struct Options {
     pub blur: bool,
     /// Whether light is spread as the eye or the lens spreads it (glare, bloom); off: the game's glare is drawn.
     pub glare: bool,
+    /// Whether the eye's lens rings bright lights with its halo, and breaks their glare into needles (its corona).
+    pub halo: bool,
+    pub corona: bool,
+    /// Whether the eye sees less detail in the dark.
+    pub night: bool,
+    /// Whether the lens draws ghosts of bright lights.
+    pub ghosts: bool,
     /// The eye's age in years, and how dark its iris is (as `sight::cie_spread` has it).
     pub eye_age: f32,
     pub pigment: f32,
@@ -97,6 +104,10 @@ impl Default for Options {
             viewer: Viewer::Eye,
             blur: true,
             glare: true,
+            halo: true,
+            corona: true,
+            night: true,
+            ghosts: true,
             eye_age: 25.0,
             pigment: 0.5,
             sensor: 0,
@@ -184,6 +195,10 @@ impl Options {
             },
             blur: find("SPECTER_BLUR").map_or(usual.blur, |blur| blur != "off"),
             glare: find("SPECTER_GLARE").map_or(usual.glare, |glare| glare != "off"),
+            halo: find("SPECTER_HALO").map_or(usual.halo, |halo| halo != "off"),
+            corona: find("SPECTER_CORONA").map_or(usual.corona, |corona| corona != "off"),
+            night: find("SPECTER_NIGHT_SIGHT").map_or(usual.night, |night| night != "off"),
+            ghosts: find("SPECTER_GHOSTS").map_or(usual.ghosts, |ghosts| ghosts != "off"),
             eye_age: number("SPECTER_EYE_AGE").unwrap_or(usual.eye_age),
             pigment: find("SPECTER_EYE_COLOUR")
                 .and_then(|colour| {

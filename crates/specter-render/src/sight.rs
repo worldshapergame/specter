@@ -13,7 +13,7 @@ use specter_core::scene::Camera;
 use specter_core::sight::{self, Focus, Spread};
 
 /// The shaders, in the order `Sight::new` takes their kernels.
-pub const SHADERS: [&str; 11] = [
+pub const SHADERS: [&str; 14] = [
     "sight_state",
     "psf",
     "psf_rows",
@@ -25,6 +25,9 @@ pub const SHADERS: [&str; 11] = [
     "sight_apply",
     "dof_tiles",
     "dof",
+    "ghosts",
+    "acuity_rows",
+    "acuity",
 ];
 
 /// As in shaders/sight.slang.
@@ -34,14 +37,24 @@ const REMAKE: u32 = 4;
 const FOCUS: u32 = 8;
 const GRAIN: u32 = 16;
 const SUN: u32 = 32;
+const CORONA: u32 = 64;
+const NIGHT: u32 = 128;
+const GHOSTS: u32 = 256;
 const NEAR: [u32; 2] = [1024, 512];
 const FAR: [u32; 2] = [512, 512];
 /// Pixels a point is blurred over at most (radius): `dof` looks two 16 pixel squares around each.
 const REACH: f32 = 32.0;
 /// Near texels around a point that the near grid spreads its light to, with what it needs on each side.
 const NEAR_ROOM: u32 = 128;
+/// The light that a lens's ghosts take theirs from, a far texel to each of its texels at its finest: as in
+/// shaders/sight.slang.
+const GHOST_LIGHT: [u32; 2] = [256, 128];
+/// Its levels, each averaged over squares twice as wide as the one before.
+const GHOST_LEVELS: u32 = 4;
+/// Less blur than this (pixels) is not worth a pass.
+const LEAST_BLUR: f64 = 0.25;
 
-/// Before `table` and `inner`, `Optics` in shaders/scene.slang.
+/// Before `table`, `inner`, `sunDisc` and `ghosts`, `Optics` in shaders/scene.slang.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
 pub struct Optics {
@@ -53,6 +66,9 @@ pub struct Optics {
     blurred: u64,
     before: u64,
     tiles: u64,
+    ghost_light: u64,
+    ghost_image: u64,
+    over: u64,
     flags: u32,
     cell: u32,
     near_used: [u32; 2],
@@ -71,6 +87,11 @@ pub struct Optics {
     reach: f32,
     away_pupil: f32,
     seed: u32,
+    pupil: f32,
+    acuity: f32,
+    adapted: f32,
+    ghost_count: u32,
+    unused: [u32; 2],
     own: [f32; 4],
     electrons: [f32; 4],
     read_noise: [f32; 4],
@@ -78,7 +99,8 @@ pub struct Optics {
 }
 
 /// How many bytes `Optics` takes in all, with its tables.
-pub const SIZE: usize = size_of::<Optics>() + 16 * (sight::RADII + 16);
+pub const SIZE: usize =
+    size_of::<Optics>() + 16 * (sight::RADII + 16 + sight::SUN_STEPS + 2 * sight::GHOSTS);
 
 /// What a spread was made for: made anew where any of it changes by more than a hundredth.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,6 +113,10 @@ struct For {
     pigment: f32,
     sensor: usize,
     blades: u32,
+    halo: bool,
+    ghosts: bool,
+    /// The sun's radius, an angle.
+    sun: f64,
 }
 
 impl For {
@@ -99,17 +125,22 @@ impl For {
         self.viewer == other.viewer
             && close(self.opening, other.opening)
             && close(self.cell, other.cell)
-            && (self.age, self.pigment, self.sensor, self.blades)
-                == (other.age, other.pigment, other.sensor, other.blades)
+            && close(self.sun.max(1e-9), other.sun.max(1e-9))
+            && (self.age, self.pigment, self.sensor, self.blades, self.halo, self.ghosts)
+                == (other.age, other.pigment, other.sensor, other.blades, other.halo, other.ghosts)
     }
 }
+
+/// A spread, and that of the sun's disc (`Spread::over_disc`).
+type Made = (Spread, Vec<[f32; 4]>);
 
 /// What the frame tells the optics.
 pub struct Seen<'a> {
     pub options: &'a Options,
     pub camera: &'a Camera,
-    /// Of the picture the optics work on.
+    /// Of the picture the optics work on, and of the traced one.
     pub size: [u32; 2],
+    pub traced: [u32; 2],
     /// The pupil's width, in meters.
     pub pupil: f32,
     pub exposure: f32,
@@ -133,20 +164,31 @@ pub struct Sight {
     apply: Kernel,
     dof_tiles: Kernel,
     dof: Kernel,
+    ghosts: Kernel,
+    acuity_rows: Kernel,
+    acuity: Kernel,
     near: Buffer,
     far: Buffer,
     near_kernel: Buffer,
     far_kernel: Buffer,
     numbers: Buffer,
-    /// For a camera, as large as the picture: what it was before the lens (`Optics::before`), what the lens blurred of
-    /// it, and how far in each square of it (`blurred` and `tiles`); and how large.
+    /// The light a lens's ghosts are of, at its levels, and what they draw, a far texel to each texel.
+    ghost_light: Buffer,
+    ghost_image: Buffer,
+    /// The light beyond what the traced picture holds, and how large that is.
+    over: Option<(Buffer, [u32; 2])>,
+    /// For a camera, or an eye that sees less in the dark, as large as the picture: what it was before the lens
+    /// (`Optics::before`, or what the eye smears), what the lens blurred of it, and how far in each square of it
+    /// (`blurred` and `tiles`); and how large.
     sized: Option<([Buffer; 3], [u32; 2])>,
     made: Option<For>,
     /// Frames since the spread was made.
     since: u32,
-    spread: Option<Spread>,
+    spread: Option<Made>,
     /// A spread being made on another thread, so that the render thread never waits for it, and what it is for.
-    making: Option<(For, std::sync::mpsc::Receiver<Spread>)>,
+    making: Option<(For, std::sync::mpsc::Receiver<Made>)>,
+    /// The lens's ghosts, as `Optics::ghosts` has them, for the f-number they are of.
+    ghost_table: Option<(f64, Vec<[f32; 4]>)>,
     pub focus: Focus,
     /// 1 over how far what is in the middle of the picture is, in meters, as last seen.
     pub middle: f32,
@@ -160,7 +202,7 @@ pub const MIDDLE: u64 = 4;
 
 impl Sight {
     /// With the kernels made from `SHADERS`, in that order.
-    pub fn new(gpu: &Gpu, kernels: [Kernel; 11]) -> Result<Self> {
+    pub fn new(gpu: &Gpu, kernels: [Kernel; 14]) -> Result<Self> {
         let [
             state,
             psf,
@@ -173,6 +215,9 @@ impl Sight {
             apply,
             dof_tiles,
             dof,
+            ghosts,
+            acuity_rows,
+            acuity,
         ] = kernels;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_DST
@@ -184,6 +229,13 @@ impl Sight {
         let near_kernel = gpu.buffer("near spread", grid(NEAR), usage, MemoryLocation::GpuOnly)?;
         let far_kernel = gpu.buffer("far spread", grid(FAR), usage, MemoryLocation::GpuOnly)?;
         let numbers = gpu.buffer("optics state", 16, usage, MemoryLocation::GpuOnly)?;
+        let [wide, high] = GHOST_LIGHT;
+        let levels: u64 =
+            (0..GHOST_LEVELS).map(|level| u64::from((wide >> level) * (high >> level))).sum();
+        let ghost_light =
+            gpu.buffer("ghosts' light", 16 * levels, usage, MemoryLocation::GpuOnly)?;
+        let ghost_image =
+            gpu.buffer("ghosts", 16 * u64::from(wide * high), usage, MemoryLocation::GpuOnly)?;
         Ok(Sight {
             state,
             psf,
@@ -196,16 +248,23 @@ impl Sight {
             apply,
             dof_tiles,
             dof,
+            ghosts,
+            acuity_rows,
+            acuity,
             near,
             far,
             near_kernel,
             far_kernel,
             numbers,
+            ghost_light,
+            ghost_image,
+            over: None,
             sized: None,
             made: None,
             since: 0,
             spread: None,
             making: None,
+            ghost_table: None,
             focus: Focus::default(),
             middle: 0.0,
             optics: Optics::default(),
@@ -218,7 +277,7 @@ impl Sight {
     pub fn numbers(&mut self, gpu: &Gpu, seen: &Seen, held: &mut Held) -> Result<Option<Vec<u8>>> {
         let options = seen.options;
         let camera = options.viewer == Viewer::Camera;
-        if !camera && !options.glare {
+        if !camera && !options.glare && !options.night {
             self.off();
             return Ok(None);
         }
@@ -236,6 +295,7 @@ impl Sight {
             pixels,
             f_number: sight::WIDEST,
             blades: options.blades,
+            ghosts: options.ghosts,
         };
         // Where the camera is focused, in 1 over meters
         let focus = match options.focus {
@@ -256,6 +316,9 @@ impl Sight {
             pigment: options.pigment,
             sensor: options.sensor,
             blades: options.blades,
+            halo: !camera && options.halo,
+            ghosts: camera && options.ghosts,
+            sun: f64::from(seen.sun_radius),
         };
         self.since += 1;
         let mut remake = false;
@@ -282,11 +345,17 @@ impl Sight {
             let pigment = f64::from(options.pigment);
             let age = f64::from(options.eye_age);
             let make = move || {
-                if camera {
+                let spread = if camera {
                     Spread::camera(&lens, tangent, focused, cell_angle)
                 } else {
-                    Spread::eye(&sight::Eye { pupil: wanted.opening, age, pigment }, cell_angle)
-                }
+                    let halo = wanted.halo;
+                    Spread::eye(
+                        &sight::Eye { pupil: wanted.opening, age, pigment, halo },
+                        cell_angle,
+                    )
+                };
+                let disc = spread.over_disc(wanted.sun.max(1e-6));
+                (spread, disc)
             };
             // The first spread, or one for another viewer, is made at once; one that follows a pupil or a lens is made
             // aside (about 1.6 ms) and used from the frame after it is done
@@ -304,9 +373,13 @@ impl Sight {
                 }
             }
         }
-        let Some(spread) = &self.spread else { return Ok(None) };
+        let Some((spread, disc)) = &self.spread else { return Ok(None) };
+        // An eye adapted to little light sees less finely: the rods see in the dark, and they are pooled
+        let adapted = f64::from(specter_core::eye::adapting(seen.exposure));
+        let acuity = sight::night_blur(adapted) / pixel;
+        let night = !camera && options.night && acuity > LEAST_BLUR;
         let small = |[wide, high]: [u32; 2]| wide < width || high < height;
-        if camera && self.sized.as_ref().is_none_or(|(_, size)| small(*size)) {
+        if (camera || night) && self.sized.as_ref().is_none_or(|(_, size)| small(*size)) {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let bytes = 16 * u64::from(width * height);
             // (and the picture averaged over 2, 4 and 8 pixels: `dofLevel` in shaders/sight.slang)
@@ -319,6 +392,19 @@ impl Sight {
             ];
             if let Some((old, _)) = self.sized.replace((made, seen.size)) {
                 held.buffers.extend(old);
+            }
+        }
+        let [traced_wide, traced_high] = seen.traced;
+        if self
+            .over
+            .as_ref()
+            .is_none_or(|(_, [wide, high])| *wide < traced_wide || *high < traced_high)
+        {
+            let bytes = 16 * u64::from(traced_wide * traced_high);
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let over = gpu.buffer("light beyond held", bytes, usage, MemoryLocation::GpuOnly)?;
+            if let Some((old, _)) = self.over.replace((over, seen.traced)) {
+                held.buffers.push(old);
             }
         }
         let sized =
@@ -349,6 +435,9 @@ impl Sight {
             (FOCUS, camera && options.dof),
             (GRAIN, camera && options.grain),
             (SUN, options.glare && seen.sun),
+            (CORONA, !camera && options.glare && options.corona),
+            (NIGHT, night),
+            (GHOSTS, camera && options.ghosts),
         ]
         .into_iter()
         .filter(|&(_, on)| on)
@@ -363,6 +452,9 @@ impl Sight {
             blurred: sized(1),
             before: sized(0),
             tiles: sized(2),
+            ghost_light: self.ghost_light.address,
+            ghost_image: self.ghost_image.address,
+            over: self.over.as_ref().map_or(0, |(over, _)| over.address),
             flags,
             cell,
             near_used,
@@ -381,6 +473,11 @@ impl Sight {
             reach: REACH,
             away_pupil: (1.0 / sight::EXIT_PUPIL) as f32,
             seed: seen.number,
+            pupil: seen.pupil,
+            acuity: acuity as f32,
+            adapted: adapted as f32,
+            ghost_count: if flags & GHOSTS != 0 { sight::GHOSTS as u32 } else { 0 },
+            unused: [0; 2],
             own: [own[0], own[1], own[2], 0.0],
             electrons: [0, 1, 2, 0].map(|channel| (grain.electrons[channel] / held_by) as f32),
             read_noise: [0, 1, 2, 0].map(|channel| grain.read[channel] as f32),
@@ -392,6 +489,22 @@ impl Sight {
         let mut inner = spread.inner.clone();
         inner.resize(16, [0.0; 4]);
         bytes.extend_from_slice(bytemuck::cast_slice(&inner));
+        bytes.extend_from_slice(bytemuck::cast_slice(disc));
+        if self.ghost_table.as_ref().is_none_or(|(f_number, _)| *f_number != lens.f_number) {
+            let table = sight::ghosts(lens.f_number)
+                .iter()
+                .take(sight::GHOSTS)
+                .flat_map(|ghost| {
+                    let [r, g, b] = ghost.light.map(|light| light as f32);
+                    [[ghost.scale as f32, ghost.radius as f32, 0.0, 0.0], [r, g, b, 0.0]]
+                })
+                .collect();
+            self.ghost_table = Some((lens.f_number, table));
+        }
+        let mut ghosts =
+            self.ghost_table.as_ref().map_or_else(Vec::new, |(_, table)| table.clone());
+        ghosts.resize(2 * sight::GHOSTS, [0.0; 4]);
+        bytes.extend_from_slice(bytemuck::cast_slice(&ghosts));
         Ok(Some(bytes))
     }
 
@@ -410,7 +523,7 @@ impl Sight {
         mut part: impl FnMut(&'static str),
     ) {
         let flags = self.flags;
-        if flags & (GLARE | CAMERA) == 0 {
+        if flags & (GLARE | CAMERA | NIGHT) == 0 {
             return;
         }
         let o = &self.optics;
@@ -433,15 +546,25 @@ impl Sight {
                 go(&self.dof, size.map(|size| size.div_ceil(8)));
                 part("depth of field");
             }
-            go(&self.glare_in, o.far_used.map(|used| used.div_ceil(8)));
-            if flags & GLARE != 0 {
-                let rows = o.near_used[1] + o.far_used[1];
-                go(&self.fft_rows, [rows, 1]);
-                go(&self.fft_columns, [NEAR[0] / 2 + 1 + FAR[0] / 2 + 1, 1]);
-                go(&self.fft_back, [rows, 1]);
+            if flags & (GLARE | CAMERA) != 0 {
+                go(&self.glare_in, o.far_used.map(|used| used.div_ceil(8)));
+                if flags & GLARE != 0 {
+                    let rows = o.near_used[1] + o.far_used[1];
+                    go(&self.fft_rows, [rows, 1]);
+                    go(&self.fft_columns, [NEAR[0] / 2 + 1 + FAR[0] / 2 + 1, 1]);
+                    go(&self.fft_back, [rows, 1]);
+                }
+                if flags & GHOSTS != 0 {
+                    go(&self.ghosts, o.far_used.map(|used| used.div_ceil(8)));
+                }
+                go(&self.apply, size.map(|size| size.div_ceil(8)));
+                part("optics");
             }
-            go(&self.apply, size.map(|size| size.div_ceil(8)));
-            part("optics");
+            if flags & NIGHT != 0 {
+                go(&self.acuity_rows, size.map(|size| size.div_ceil(8)));
+                go(&self.acuity, size.map(|size| size.div_ceil(8)));
+                part("night sight");
+            }
         }
     }
 
@@ -464,11 +587,14 @@ impl Sight {
             "sight_apply" => &mut self.apply.pipeline,
             "dof_tiles" => &mut self.dof_tiles.pipeline,
             "dof" => &mut self.dof.pipeline,
+            "ghosts" => &mut self.ghosts.pipeline,
+            "acuity_rows" => &mut self.acuity_rows.pipeline,
+            "acuity" => &mut self.acuity.pipeline,
             _ => return None,
         })
     }
 
-    pub fn pipelines(&self) -> [vk::Pipeline; 11] {
+    pub fn pipelines(&self) -> [vk::Pipeline; 14] {
         [
             &self.state,
             &self.psf,
@@ -481,6 +607,9 @@ impl Sight {
             &self.apply,
             &self.dof_tiles,
             &self.dof,
+            &self.ghosts,
+            &self.acuity_rows,
+            &self.acuity,
         ]
         .map(|kernel| kernel.pipeline)
     }
@@ -492,10 +621,13 @@ impl Sight {
             &mut self.near_kernel,
             &mut self.far_kernel,
             &mut self.numbers,
+            &mut self.ghost_light,
+            &mut self.ghost_image,
         ]
         .map(std::mem::take)
         .into();
         all.extend(self.sized.take().into_iter().flat_map(|(buffers, _)| buffers));
+        all.extend(self.over.take().map(|(over, _)| over));
         all
     }
 }

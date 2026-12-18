@@ -50,21 +50,64 @@ float3 sunGlare(uint2 pixel)
     float angle = 2 * asin(clamp(length(way - frame->sunTowards) / 2, 0, 1));
     float2 apart = (float2(pixel) + 0.5) / float2(pictureSize()) * 2 - 1 - onPicture(frame->sunTowards);
     float towards = atan2(apart.y, apart.x);
-    float3 spread = 0;
-    float radius = frame->sunRadius;
-    if (angle < 4 * radius)
+    // Near the sun its disc is not a point: its spread is as sight.rs averaged it over the disc, going over into a
+    // point's out where the two are the same
+    float4 v = spreadTable(angle);
+    float place = angle / max(frame->sunRadius, 1e-6) / SUN_REACH * (SUN_STEPS - 1);
+    if (place < SUN_STEPS - 1)
     {
-        // Near the sun its disc is not a point: from 7 places evenly over it
-        for (uint i = 0; i < 7; i++)
-        {
-            float2 on = radius * sqrt((i + 0.5) / 7) * float2(cos(2.399963 * i), sin(2.399963 * i));
-            spread += spreadAt(length(float2(angle, 0) - on), towards);
-        }
-        spread /= 7;
+        uint low = uint(place);
+        float4 disc = lerp(o->sunDisc[low], o->sunDisc[low + 1], place - low);
+        v = lerp(disc, v, smoothstep(0.75 * (SUN_STEPS - 1), SUN_STEPS - 1, place));
     }
-    else
-        spread = spreadAt(angle, towards);
+    float3 spread = shaped(v, angle, towards, o->cellAngle / o->cell);
     return wide(frame->sun.color()) * frame->held * seen * spread;
+}
+
+// Between the texels of the ghosts that the lens draws of the picture.
+float3 ghostImageAt(float2 pixel)
+{
+    Optics* o = optics();
+    float2 c = clamp(pixel / (4 * o->cell) - 0.5, 0, float2(o->farUsed) - 1);
+    uint2 low = uint2(c);
+    uint2 next = min(low + 1, o->farUsed - 1);
+    float2 f = c - float2(low);
+    float4* at = o->ghostImage;
+    float3 top = lerp(at[low.y * GHOST_WIDE + low.x].rgb, at[low.y * GHOST_WIDE + next.x].rgb, f.x);
+    float3 bottom = lerp(at[next.y * GHOST_WIDE + low.x].rgb, at[next.y * GHOST_WIDE + next.x].rgb, f.x);
+    return lerp(top, bottom, f.y);
+}
+
+// The ghosts the lens draws here: of the picture's light (`ghosts`), and of the sun's, sharp, as bright as it is: each
+// an image of the iris, as much of the sun's light as it holds spread evenly over it.
+float3 ghostsAt(uint2 pixel)
+{
+    Optics* o = optics();
+    float3 c = ghostImageAt(float2(pixel) + 0.5);
+    float seen = o->state[0];
+    float3 forward = frame->eye.forward;
+    if ((o->flags & OPTICS_SUN) == 0 || seen <= 0 || dot(frame->sunTowards, forward) <= 0)
+        return c;
+    float2 tangent = float2(length(frame->eye.right), length(frame->eye.up));
+    float2 here = ((float2(pixel) + 0.5) / float2(pictureSize()) * 2 - 1) * tangent;
+    float2 sun = onPicture(frame->sunTowards) * tangent;
+    // As much of it comes into the lens as its front opening lets through from there
+    float into = overlap(o->iris, o->front, length(sun) * o->frontApart);
+    if (into <= 0)
+        return c;
+    float3 light = wide(frame->sun.color()) * frame->held * seen * into;
+    float pixelWide = 2 * tangent.x / pictureSize().x;
+    for (uint g = 0; g < o->ghostCount; g++)
+    {
+        float4 where = o->ghosts[2 * g];
+        float r = where.y;
+        float apart = length(here - where.x * sun);
+        // (its edge as soft as the sun's disc is wide, drawn so much larger or smaller)
+        float edge = abs(where.x) * frame->sunRadius + 0.5 * pixelWide;
+        float inside = 1 - smoothstep(r - edge, r + edge, apart);
+        c += light * o->ghosts[2 * g + 1].rgb * inside / (PI * r * r);
+    }
+    return c;
 }
 
 // Of the picture as it was, each colour where the lens draws it.
@@ -151,7 +194,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(pixel >= pictureSize()))
         return;
     bool camera = (o->flags & OPTICS_CAMERA) != 0;
-    float3 c = camera ? drawnBy(pixel) : pictureAt(pixel);
+    float3 c = camera ? drawnBy(pixel) : pictureAt(pixel) + overAt(pixel);
     if ((o->flags & OPTICS_GLARE) != 0)
     {
         float s = o->cell;
@@ -163,6 +206,8 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     if (camera)
     {
+        if ((o->flags & OPTICS_GHOSTS) != 0)
+            c += ghostsAt(pixel);
         c *= vignetting(pixel);
         if ((o->flags & OPTICS_GRAIN) != 0)
             c = grainOf(c, pixel);

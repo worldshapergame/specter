@@ -358,10 +358,14 @@ struct Optics
     float2* far;        // and FAR_WIDE by FAR_HIGH
     float4* nearKernel; // what the spread is on each, as waves: (red + green) / 2, (red - green) / 2, blue
     float4* farKernel;
-    float* state;       // how much of the sun is seen; how near the middle of the picture is (1 over meters)
+    float* state;       // how much of the sun is seen; how near the middle of the picture is (1 over meters); whether
+                        // anything is spread (1) or not (0)
     float4* blurred;    // depth of field: the picture as the lens draws it, near and far things blurred
     float4* before;     // the picture as it was before the camera's lens: for what reads beside each pixel
     float4* tiles;      // depth of field: the most any pixel in each 16 by 16 square is spread (.x)
+    float4* ghostLight; // the light a lens's ghosts are of, a far texel each at its finest, at GHOST_LEVELS levels
+    float4* ghostImage; // and what they draw of it, a far texel each
+    float4* over;       // light beyond what each pixel of the traced picture holds (as large as it): `showFound`
     uint flags;         // OPTICS_*
     uint cell;          // pixels a near texel is wide; a far one is 4 times as wide
     uint2 nearUsed;     // texels of each grid that the picture covers
@@ -380,12 +384,21 @@ struct Optics
     float reach;        // the most pixels a point is blurred over (radius)
     float awayPupil;    // the tangent of where a pixel is, over that of the light that reaches the sensor there
     uint seed;
+    float pupil;        // the eye's pupil, in meters
+    float acuity;       // pixels the eye, adapted to the dark, smears what it sees (a standard deviation): 0 none
+    float adapted;      // the light it is adapted to, cd/m²
+    uint ghostCount;    // of `ghosts`
+    uint2 unused;
     float4 own;         // the share of light that stays in a pixel's own near texel
     float4 electrons;   // sensor: electrons for each unit of light the picture holds, of each channel
     float4 readNoise;   // and the variance that reading adds, in electrons squared
     float4 leftColour;  // how much larger each channel is drawn than green, as a share
-    float4 table[704];  // light per steradian at angles FIRST times 2 to the power of each over 32; .a: share an iris spreads
+    float4 table[704];  // light per steradian at angles FIRST times 2 to the power of each over 32; .a: share an iris spreads,
+                        // or the eye's lens breaks into needles
     float4 inner[16];   // share of light in the near texels next to a point's (sight.rs: inner_index)
+    float4 sunDisc[128]; // the spread of the sun's disc, out to SUN_REACH of its radii (sight.rs: over_disc)
+    float4 ghosts[32];  // two each: where its middle is as a share of where the light is, and its radius (a tangent);
+                        // the share of the light it holds
 };
 
 struct Caustics
@@ -724,6 +737,21 @@ float3 exposed(Bands bands)
 {
     float3 c = bands.color();
     return heldOf(wide(clamp(select(isnan(c), 0, c), -1e30, 1e30)) * frame->held);
+}
+
+// The brightest light there is, in candela per square metre: the sun's disc is 1.6e9.
+static const float MOST_FOUND = 4e9;
+
+// Light as it goes into the traced picture where the eye's path found it: what a pixel can not hold of it (the sun in a
+// mirror or in calm water is far brighter) is kept aside for the optics to spread, as bright as it is.
+void showFound(uint2 pixel, Bands bands)
+{
+    float3 c = bands.color();
+    c = min(wide(clamp(select(isnan(c), 0, c), 0, 1e30)), MOST_FOUND) * frame->held;
+    float3 held = heldOf(c);
+    light[pixel] = float4(held, 1);
+    if (frame->optics != nullptr)
+        frame->optics->over[pixel.y * frame->size.x + pixel.x] = float4(max(c - held, 0), 0);
 }
 
 // Light added to what a pixel holds already: the sum, too, no more than it can hold.

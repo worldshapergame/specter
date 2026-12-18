@@ -8,6 +8,8 @@ import sight;
 [numthreads(256, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
+    if (nothingSpread())
+        return;
     Optics* o = optics();
     bool near = group.x <= NEAR_WIDE / 2;
     uint wide = near ? NEAR_WIDE : FAR_WIDE, high = near ? NEAR_HIGH : FAR_HIGH;
