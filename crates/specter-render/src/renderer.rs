@@ -212,6 +212,20 @@ pub struct Target {
     pub height: u32,
 }
 
+/// Where a finished picture is also left for the presenter's late warp and the frames it makes between (specter-
+/// present's `Keep`): the picture and its motion, both in the general layout; the frame's last command writes `tag`,
+/// four bytes, at the start of `tags`.
+#[derive(Clone, Copy)]
+pub struct Keep {
+    pub picture: vk::Image,
+    pub motion: vk::Image,
+    pub tags: vk::Buffer,
+    pub tag: u32,
+}
+
+/// Gives a [`Keep`] for a picture of the shown size and of the traced one, if there is one.
+pub type Keeper<'a> = &'a mut dyn FnMut([u32; 2], [u32; 2]) -> Option<Keep>;
+
 /// One picture to draw.
 #[derive(Clone, Copy)]
 pub struct Shot {
@@ -951,13 +965,14 @@ impl Renderer {
         })
     }
 
-    /// Records one picture of the scene and everything the game drew, and its copy to `target` if there is one. What comes
-    /// back has to be handed to the card, and in the order it was recorded.
+    /// Records one picture of the scene and everything the game drew, and its copy to `target` if there is one, and
+    /// to what `keep` gives. What comes back has to be handed to the card, and in the order it was recorded.
     pub fn record(
         &mut self,
         shot: &Shot,
         game: Game,
         target: Option<Target>,
+        keep: Option<Keeper>,
     ) -> Result<vk::CommandBuffer> {
         let number = self.frame.wrapping_add(1).max(1);
         let at = number as usize % SLOTS;
@@ -1424,6 +1439,35 @@ impl Renderer {
                 copy_over(device, commands, (picture.raw, shown[0], shown[1]), target);
                 gpu::full_barrier(device, commands);
             }
+            // The picture without what the game draws over it, and how things moved, for the presenter
+            if let Some(keep) = keep.and_then(|keep| keep(shown, traced)) {
+                let general = vk::ImageLayout::GENERAL;
+                let whole = |[width, height]: [u32; 2]| {
+                    [vk::ImageCopy::default()
+                        .src_subresource(LAYERS)
+                        .dst_subresource(LAYERS)
+                        .extent(vk::Extent3D { width, height, depth: 1 })]
+                };
+                let motion = images.images[5].raw;
+                device.cmd_copy_image(
+                    commands,
+                    picture.raw,
+                    general,
+                    keep.picture,
+                    general,
+                    &whole(shown),
+                );
+                device.cmd_copy_image(
+                    commands,
+                    motion,
+                    general,
+                    keep.motion,
+                    general,
+                    &whole(traced),
+                );
+                gpu::full_barrier(device, commands);
+                device.cmd_fill_buffer(commands, keep.tags, 0, 4, keep.tag);
+            }
             slot.clock.part(gpu, commands, "finish");
             device.cmd_fill_buffer(commands, self.finished.raw, 0, 4, number);
             let seen = [vk::MemoryBarrier2::default()
@@ -1445,7 +1489,7 @@ impl Renderer {
     /// Draws one picture and brings it back: rows from the top, four bytes to a pixel. For tests; a game's frame never
     /// waits for the card like this.
     pub fn still(&mut self, shot: &Shot, game: Game) -> Result<Vec<u8>> {
-        let commands = [self.record(shot, game, None)?];
+        let commands = [self.record(shot, game, None, None)?];
         let work = vk::SubmitInfo::default().command_buffers(&commands);
         self.store.gpu.submit(&work, vk::Fence::null())?;
         self.wait(self.frame)?;

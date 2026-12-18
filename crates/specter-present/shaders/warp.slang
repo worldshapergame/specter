@@ -1,0 +1,135 @@
+// The late warp, and the frames Specter makes between the game's own (src/warp.rs).
+//
+// One shown pixel at a time: where the picture's camera saw what the shown camera sees now. Turning is exact for any
+// depth, so the camera is turned to the newest mouse input with no holes but at the screen's edges. What is drawn over
+// the scene (the game's panels: where the frame differs from Specter's own picture) stays where it is, and so do
+// things that move with the camera (a held weapon: they did not move on screen while the camera turned). Between the
+// game's frames, everything else is carried on along its own motion, found by a few fixed-point steps.
+
+// A camera: right and up as long as the tangents of half the picture, as shaders/scene.slang's Eye has them.
+struct Look
+{
+    float4 forward;
+    float4 right;
+    float4 up;
+};
+
+struct Warp
+{
+    Look made;   // the camera of the game's frame
+    Look before; // of the frame before it
+    Look shown;  // where the shown frame looks
+    float4 sizes;  // of the image written, and of the game's frame
+    float4 sizes2; // of Specter's picture, and of its traced images (the motion)
+    float along;   // how far on, in frames of the game's, things are carried along their motion
+    uint flags;
+    uint pad0;
+    uint pad1;
+};
+
+static const uint SWAP = 1;     // the screen's bytes are blue, green, red
+static const uint ENCODE = 2;   // the screen's are in sRGB, read here as light
+static const uint MOTION = 4;   // the frame before is known: things that move with the camera can be told
+static const uint SCENE = 8;    // Specter's picture is there: panels can be told
+static const uint MOUSE = 16;   // the shown camera is turned by the mouse: the camera's own turning is not carried on
+
+[[vk::binding(0)]] Texture2D<float4> frame;
+[[vk::binding(1)]] Texture2D<float4> scene;
+[[vk::binding(2)]] Texture2D<float2> motion;
+[[vk::binding(3)]] RWTexture2D<float4> shownImage;
+[[vk::binding(4)]] SamplerState smooth;
+[[vk::binding(5)]] StructuredBuffer<Warp> warps;
+
+// The way through a point of a picture (0 to 1 across, from the upper left).
+float3 way(Look look, float2 at)
+{
+    float2 middle = at * 2 - 1;
+    return look.forward.xyz + middle.x * look.right.xyz - middle.y * look.up.xyz;
+}
+
+// Where along a way a camera sees, as `way` has it.
+float2 seen(Look look, float3 way)
+{
+    float away = max(dot(way, look.forward.xyz), 1e-4);
+    float2 at = float2(dot(way, look.right.xyz) / dot(look.right.xyz, look.right.xyz),
+                       -dot(way, look.up.xyz) / dot(look.up.xyz, look.up.xyz)) / away;
+    return clamp(at, -16, 16) * 0.5 + 0.5;
+}
+
+// How far what is at `at` in the game's frame came since the frame before, by the camera's turning alone (0 to 1).
+float2 turning(Warp warp, float2 at)
+{
+    return seen(warp.before, way(warp.made, at)) - at;
+}
+
+// The motion of what is at `at`: where it was in the frame before, less where it is (0 to 1).
+float2 moved(Warp warp, float2 at)
+{
+    float2 traced = warp.sizes2.zw;
+    int2 pixel = clamp(int2(at * traced), 0, int2(traced) - 1);
+    return motion.Load(int3(pixel, 0)) / traced;
+}
+
+// Whether what is at `at` moves with the camera: it stayed on screen while the camera turned.
+bool held(Warp warp, float2 at)
+{
+    if ((warp.flags & MOTION) == 0)
+        return false;
+    float2 traced = warp.sizes2.zw;
+    float turned = length(turning(warp, at) * traced);
+    return turned > 2 && length(moved(warp, at) * traced) < 0.25 * turned;
+}
+
+bool differs(float3 a, float3 b)
+{
+    float3 apart = abs(a - b);
+    return max(apart.x, max(apart.y, apart.z)) > 3.5 / 255;
+}
+
+float encode(float light)
+{
+    return light <= 0.0031308 ? light * 12.92 : 1.055 * pow(light, 1 / 2.4) - 0.055;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void main(uint3 id: SV_DispatchThreadID)
+{
+    Warp warp = warps[0];
+    float2 size = warp.sizes.xy;
+    if (any(float2(id.xy) >= size))
+        return;
+    float2 at = (float2(id.xy) + 0.5) / size;
+    float2 frameSize = warp.sizes.zw;
+    float4 here = frame.Load(int3(clamp(int2(at * frameSize), 0, int2(frameSize) - 1), 0));
+    float4 color = here;
+    bool scene_known = (warp.flags & SCENE) != 0;
+    float2 pictureSize = warp.sizes2.xy;
+    float3 sceneHere = scene.Load(int3(clamp(int2(at * pictureSize), 0, int2(pictureSize) - 1), 0)).rgb;
+    // Panels drawn over the scene, and what the camera holds, stay where they are
+    bool panel = scene_known && differs(here.rgb, sceneHere);
+    if (!panel && !held(warp, at))
+    {
+        // Where the frame's camera saw what is seen now
+        float2 from = seen(warp.made, way(warp.shown, at));
+        // and, carried on along its own motion (less the camera's turning, which the mouse says better), where it was
+        if (warp.along > 0 && (warp.flags & MOTION) != 0)
+        {
+            float2 start = from;
+            for (int step = 0; step < 3; step++)
+            {
+                float2 own = moved(warp, from);
+                if ((warp.flags & MOUSE) != 0)
+                    own -= turning(warp, from);
+                from = start + warp.along * own;
+            }
+        }
+        // (the scene alone where there is Specter's picture: the panels over it stay out of the turned one)
+        color = scene_known ? float4(scene.SampleLevel(smooth, from, 0).rgb, 1) : frame.SampleLevel(smooth, from, 0);
+    }
+    if ((warp.flags & ENCODE) != 0)
+        color.rgb = float3(encode(color.r), encode(color.g), encode(color.b));
+    if ((warp.flags & SWAP) != 0)
+        color = color.bgra;
+    shownImage[id.xy] = color;
+}

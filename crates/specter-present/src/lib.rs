@@ -7,10 +7,13 @@
 //! `SPECTER_PRESENT=off` leaves presenting to DXVK, as before; the cap still holds then.
 
 mod chain;
+pub mod follow;
 mod latency;
+mod mouse;
 pub mod pace;
 pub mod screen;
 mod timer;
+mod warp;
 
 use ash::vk;
 use specter_core::say;
@@ -208,6 +211,40 @@ pub fn refresh() -> f64 {
     known.rate
 }
 
+/// Images for Specter's renderer to leave a frame's picture and motion in, for the late warp and the frames made
+/// between: both in the general layout. Its last command writes `tag`, four bytes, at the start of `tags`.
+#[derive(Clone, Copy, Debug)]
+pub struct Keep {
+    pub picture: vk::Image,
+    pub motion: vk::Image,
+    pub tags: vk::Buffer,
+    pub tag: u32,
+}
+
+/// Images to keep this frame's picture (`shown` large, R8G8B8A8_UNORM) and motion (`traced` large, R16G16_SFLOAT) in,
+/// for a frame seen by `camera` from input read as `input` says ([`frame_input`]); `None` where the presenter does
+/// not run or has none free in time. Called on the thread that records the frame's commands.
+pub fn keep(
+    shown: [u32; 2],
+    traced: [u32; 2],
+    camera: &specter_core::scene::Camera,
+    input: Option<[f64; 2]>,
+) -> Option<Keep> {
+    chain::keep(shown, traced, *camera, input)
+}
+
+/// The mouse as it was when the game's frame now being made began: hand it to [`keep`] with the frame's camera.
+pub fn frame_input() -> Option<[f64; 2]> {
+    *INPUT.lock().unwrap_or_else(|broken| broken.into_inner())
+}
+
+static INPUT: Mutex<Option<[f64; 2]>> = Mutex::new(None);
+
+/// How many the presenter can make between two of the game's frames now (0: none).
+pub(crate) fn can_make(most: u32) {
+    MOST.store(most, Relaxed);
+}
+
 /// The game's frames, counted at its Present.
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// How many frames are made between two of the game's now, as the presenter makes them.
@@ -303,6 +340,9 @@ pub fn frame_done() {
     }
     chain::marker(next, vk::LatencyMarkerNV::SIMULATION_START);
     chain::marker(next, vk::LatencyMarkerNV::INPUT_SAMPLE);
+    // The mouse as the game reads it for the frame that begins: how the camera follows it is learnt from that
+    let input = (choices.warp && presenting).then(mouse::total).flatten();
+    *INPUT.lock().unwrap_or_else(|broken| broken.into_inner()) = input;
     pacing.began = Some(Instant::now());
 }
 

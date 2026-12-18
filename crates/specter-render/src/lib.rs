@@ -31,7 +31,7 @@ pub use kept::Kept;
 pub use learned::{Answers, Net};
 pub use moving::{BASES, Captured, Drawn, FOLDED, Shape, TEXTURES};
 pub use options::{Light, Options};
-pub use renderer::{Game, Renderer, Shot, Target, View};
+pub use renderer::{Game, Keep, Keeper, Renderer, Shot, Target, View};
 pub use specter_vendor::reconstruction::Model;
 pub use store::{Finish, Shown, Still, Store, Told};
 pub use through::{Behind, Fog, Ramp, Through};

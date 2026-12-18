@@ -1,0 +1,594 @@
+//! The late warp on the presenter's queue: the kernel (shaders/warp.slang), what it reads, and the images Specter's
+//! renderer leaves for it in each frame.
+//!
+//! The renderer runs on DXVK's command thread, which may be a frame ahead of the thread that presents, so which of its
+//! pictures belongs to which present is told on the card: the renderer's last command writes the number of the images
+//! it filled, and the presenter's work beside each present copies that number to the present's own place and clears
+//! it. A frame Specter drew no picture for finds nought there, and is shown as the game made it.
+
+use crate::follow::{Anchor, Fit};
+use ash::vk;
+use specter_core::scene::Camera;
+
+static KERNEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/warp.spv"));
+
+/// How many of the renderer's pictures are kept at once: one being made, one shown, frames made from another.
+pub(crate) const RING: usize = 4;
+/// How many presents' numbers are kept on the card before their places are used again.
+pub(crate) const MARKS: usize = 8;
+
+/// An image of the presenter's, with its memory and a view.
+pub(crate) struct Img {
+    pub image: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub view: vk::ImageView,
+}
+
+impl Img {
+    /// # Safety
+    /// The device is live, and the image no longer in use.
+    pub unsafe fn free(self, device: &ash::Device) {
+        // SAFETY: by the caller's word.
+        unsafe {
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// What a device's memory is, to find a kind for a resource.
+pub(crate) fn memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    wanted: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    (0..memory.memory_type_count).find(|&at| {
+        bits & (1 << at) != 0 && memory.memory_types[at as usize].property_flags.contains(wanted)
+    })
+}
+
+/// Makes a 2D image of the presenter's, shared by `sharing`'s families where there are more than one.
+///
+/// # Safety
+/// The device is live.
+pub(crate) unsafe fn image(
+    device: &ash::Device,
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    sharing: &[u32],
+    (extent, format): (vk::Extent2D, vk::Format),
+    usage: vk::ImageUsageFlags,
+) -> Result<Img, vk::Result> {
+    // SAFETY: by the caller's word; all made is freed again on the way out where something fails.
+    unsafe {
+        let mut info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        info = if sharing.len() > 1 {
+            info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(sharing)
+        } else {
+            info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        };
+        let image = device.create_image(&info, None)?;
+        let needs = device.get_image_memory_requirements(image);
+        let Some(kind) =
+            memory_type(memory, needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        else {
+            device.destroy_image(image, None);
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        };
+        let mut alone = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(needs.size)
+            .memory_type_index(kind)
+            .push_next(&mut alone);
+        let memory = match device.allocate_memory(&allocate, None) {
+            Ok(memory) => memory,
+            Err(error) => {
+                device.destroy_image(image, None);
+                return Err(error);
+            }
+        };
+        let view = device.bind_image_memory(image, memory, 0).and_then(|()| {
+            device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(COLOR),
+                None,
+            )
+        });
+        match view {
+            Ok(view) => Ok(Img { image, memory, view }),
+            Err(error) => {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+                Err(error)
+            }
+        }
+    }
+}
+
+pub(crate) const COLOR: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// A buffer the CPU reads and writes, always in step with the card.
+pub(crate) struct Mapped {
+    pub buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    pub bytes: *mut u8,
+    pub size: u64,
+}
+
+// (the bytes are the card's and the CPU's; who writes when is said by the semaphores and fences around their use)
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    /// # Safety
+    /// The device is live.
+    pub unsafe fn new(
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, vk::Result> {
+        // SAFETY: by the caller's word.
+        unsafe {
+            // (one queue family uses it, and the CPU)
+            let buffer = device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let needs = device.get_buffer_memory_requirements(buffer);
+            let wanted =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let Some(kind) = memory_type(memory, needs.memory_type_bits, wanted) else {
+                device.destroy_buffer(buffer, None);
+                return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+            };
+            let allocate = vk::MemoryAllocateInfo::default()
+                .allocation_size(needs.size)
+                .memory_type_index(kind);
+            let memory = match device.allocate_memory(&allocate, None) {
+                Ok(memory) => memory,
+                Err(error) => {
+                    device.destroy_buffer(buffer, None);
+                    return Err(error);
+                }
+            };
+            let mapped = device.bind_buffer_memory(buffer, memory, 0).and_then(|()| {
+                device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            });
+            match mapped {
+                Ok(bytes) => {
+                    std::ptr::write_bytes(bytes.cast::<u8>(), 0, size as usize);
+                    Ok(Mapped { buffer, memory, bytes: bytes.cast(), size })
+                }
+                Err(error) => {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// The device is live and the card done with the buffer.
+    pub unsafe fn free(&self, device: &ash::Device) {
+        // SAFETY: by the caller's word.
+        unsafe {
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+
+    pub fn read_u32(&self, at: u64) -> u32 {
+        assert!(at + 4 <= self.size);
+        // SAFETY: inside the mapping, and coherent: what the card wrote before a wait is there.
+        unsafe { self.bytes.add(at as usize).cast::<u32>().read_volatile() }
+    }
+}
+
+/// One of the renderer's pictures and what is known of its frame.
+pub(crate) struct Kept {
+    pub picture: Img,
+    pub motion: Img,
+    pub shown: [u32; 2],
+    pub traced: [u32; 2],
+    /// The number the renderer writes once it has filled them; nought until it is handed out.
+    pub number: u32,
+    pub camera: Camera,
+    /// The camera of the picture before, which its motion is counted from.
+    pub before: Option<Camera>,
+    pub anchor: Option<Anchor>,
+    pub fit: Option<Fit>,
+    pub up: Option<[f32; 3]>,
+    /// The value of the presenter's read semaphore once the card is done with what was handed in that reads them.
+    pub read_until: u64,
+}
+
+/// A camera as the kernel has it (shaders/warp.slang's Look).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Look {
+    forward: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+}
+
+impl Look {
+    pub fn of(camera: &Camera) -> Self {
+        let wide = |v: [f32; 3], by: f32| [v[0] * by, v[1] * by, v[2] * by, 0.0];
+        Look {
+            forward: wide(camera.forward, 1.0),
+            right: wide(camera.right, camera.tangent[0]),
+            up: wide(camera.up, camera.tangent[1]),
+        }
+    }
+}
+
+/// What the kernel reads (shaders/warp.slang's Warp).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Params {
+    pub made: Look,
+    pub before: Look,
+    pub shown: Look,
+    pub sizes: [f32; 4],
+    pub sizes2: [f32; 4],
+    pub along: f32,
+    pub flags: u32,
+    pub pad: [u32; 2],
+}
+
+pub(crate) const SWAP: u32 = 1;
+pub(crate) const ENCODE: u32 = 2;
+pub(crate) const MOTION: u32 = 4;
+pub(crate) const SCENE: u32 = 8;
+pub(crate) const MOUSE: u32 = 16;
+
+/// Where each slot's parameters lie in the buffer: as far apart as any card asks of a buffer's offset.
+const STRIDE: u64 = 256;
+
+/// How the bytes of a screen's format are, for the kernel's output: red first or blue first, and in sRGB or not;
+/// `None` for one it does not write.
+pub(crate) fn screen_bytes(format: vk::Format) -> Option<(bool, bool)> {
+    Some(match format {
+        vk::Format::R8G8B8A8_UNORM => (false, false),
+        vk::Format::R8G8B8A8_SRGB => (false, true),
+        vk::Format::B8G8R8A8_UNORM => (true, false),
+        vk::Format::B8G8R8A8_SRGB => (true, true),
+        _ => return None,
+    })
+}
+
+/// The kernel and what it is bound with, one set for each of the present thread's slots.
+pub(crate) struct Warper {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    pool: vk::DescriptorPool,
+    sampler: vk::Sampler,
+    sets: Vec<vk::DescriptorSet>,
+    params: Mapped,
+    /// What each slot writes into, as large as the screen.
+    outputs: Vec<Option<(Img, vk::Extent2D)>>,
+}
+
+/// What one warp reads and where it goes.
+pub(crate) struct Inputs {
+    /// The frame as the game made it,
+    pub frame: (vk::Image, vk::ImageView),
+    /// Specter's own picture in it, and its motion,
+    pub scene: vk::ImageView,
+    pub motion: vk::ImageView,
+    pub target: (vk::Image, vk::Extent2D),
+    pub params: Params,
+}
+
+impl Warper {
+    /// # Safety
+    /// The device is live.
+    pub unsafe fn new(
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        slots: usize,
+    ) -> Result<Self, vk::Result> {
+        // SAFETY: by the caller's word; what is made is freed in `free`.
+        unsafe {
+            let binding = |at: u32, kind: vk::DescriptorType| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(at)
+                    .descriptor_type(kind)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            };
+            let bindings = [
+                binding(0, vk::DescriptorType::SAMPLED_IMAGE),
+                binding(1, vk::DescriptorType::SAMPLED_IMAGE),
+                binding(2, vk::DescriptorType::SAMPLED_IMAGE),
+                binding(3, vk::DescriptorType::STORAGE_IMAGE),
+                binding(4, vk::DescriptorType::SAMPLER),
+                binding(5, vk::DescriptorType::STORAGE_BUFFER),
+            ];
+            let set_layout = device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let layouts = [set_layout];
+            let layout = device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+                None,
+            )?;
+            let words: Vec<u32> = KERNEL
+                .chunks_exact(4)
+                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                .collect();
+            let module = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let made = device.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],
+                None,
+            );
+            device.destroy_shader_module(module, None);
+            let pipeline = made.map_err(|(_, error)| error)?[0];
+            let size = |kind, count| {
+                vk::DescriptorPoolSize::default().ty(kind).descriptor_count(count * slots as u32)
+            };
+            let sizes = [
+                size(vk::DescriptorType::SAMPLED_IMAGE, 3),
+                size(vk::DescriptorType::STORAGE_IMAGE, 1),
+                size(vk::DescriptorType::SAMPLER, 1),
+                size(vk::DescriptorType::STORAGE_BUFFER, 1),
+            ];
+            let pool = device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default().max_sets(slots as u32).pool_sizes(&sizes),
+                None,
+            )?;
+            let layouts = vec![set_layout; slots];
+            let sets = device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )?;
+            let sampler = device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?;
+            let params = Mapped::new(
+                device,
+                memory,
+                STRIDE * slots as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            Ok(Warper {
+                set_layout,
+                layout,
+                pipeline,
+                pool,
+                sampler,
+                sets,
+                params,
+                outputs: (0..slots).map(|_| None).collect(),
+            })
+        }
+    }
+
+    /// Records the warp of a frame into `slot`'s output, and its copy over the screen's image (just acquired).
+    ///
+    /// # Safety
+    /// The buffer is recording; the card is done with the slot's last work; the frame's image is as DXVK presented it.
+    pub unsafe fn record(
+        &mut self,
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        commands: vk::CommandBuffer,
+        slot: usize,
+        inputs: Inputs,
+    ) -> Result<(), vk::Result> {
+        let (frame, frame_view) = inputs.frame;
+        let (target, extent) = inputs.target;
+        // SAFETY: by the caller's word; the slot's output and set are used by this slot's work only.
+        unsafe {
+            if self.outputs[slot].as_ref().is_none_or(|(_, made)| *made != extent) {
+                if let Some((old, _)) = self.outputs[slot].take() {
+                    old.free(device);
+                }
+                let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;
+                let made = image(device, memory, &[], (extent, vk::Format::R8G8B8A8_UNORM), usage)?;
+                self.outputs[slot] = Some((made, extent));
+            }
+            let Some((output, _)) = &self.outputs[slot] else { unreachable!() };
+            let at = STRIDE * slot as u64;
+            self.params.bytes.add(at as usize).cast::<Params>().write_unaligned(inputs.params);
+            let image_info = |view| {
+                [vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::GENERAL)]
+            };
+            let frame_info = image_info(frame_view);
+            let scene_info = image_info(inputs.scene);
+            let motion_info = image_info(inputs.motion);
+            let output_info = image_info(output.view);
+            let sampler_info = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
+            let buffer_info = [vk::DescriptorBufferInfo::default()
+                .buffer(self.params.buffer)
+                .offset(at)
+                .range(size_of::<Params>() as u64)];
+            let set = self.sets[slot];
+            let write = |at: u32, kind| {
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(at).descriptor_type(kind)
+            };
+            let writes = [
+                write(0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&frame_info),
+                write(1, vk::DescriptorType::SAMPLED_IMAGE).image_info(&scene_info),
+                write(2, vk::DescriptorType::SAMPLED_IMAGE).image_info(&motion_info),
+                write(3, vk::DescriptorType::STORAGE_IMAGE).image_info(&output_info),
+                write(4, vk::DescriptorType::SAMPLER).image_info(&sampler_info),
+                write(5, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer_info),
+            ];
+            device.update_descriptor_sets(&writes, &[]);
+
+            let barrier = |image, old, new, src, dst| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_access_mask(src)
+                    .dst_access_mask(dst)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(COLOR)
+            };
+            let general = vk::ImageLayout::GENERAL;
+            let present = vk::ImageLayout::PRESENT_SRC_KHR;
+            let none = vk::AccessFlags::empty();
+            let (read, write_access) =
+                (vk::AccessFlags::SHADER_READ, vk::AccessFlags::SHADER_WRITE);
+            let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+            let transfer = vk::PipelineStageFlags::TRANSFER;
+            let before = [
+                barrier(frame, present, general, none, read),
+                barrier(output.image, vk::ImageLayout::UNDEFINED, general, none, write_access),
+            ];
+            device.cmd_pipeline_barrier(
+                commands,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                compute,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &before,
+            );
+            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            device.cmd_bind_descriptor_sets(
+                commands,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_dispatch(commands, extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+            let after = [
+                barrier(frame, general, present, read, none),
+                barrier(
+                    output.image,
+                    general,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    write_access,
+                    vk::AccessFlags::TRANSFER_READ,
+                ),
+                barrier(
+                    target,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    none,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                ),
+            ];
+            device.cmd_pipeline_barrier(
+                commands,
+                compute,
+                transfer,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &after,
+            );
+            let region = vk::ImageCopy::default()
+                .src_subresource(LAYERS)
+                .dst_subresource(LAYERS)
+                .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
+            device.cmd_copy_image(
+                commands,
+                output.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                target,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            let shown = [barrier(
+                target,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                present,
+                vk::AccessFlags::TRANSFER_WRITE,
+                none,
+            )];
+            device.cmd_pipeline_barrier(
+                commands,
+                transfer,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &shown,
+            );
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The device is live and the card done with everything of the warper's.
+    pub unsafe fn free(&mut self, device: &ash::Device) {
+        // SAFETY: by the caller's word.
+        unsafe {
+            for (output, _) in self.outputs.drain(..).flatten() {
+                output.free(device);
+            }
+            self.params.free(device);
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_descriptor_pool(self.pool, None);
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+pub(crate) const LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    mip_level: 0,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_as_the_kernel_reads_them() {
+        // Three cameras of three float4, two float4 of sizes, then along and the flags and two words of padding
+        assert_eq!(size_of::<Params>(), (3 * 3 * 4 + 2 * 4 + 4) * 4);
+        assert!(size_of::<Params>() as u64 <= STRIDE);
+    }
+}

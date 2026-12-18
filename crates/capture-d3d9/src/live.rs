@@ -146,6 +146,8 @@ struct Job {
     flickers: Vec<f32>,
     /// How many microseconds the card has had nothing to do, as DXVK counts them; not from a DXVK that does not.
     idle: Option<u64>,
+    /// The mouse as the game read it for this frame (specter-present's `frame_input`).
+    input: Option<[f64; 2]>,
 }
 
 /// DXVK's command thread is at the place in the game's frame where the picture goes.
@@ -186,7 +188,18 @@ unsafe extern "system" fn record(
             if let Some(idle) = job.idle {
                 renderer.idle(idle);
             }
-            let recorded = some.then(|| renderer.record(&job.shot, seen, Some(target)));
+            let (camera, input) = (job.shot.camera, job.input);
+            let mut keep = |shown, traced| {
+                let keep = specter_present::keep(shown, traced, &camera, input)?;
+                Some(specter_render::Keep {
+                    picture: keep.picture,
+                    motion: keep.motion,
+                    tags: keep.tags,
+                    tag: keep.tag,
+                })
+            };
+            let recorded =
+                some.then(|| renderer.record(&job.shot, seen, Some(target), Some(&mut keep)));
             if renderer.lost() {
                 job.shared.lost.store(true, Relaxed);
             }
@@ -1091,7 +1104,9 @@ impl Live {
             type Idle = unsafe extern "system" fn(*mut c_void) -> u64;
             let idle = dxvk::function("specter_gpu_idle\0")
                 .map(|idle| std::mem::transmute::<*const c_void, Idle>(idle)(device.0));
-            let job = Job { shared, shot, target: (width, height), haul, lamps, flickers, idle };
+            let input = specter_present::frame_input();
+            let target = (width, height);
+            let job = Job { shared, shot, target, haul, lamps, flickers, idle, input };
             let job = Box::into_raw(Box::new(job));
             let result = std::mem::transmute::<*const c_void, Record>(hand_in)(
                 device.0,
