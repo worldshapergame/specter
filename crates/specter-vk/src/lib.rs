@@ -88,22 +88,23 @@ pub unsafe extern "system" fn get_instance_proc_addr(
     }
 }
 
-/// The loader's own `vkGetDeviceProcAddr`.
+/// The loader's own `vkGetDeviceProcAddr`, as the game's instance answers it (with no instance the loader answers only
+/// its global functions, which this is not). `None` before the instance is made.
 fn real_get_device_proc_addr() -> Option<vk::PFN_vkGetDeviceProcAddr> {
-    static REAL: OnceLock<Option<vk::PFN_vkGetDeviceProcAddr>> = OnceLock::new();
-    *REAL.get_or_init(|| {
-        let entry = entry()?;
-        // SAFETY: the loader answers this name with a function of this signature.
-        unsafe {
-            let found = (entry.static_fn().get_instance_proc_addr)(
-                vk::Instance::null(),
-                c"vkGetDeviceProcAddr".as_ptr(),
-            )?;
-            Some(std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceProcAddr>(
-                found,
-            ))
-        }
-    })
+    static REAL: OnceLock<vk::PFN_vkGetDeviceProcAddr> = OnceLock::new();
+    if let Some(real) = REAL.get() {
+        return Some(*real);
+    }
+    let instance = INSTANCE.lock().ok()?.as_ref()?.handle();
+    let entry = entry()?;
+    // SAFETY: the loader answers this name with a function of this signature, for a live instance.
+    let found = unsafe {
+        let found =
+            (entry.static_fn().get_instance_proc_addr)(instance, c"vkGetDeviceProcAddr".as_ptr())?;
+        std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceProcAddr>(found)
+    };
+    // (the loader's is one for all its devices and instances: kept once found)
+    Some(*REAL.get_or_init(|| found))
 }
 
 /// Stands in for `vkGetDeviceProcAddr`: the presenter answers the swapchain's functions, the driver all others.

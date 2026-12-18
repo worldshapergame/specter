@@ -4,7 +4,7 @@
 //!
 //! Without pictures it makes four of its own, 1366x768: a bright sky, a dark room with a lamp, a grey wall in the band
 //! where an inverse has nothing to say, and a busy pattern of strong colours. For each it writes the menu open with two
-//! sections unfolded and the help of a slider shown, a typed value past its maximum taken as that, with a word, and a value being typed. As in a game, the
+//! sections unfolded and the help of a slider shown, a typed value past its maximum taken as that, with a word, a value being typed, and the Frames section. As in a game, the
 //! part of the picture under the menu goes through a surface of the menu's own and back.
 //!
 //! It sets nothing that stays: the settings folder is a fresh one of its own.
@@ -231,6 +231,8 @@ fn main() -> Any<()> {
             // (set, a number shows its Default chip; pointed at, it says what unset means)
             ("default", "key 0D\nwait 1\npoint SPECTER_EXPOSURE default\n", 30),
             ("unset", "click\nwait 2\n", 8),
+            // (the frames shown: cap, vertical sync, warp and frame generation)
+            ("frames", "unfold Frames\nwait 2\npoint SPECTER_FRAMEGEN\n", 30),
             ("closed", "key 1B\nwait 1\nkey 1B\n", 4),
         ];
         for (shot, script, frames) in steps {
