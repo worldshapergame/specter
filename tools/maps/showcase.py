@@ -16,6 +16,13 @@ What stands where (the sun is up 45 degrees in the south-south-west, its light g
   (dive in to see the water from below). Steps lead in at the south-east corner.
 - West, a room with a red and a green wall and two white blocks, open to the sun: light that bounces takes colour.
 - South, behind the start, a long concrete hall with slots of sky in its roof: walk in and shoot to hear its echo.
+- North of the garden, Newton's dark room: a beam of sun through a hole in the roof, parted by a prism into a band.
+- Before the garden, a bench of Specter glass (tools/gmod/specter_glass): prisms of glass that bend ever more, balls, a
+  lens, cubes, to pick up and change.
+- West, a burning glass: a lens 96 across, facing the sun, bringing it to a point on a stone plate; and a glass ball.
+- North-east, an aquarium in the sun: water in a glass tank, stones on its floor.
+- South-east, two mirrors facing each other with a glass gem between; and a room lit through a window of coloured glass.
+- South-west, a dark room with two lamps: one over a glass ball, one shining through a prism onto the wall.
 
 Every texture is made here from noise, with the brightness real surfaces have. Nothing in it is for Specter alone:
 the stock game shows the same map.
@@ -198,6 +205,7 @@ def textures():
         "glass_red": ([0.85, 0.10, 0.08], 0.40),
         "glass_green": ([0.12, 0.70, 0.18], 0.40),
         "glass_blue": ([0.10, 0.28, 0.85], 0.40),
+        "glass_amber": ([0.90, 0.55, 0.12], 0.40),
     }
     for name, (color, alpha) in glass.items():
         out[name] = (np.full((g, g, 3), color), np.full((g, g), alpha))
@@ -230,6 +238,7 @@ def materials():
         "glass_red": glass("glass_red"),
         "glass_green": glass("glass_green"),
         "glass_blue": glass("glass_blue"),
+        "glass_amber": glass("glass_amber"),
     }
     # Clear pool water; the fog is what the water lets through over its depth
     water = f"""\t"%tooltexture" "dev/water_normal"
@@ -361,6 +370,67 @@ def octahedron(cx, cy, cz, across, high):
         a, b = ring[i], ring[(i + 1) % 4]
         faces += [[top, a, b], [bottom, b, a]]
     return faces
+
+
+def upright_prism(cx, cy, side, z0, z1, apex_yaw):
+    """A prism standing on end: its cut an even triangle about (cx, cy), one corner towards `apex_yaw` (degrees)."""
+    r = side / math.sqrt(3)
+    corners = [(cx + r * math.cos(math.radians(apex_yaw + 120 * i)), cy + r * math.sin(math.radians(apex_yaw + 120 * i)))
+               for i in range(3)]
+    low, high = [(x, y, z0) for x, y in corners], [(x, y, z1) for x, y in corners]
+    return [low, high] + [[low[i], low[(i + 1) % 3], high[(i + 1) % 3], high[i]] for i in range(3)]
+
+
+def ball(cx, cy, cz, r):
+    """A ball of 80 flat faces (an icosahedron, each face cut in four, on the sphere)."""
+    t = (1 + math.sqrt(5)) / 2
+    points = [np.array(p, dtype=float) for p in [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t),
+                                                 (0, -1, -t), (0, 1, -t), (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1)]]
+    points = [p / np.linalg.norm(p) for p in points]
+    tris = [(0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11), (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6),
+            (7, 1, 8), (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9), (4, 9, 5), (2, 4, 11), (6, 2, 10),
+            (8, 6, 7), (9, 8, 1)]
+    faces = []
+    middle = lambda a, b: (a + b) / np.linalg.norm(a + b)
+    for i, j, k in tris:
+        a, b, c = points[i], points[j], points[k]
+        ab, bc, ca = middle(a, b), middle(b, c), middle(c, a)
+        for f in [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]:
+            faces.append([tuple(np.round(np.array([cx, cy, cz]) + r * p, 3)) for p in f])
+    return faces
+
+
+def lens(centre, axis, radius, focal, n=1.5, rim=2.0):
+    """A lens of two equal spherical faces, each made of flat facets that touch its sphere: about `centre`, looking
+    along `axis`, `radius` across, bringing light to a point `focal` away (thin, of index `n`)."""
+    c, u = np.array(centre, dtype=float), np.array(axis, dtype=float) / np.linalg.norm(axis)
+    e1 = np.cross(u, [0.0, 0.0, 1.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(u, e1)
+    R = 2 * (n - 1) * focal
+    sag = R - math.sqrt(R * R - radius * radius)
+    widest = math.asin(radius / R)
+    faces = []
+
+    def plane(point, normal):
+        t1 = np.cross(normal, e1 if abs(np.dot(normal, e1)) < 0.9 else e2)
+        t1 /= np.linalg.norm(t1)
+        t2 = np.cross(normal, t1)
+        faces.append([tuple(np.round(p, 3)) for p in (point, point + 8 * t1, point + 8 * t2)])
+
+    for side in (-1, 1):
+        sphere = c - side * (R - sag - rim / 2) * u
+        for share, count in [(0, 1), (0.33, 8), (0.66, 14), (0.95, 20)]:
+            theta = widest * share
+            for k in range(count):
+                phi = 2 * math.pi * (k + 0.5 * (share > 0.5)) / count
+                w = side * math.cos(theta) * u + math.sin(theta) * (math.cos(phi) * e1 + math.sin(phi) * e2)
+                plane(sphere + R * w, w)
+    for k in range(16):
+        phi = 2 * math.pi * k / 16
+        w = math.cos(phi) * e1 + math.sin(phi) * e2
+        plane(c + radius * w, w)
+    return faces, e1
 
 
 def faced(**by_side):
@@ -543,6 +613,107 @@ def build():
     glass([[a0, b0, c0], [a1, c1, b1_], [a0, a1, b1_, b0], [b0, b1_, c1, c0], [c0, c1, a1, a0]])
     low = at(tip, 0)
     W(m.solid(box(low[0] - 4, low[1] - 4, 0, low[0] + 4, low[1] + 4, low[2] - 2), plaster))
+
+    # The way the sun's light goes
+    sun_way = (math.cos(math.radians(SUN_UP)) * sun_s[0], math.cos(math.radians(SUN_UP)) * sun_s[1],
+               -math.sin(math.radians(SUN_UP)))
+
+    # West, a burning glass: a lens 96 across, facing the sun, between two posts, that brings it to a point on a stone
+    # plate; and a glass ball low on a stand, whose focus lies on the ground beside it
+    focal = 180.0
+    plate = 2
+    lx, ly = -1100.0, 700.0
+    lz = plate - focal * sun_way[2]
+    faces, across_lens = lens((lx, ly, lz), sun_way, 48, focal)
+    glass(faces)
+    for s in (-1, 1):
+        px, py = lx + s * 57 * across_lens[0], ly + s * 57 * across_lens[1]
+        W(m.solid(box(round(px) - 4, round(py) - 4, 0, round(px) + 4, round(py) + 4, round(lz) + 6), plaster))
+    fx, fy = round(lx + focal * sun_way[0]), round(ly + focal * sun_way[1])
+    W(m.solid(box(fx - 48, fy - 48, 0, fx + 48, fy + 48, plate), faced(up=stone, other=plaster)))
+    W(m.solid(box(-1308, 1042, 0, -1292, 1058, 7), plaster))
+    glass(ball(-1300, 1050, 40, 32))
+
+    # North-east, an aquarium in the sun: water in a glass tank on a white base, stones on its floor. Every pane
+    # stands a unit clear of the next and of the water, so that each is whole
+    W(m.solid(box(404, 984, 0, 628, 1112, 32), plaster))
+    for b in [(420, 1000, 33, 422, 1096, 129), (610, 1000, 33, 612, 1096, 129), (423, 1000, 33, 609, 1002, 129),
+              (423, 1094, 33, 609, 1096, 129), (423, 1003, 33, 609, 1093, 35)]:
+        glass(box(*b))
+    W(m.solid(box(423, 1003, 36, 609, 1093, 117), water))
+    for b in [(450, 1020, 36, 490, 1060, 52), (530, 1040, 36, 556, 1070, 64), (575, 1015, 36, 600, 1035, 46)]:
+        m.entity({"classname": "func_detail"}, [m.solid(box(*b), stone)])
+
+    # South-east, two mirrors face each other: the sun, thrown back and forth between them, and a glass gem between
+    def mirror(x0, x1, facing):
+        keys = {"classname": "func_reflective_glass", "rendermode": "0", "renderamt": "255",
+                "rendercolor": "255 255 255", "disableshadows": "0", "StartDisabled": "0", "Solidity": "2",
+                "solidbsp": "0"}
+        m.entity(keys, [m.solid(box(x0, -572, 8, x1, -428, 168), faced(**{facing: own("mirror")}, other=nodraw))])
+
+    W(m.solid(box(784, -580, 0, 800, -420, 176), plaster))
+    mirror(800, 802, "east")
+    W(m.solid(box(1000, -580, 0, 1016, -420, 176), plaster))
+    mirror(998, 1000, "west")
+    W(m.solid(box(892, -508, 0, 908, -492, 40), plaster))
+    glass(octahedron(900, -500, 72, 24, 30))
+
+    # South-east, a room lit through a window of coloured glass in its sunny south wall; in by a door to the north
+    CX0, CX1, CY0, CY1, CH = 800, 1250, -1300, -850, 224
+    W(m.solid(box(CX0 + 16, CY0 + 16, 0, CX1 - 16, CY1 - 16, 2), faced(up=plaster, other=plaster)))
+    W(m.solid(box(CX0, CY0, 0, CX0 + 16, CY1, CH), plaster))
+    W(m.solid(box(CX1 - 16, CY0, 0, CX1, CY1, CH), plaster))
+    W(m.solid(box(CX0 + 16, CY1 - 16, 0, 1000, CY1, CH), plaster))
+    W(m.solid(box(1064, CY1 - 16, 0, CX1 - 16, CY1, CH), plaster))
+    W(m.solid(box(1000, CY1 - 16, 112, 1064, CY1, CH), plaster))
+    W(m.solid(box(CX0, CY0, CH, CX1, CY1, CH + 16), plaster))
+    columns, rows = [880 + 80 * i for i in range(4)], [48, 128]
+    for z0, z1 in [(0, 48), (112, 128), (192, CH)]:
+        W(m.solid(box(CX0 + 16, CY0, z0, CX1 - 16, CY0 + 16, z1), plaster))
+    for z0 in rows:
+        edges = [CX0 + 16] + [x for c in columns for x in (c, c + 64)] + [CX1 - 16]
+        for x0, x1 in zip(edges[::2], edges[1::2]):
+            W(m.solid(box(x0, CY0, z0, x1, CY0 + 16, z0 + 64), plaster))
+    panes = [["glass_red", "glass_amber", "glass_green", "glass_blue"], ["glass_blue", "glass", "glass_amber", "glass_red"]]
+    for row, z0 in enumerate(rows[::-1]):
+        for col, x0 in enumerate(columns):
+            glass(box(x0 + 1, CY0 + 7, z0 + 1, x0 + 63, CY0 + 9, z0 + 63), panes[row][col])
+
+    # South-west, a dark room lit by two lamps: one hangs over a glass ball, one shines through a prism standing on end
+    # onto the east wall. In by a door in the north wall, behind a wall that keeps the sky out
+    LX0, LX1, LY0, LY1, LH = -1450, -1100, -1000, -600, 192
+    W(m.solid(box(LX0 + 16, LY0 + 16, 0, LX1 - 16, LY1 - 16, 2), faced(up=plaster, other=plaster)))
+    W(m.solid(box(LX0, LY0, 0, LX0 + 16, LY1, LH), plaster))
+    W(m.solid(box(LX1 - 16, LY0, 0, LX1, LY1, LH), plaster))
+    W(m.solid(box(LX0 + 16, LY0, 0, LX1 - 16, LY0 + 16, LH), plaster))
+    W(m.solid(box(LX0 + 16, LY1 - 16, 0, -1200, LY1, LH), plaster))
+    W(m.solid(box(-1140, LY1 - 16, 0, LX1 - 16, LY1, LH), plaster))
+    W(m.solid(box(-1200, LY1 - 16, 112, -1140, LY1, LH), plaster))
+    W(m.solid(box(LX0, LY0, LH, LX1, LY1, LH + 16), plaster))
+    W(m.solid(box(-1260, -560, 0, -1040, -544, 160), plaster))
+    W(m.solid(box(-1340, -840, 2, -1260, -760, 40), plaster))
+    glass(ball(-1300, -800, 61, 20))
+    m.entity({"classname": "light", "origin": "-1300 -800 170", "_light": "255 214 170 260",
+              "_lightHDR": "-1 -1 -1 1", "_lightscaleHDR": "1", "_quadratic_attn": "1"})
+    glass(upright_prism(-1250, -690, 48, 3, 99, 90))
+    m.entity({"classname": "light_spot", "origin": "-1420 -690 51", "angles": "0 0 0", "pitch": "0",
+              "_light": "255 250 240 1400", "_lightHDR": "-1 -1 -1 1", "_lightscaleHDR": "1", "_inner_cone": "5",
+              "_cone": "9", "_exponent": "1", "_quadratic_attn": "1"})
+
+    # Before the garden, a bench of Specter glass (the add-on's shapes): prisms of glass that bend more and more,
+    # balls, a lens, cubes; to pick up and change (hold C, right-click one, Edit Properties)
+    W(m.solid(box(-460, -330, 0, 460, -290, 32), plaster))
+    bench = [("prism", "crown"), ("prism", "flint"), ("prism", "denseflint"), ("prism", "diamond"), ("ball", "crown"),
+             ("ball", "diamond"), ("lens", "crown"), ("cube", "sapphire"), ("rightprism", "crown"), ("rod", "acrylic"),
+             ("cube", "blue"), ("cube", "amber")]
+    shapes = ["prism", "rightprism", "slab", "cube", "ball", "lens", "rod"]
+    kinds = ["crown", "flint", "denseflint", "acrylic", "quartz", "sapphire", "diamond", "ice", "blue", "amber", "ruby",
+             "green"]
+    rest = {"prism": 6, "rightprism": 6, "slab": 16, "cube": 8, "ball": 8, "lens": 16, "rod": 3}
+    for i, (shape, kind) in enumerate(bench):
+        m.entity({"classname": "specter_glass", "origin": f"{-418 + 76 * i} -310 {32 + rest[shape] + 2}",
+                  "angles": f"0 {SUN_YAW if shape == 'lens' else SUN_YAW + 90} 0", "kind": str(kinds.index(kind) + 1),
+                  "shape": str(shapes.index(shape) + 1)})
 
     # Light: the sun and the sky, told the same way to every part of the engine
     m.entity({"classname": "light_environment", "origin": "0 0 640", "angles": f"0 {SUN_YAW} 0",
