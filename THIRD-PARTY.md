@@ -15,7 +15,8 @@
 | [ambientCG](https://ambientcg.com) and [Poly Haven](https://polyhaven.com) scans | What `tools/matter` learns materials from; fetched by whoever trains it, not in this repository | CC0 |
 | [PBRify](https://github.com/Kim2091/PBRify_Remix) by Kim2091: the SPAN upscaler `4x-PBRify_UpscalerSPANV4`, its weights merged and halved in `data/upscale/span.bin` by `tools/matter/export_span.py` | Draws textures four times finer soon after they are first seen | CC0 |
 | [PBRify](https://github.com/Kim2091/PBRify_Remix) by Kim2091: the DAT upscaler `4x-PBRify_UpscalerV4`, its weights halved in `data/upscale/dat.bin` by `tools/matter/export_dat.py` | Draws the textures seen most, finer still, in the card's spare time | CC0 |
-| [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) | Ray Reconstruction; optional, fetched by whoever builds it, not in this repository | [NVIDIA RTX SDKs licence](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt) |
+| [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) | Ray Reconstruction and Frame Generation; optional, fetched by whoever builds it, not in this repository | [NVIDIA RTX SDKs licence](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt) |
+| [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | FSR Frame Generation; its headers at build time, its signed libraries loaded when Specter runs; optional, fetched by whoever builds it, not in this repository | MIT |
 
 DXVK's own licence and those of what it includes are in `third_party/dxvk`.
 

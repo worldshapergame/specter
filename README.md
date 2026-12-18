@@ -14,7 +14,7 @@ scene. Garry's Mod comes first. The engine knows nothing about any one game, so 
 | 4 | Materials and surface depth from plain game textures | under way: metals by wavelength, bumps and shine from the game's own pictures, real depth where those have bumps, and textures drawn four times finer |
 | 5 | Refraction, colour splitting, caustics, thin films, fog, and simulations of its own for water and other fluids, smoke and fire | |
 | 6 | Traced sound | |
-| 7 | Frame generation, AMD cards, Linux | |
+| 7 | Frame generation, AMD cards, Linux | under way: frame cap and vertical sync, Specter's own late warp and frames between, NVIDIA DLSS and AMD FSR Frame Generation; AMD cards and Linux not yet tried |
 | 8 | Launcher and first release | |
 | 9 | Other games: Direct3D 11, then 12, Vulkan and OpenGL | |
 
@@ -39,6 +39,33 @@ about 100,000 lux in the sun, a few hundred under a lamp, a screen of 500 candel
 used to each place as yours would. `SPECTER_LEVELS=game` keeps the game's own balance instead. Where no light gets to it
 is black, either way.
 
+## Frames
+
+Specter shows the game's frames itself. By default it shows no more frames a second than the screen does, each waiting
+for the screen (vertical sync); both are in the menu's "Frames" section (`SPECTER_VSYNC=off`, `SPECTER_FRAMECAP=off`,
+`SPECTER_CAP_RATE` for a cap of your own). The frame cap paces the game with NVIDIA Reflex where the card has it, AMD
+Anti-Lag 2 where that is there, and Specter's own timer elsewhere.
+
+- **Frame warp** (`SPECTER_WARP`): just before a frame is shown it is turned to where the mouse points then, so turning
+  answers at the rate frames are shown. Things held in the hands and the game's panels stay put.
+- **Frame generation** (`SPECTER_FRAMEGEN`: auto, off, 2x, 3x, 4x): frames made between the game's own. Auto makes only
+  as many as reach the cap, none while the game does by itself. `SPECTER_FRAMEGEN_BY` says who makes them:
+  - NVIDIA DLSS Frame Generation on RTX 40 and 50 cards (up to 3 between on RTX 50), with `nvngx_dlssg.dll` beside
+    Specter;
+  - AMD FSR Frame Generation on any card, FSR 4's on the AMD cards that have it, with AMD's
+    `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_framegeneration_vk.dll` beside Specter;
+  - Specter's own, on any card, with nothing else: it carries the newest frame on along how things move, so it adds no
+    delay, but it cannot know what comes into view.
+
+  DLSS and FSR make each frame from the game's last two, so they show moments up to a frame past; the warp then turns
+  each to the newest mouse input, so turning still answers at once. The menu says who makes them, and why not another.
+
+**AMD cards and Linux:** everything Specter does runs on Vulkan, so it needs no NVIDIA part. Without NVIDIA's NGX there
+is no Ray Reconstruction, as in a build without its SDK, and frames between are made by FSR or Specter's own. On Linux,
+Garry's Mod runs in Proton: put Specter's DLLs beside the game's program as on Windows and start it with
+`WINEDLLOVERRIDES="d3d9=n,b" %command%` in its launch options. NVIDIA's DLSS under Proton also needs
+`PROTON_ENABLE_NVAPI=1`. Neither has been tried yet.
+
 ## Building
 
 Windows, with Rust, Python, Git, the Vulkan SDK and a 64-bit MinGW-w64 GCC on the path:
@@ -55,7 +82,13 @@ cargo build --release
 
 For DLSS Ray Reconstruction, get [NVIDIA's DLSS SDK](https://github.com/NVIDIA/DLSS), name its folder in
 `SPECTER_DLSS_SDK` before `cargo build`, and put its `nvngx_dlssd.dll` beside the two DLLs. The SDK has NVIDIA's own
-licence and is not part of this repository. Without it everything still builds, and the picture stays uncleaned.
+licence and is not part of this repository. Without it everything still builds, and the picture stays uncleaned. Its
+`nvngx_dlssg.dll` beside them gives DLSS Frame Generation.
+
+For AMD FSR Frame Generation, get [AMD's FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+(2.x), name its folder in `SPECTER_FSR_SDK` before `cargo build`, and put `amd_fidelityfx_loader_vk.dll` and
+`amd_fidelityfx_framegeneration_vk.dll` from its `Kits/FidelityFX/signedbin` beside the DLLs, or name that folder in
+`SPECTER_FSR`. Only its headers are built in.
 
 `target/release/d3d9_probe <d3d9.dll> <out.bmp>` draws a few frames through any `d3d9.dll` without a game, which is the
 quickest check that a build works.
