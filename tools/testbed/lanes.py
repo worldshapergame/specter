@@ -12,7 +12,7 @@ its game, when SPECTER_LANE is not set.
 Lane 0 is testbed/GarrysMod itself. Lane N is testbed/lanes/N/GarrysMod: the same game, with the files it only reads
 linked to lane 0's (hard links, which take no room twice) and those it writes copied, so that no game writes into
 another one's files. A lane is brought up to date with lane 0 each time it is taken. Up to LANES games run at once, and
-a game more only while the card has ROOM left for it.
+a game more only while the card has ROOM left for it, and APART seconds after the last one started.
 
 A timed run (--timed) has the card to itself, so that its times compare: from the moment it asks, no new test game
 starts; once every lane is free it holds runs/timing.txt, which keeps new lanes (and builds) waiting until it is over.
@@ -43,6 +43,8 @@ HELD = ROOT / "runs" / "lanes"
 TIMING = ROOT / "runs" / "timing.txt"
 PLAYING = ROOT / "runs" / "play" / "playing.txt"
 SAVED = HELD / "video-settings.reg"
+# Test games start this many seconds apart: three starting at once crashed one in the game's own start-up (2026-12-18)
+APART = 20
 # A timed run waiting for the lanes to empty: no new test game starts meanwhile
 NEXT = HELD / "timed-next.json"
 SETTINGS = r"HKCU\Software\Valve\Source\garrysmod\Settings"
@@ -234,6 +236,8 @@ def _why_not(timed, now):
         return f"waiting for {', '.join(names)} to end" if (names := busy()) else None
     if next_:
         return f"a timed run is next: {next_['who']}"
+    if now and time.time() - max(s.get("at", 0) for s in now.values()) < APART:
+        return f"test games start {APART} s apart"
     if len(now) >= LANES:
         return f"all {LANES} lanes in use: {', '.join(s['who'] for s in now.values())}"
     if now and (free := room()) is not None and free < ROOM:
@@ -256,7 +260,7 @@ def take(who, timed=False):
                         subprocess.run(["reg", "import", str(SAVED)], capture_output=True)
                     else:
                         subprocess.run(["reg", "export", SETTINGS, str(SAVED), "/y"], capture_output=True)
-                mine = {**_me(), "who": who, "since": time.strftime("%X"), "timed": timed}
+                mine = {**_me(), "who": who, "since": time.strftime("%X"), "at": time.time(), "timed": timed}
                 (HELD / f"lane{lane}.json").write_text(json.dumps(mine))
                 if timed:
                     TIMING.write_text(json.dumps(mine))
