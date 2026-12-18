@@ -169,5 +169,5 @@ echo "Once: in Steam, right-click Garry's Mod, Properties, General, and put this
 echo ""
 echo "    \"$BIN/specter_update.sh\" %command%"
 echo ""
-echo "Then each start gets the newest Specter first. (Ray Reconstruction and DLSS are NVIDIA's; on other cards Specter"
-echo "uses its own cleaning and AMD's frame generation.)"
+echo "Then each start gets the newest Specter first. (Ray Reconstruction and DLSS are NVIDIA's: on other cards Specter"
+echo "runs without them. It needs a card that traces rays, as an AMD Radeon RX 6000 or newer does.)"

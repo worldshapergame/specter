@@ -38,7 +38,7 @@ def main():
     ap.add_argument("--dry", action="store_true", help="say what it would put out, and put out nothing")
     args = ap.parse_args()
 
-    run("git", "fetch", "-q", "origin", "main")
+    run("git", "fetch", "-q", "--tags", "origin", "main")
     head, pushed = run("git", "rev-parse", "HEAD"), run("git", "rev-parse", "origin/main")
     if head != pushed:
         sys.exit(f"HEAD {head[:8]} is not origin/main {pushed[:8]}: push first")
