@@ -1,5 +1,9 @@
 //! Says what the driver made of compiled kernels: `kernels a.spv b.spv`. The more registers a kernel takes, the fewer of
 //! its threads the card runs at once.
+//!
+//! `kernels --time a.spv b.spv ...` says instead how long the driver takes to compile them one after another, and all
+//! at once as the renderer has them compiled; each time as code new to it (the header's word for what made the code is
+//! changed, which changes nothing else).
 
 use ash::vk;
 use std::ffi::CStr;
@@ -95,6 +99,43 @@ fn main() -> Any<()> {
             .push_constant_ranges(&constants);
         let layout = device.create_pipeline_layout(&info, None)?;
 
+        if std::env::args().nth(1).is_some_and(|first| first == "--time") {
+            let codes =
+                std::env::args().skip(2).map(std::fs::read).collect::<Result<Vec<_>, _>>()?;
+            let fresh = |codes: &[Vec<u8>], made_by: u32| {
+                let mut codes = codes.to_vec();
+                codes
+                    .iter_mut()
+                    .for_each(|code| code[8..12].copy_from_slice(&made_by.to_le_bytes()));
+                codes
+            };
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs() as u32;
+            let apart = fresh(&codes, stamp);
+            let start = std::time::Instant::now();
+            for code in &apart {
+                let kernel = specter_render::kernel::Kernel::new(&device, layout, code)?;
+                device.destroy_pipeline(kernel.pipeline, None);
+            }
+            let one_by_one = start.elapsed().as_secs_f32();
+            let together = fresh(&codes, stamp ^ 0x8000_0000);
+            let start = std::time::Instant::now();
+            let codes: Vec<&[u8]> = together.iter().map(Vec::as_slice).collect();
+            specter_render::kernel::Kernel::compile_together(&device, layout, &codes);
+            let at_once = start.elapsed().as_secs_f32();
+            let start = std::time::Instant::now();
+            for code in &codes {
+                let kernel = specter_render::kernel::Kernel::new(&device, layout, code)?;
+                device.destroy_pipeline(kernel.pipeline, None);
+            }
+            let after = start.elapsed().as_secs_f32();
+            println!(
+                "{} kernels: {one_by_one:.2} s one by one, {at_once:.2} s together, then {after:.2} s one by one again",
+                codes.len()
+            );
+            return Ok(());
+        }
         for path in std::env::args().skip(1) {
             let code = ash::util::read_spv(&mut std::fs::File::open(&path)?)?;
             let info = vk::ShaderModuleCreateInfo::default().code(&code);

@@ -576,6 +576,7 @@ impl Renderer {
                     .descriptor_pool(pool)
                     .set_layouts(&[set_layout; SLOTS]),
             )?;
+            Kernel::compile_together(device, layout, &KERNELS.map(|(_, code)| code));
             let sky = Kernel::new(device, layout, built("sky"))?;
             let sky_sun = Kernel::new(device, layout, built("sky_sun"))?;
             let hand = Kernel::new(device, layout, built("hand"))?;

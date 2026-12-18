@@ -13,6 +13,30 @@ fn words(spirv: &[u8]) -> Vec<u32> {
 }
 
 impl Kernel {
+    /// Has the driver compile all these at once, each on a thread, and lets go of them again: it keeps what it compiled,
+    /// so that making them one by one after this takes no time. (It compiles a kernel when it is made, on the thread that
+    /// asks for it; after a change to what they share, each one is new to it.) One that cannot be made is left to say so
+    /// when it is made again.
+    pub fn compile_together(device: &ash::Device, layout: vk::PipelineLayout, codes: &[&[u8]]) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads =
+            std::thread::available_parallelism().map_or(4, |count| count.get()).min(codes.len());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    while let Some(code) =
+                        codes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        if let Ok(kernel) = Kernel::new(device, layout, code) {
+                            // SAFETY: made just now and used by nothing.
+                            unsafe { device.destroy_pipeline(kernel.pipeline, None) };
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     pub fn new(device: &ash::Device, layout: vk::PipelineLayout, spirv: &[u8]) -> Result<Self> {
         let code = words(spirv);
         // SAFETY: the code is slangc's, made for this layout; the module is not needed once the pipeline is made.

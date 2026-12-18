@@ -11,7 +11,7 @@ mod glow;
 mod gpu;
 mod grain;
 mod kept;
-mod kernel;
+pub mod kernel;
 mod learned;
 mod light;
 mod matter;
