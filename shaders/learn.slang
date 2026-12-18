@@ -94,26 +94,32 @@ void main(uint3 id : SV_DispatchThreadID)
     bool goes = known.count < MEMORY && gone < frame->lampsFixed;
     uint looks = goes ? min(LOOKS, frame->lampsFixed - gone) : min(4, frame->lampsFixed);
     uint told = isNew ? 0 : frame->cells.gists[cell].told;
+    // (which of them brings least is found again only when one changed, and whether one is known already only where it
+    // would take a place: a new patch looks at hundreds of lamps)
+    uint least = 0;
+    for (i = 0; i < LAMPS; i++)
+        if (much[i] < much[least])
+            least = i;
     for (uint look = 0; look < looks + (told != 0 ? 1 : 0); look++)
     {
         uint other = look == looks ? told - 1
             : goes ? gone + look : min(uint(random.next() * frame->lampsFixed), frame->lampsFixed - 1);
         float here = reachAround(lit, other);
-        uint least = 0;
+        // (a little better is not worth forgetting what is known of the other)
+        if (!(here > much[least] * 1.2))
+            continue;
+        bool knows = false;
         for (i = 0; i < LAMPS; i++)
-        {
-            if (which[i] == other + 1)
-                here = 0;
+            knows = knows || which[i] == other + 1;
+        if (knows)
+            continue;
+        much[least] = here;
+        which[least] = other + 1;
+        tally[least] = 0;
+        least = 0;
+        for (i = 0; i < LAMPS; i++)
             if (much[i] < much[least])
                 least = i;
-        }
-        // (a little better is not worth forgetting what is known of the other)
-        if (here > much[least] * 1.2)
-        {
-            much[least] = here;
-            which[least] = other + 1;
-            tally[least] = 0;
-        }
     }
 
     // Looks for some of them: those that matter most and are known least
