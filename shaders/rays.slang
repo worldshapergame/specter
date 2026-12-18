@@ -766,14 +766,10 @@ struct Wet
     float leaves;
     float enters;
     uint medium;
-    // The faces it leaves and enters by there, as they face, each as one number (`Wet.way`): every shadow ray carries
-    // these, so they take as little room as can be
-    uint leavesBy;
-    uint entersBy;
 
     static Wet dry()
     {
-        Wet wet = { 1e30, -1, 0, 0, 0 };
+        Wet wet = { 1e30, -1, 0 };
         return wet;
     }
 
@@ -798,20 +794,65 @@ struct Wet
         return normalize(n);
     }
 
-    // Whether light that came through it along the ray (`along`, from its far end) came from `towards` as straight as
-    // so wide a source (`radius`, as an angle) is, where light is `eta` times slower in it: where it was in by one face
-    // and out by another, bent at both, only where those lie as good as the same way. (Where it was in by one face only,
-    // as into water, or not known, taken so: little is known there of where else it went)
-    bool straight(float3 along, float3 towards, float radius, float eta)
+    // Whether light that came through it along the ray (from `from` in the `layers`, `along`, from its far end) came
+    // from `towards` as straight as so wide a source (`radius`, as an angle) is, where light is `eta` times slower in it:
+    // where it was in by one face and out by another, bent at both, only where those lie as good as the same way. (Where
+    // it was in by one face only, as into water, or not known, taken so: little is known there of where else it went)
+    bool straight(float3 from, float3 along, uint layers, float3 towards, float radius, float eta)
     {
         bool goesOut = leaves < 1e30, goesIn = enters >= 0;
         if (!(goesIn && goesOut && enters < leaves))
             return true;
-        float3 inside, out, inBy = wayOf(entersBy), outBy = wayOf(leavesBy);
+        float3 inside, out, inBy, outBy;
+        faces(from, along, layers, inBy, outBy);
         if (!bent(along, dot(along, inBy) < 0 ? inBy : -inBy, eta, inside)
             || !bent(inside, dot(inside, outBy) < 0 ? outBy : -outBy, 1 / eta, out))
             return false;
         return dot(out, towards) >= 1 - 0.5 * radius * radius;
+    }
+
+    // Which way the faces lie that the ray went in by where it `enters` and out by where it `leaves`, as `lets` found
+    // them: looked for again only here, where it matters, for every shadow ray that carried them would take that much
+    // longer. (The same ray meets them at the same distances. Of two such faces just as far, the first that this walk
+    // meets; and each as one number, `Wet.way`, as `lets` had them)
+    void faces(float3 from, float3 along, uint layers, out float3 inBy, out float3 outBy)
+    {
+        inBy = along;
+        outBy = along;
+        RayDesc ray;
+        ray.Origin = from;
+        ray.Direction = along;
+        ray.TMin = 0;
+        ray.TMax = 1e7;
+        RayQuery<RAY_FLAG_CULL_OPAQUE> query;
+        query.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+        bool foundIn = false, foundOut = false;
+        while (query.Proceed())
+        {
+            if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+                continue;
+            float at = query.CandidateTriangleRayT();
+            if ((at != leaves || foundOut) && (at != enters || foundIn))
+                continue;
+            uint instance = query.CandidateInstanceID(), part = query.CandidateGeometryIndex();
+            Material* m = frame->materials + materialOf(instance, part);
+            if ((m.flags & MATERIAL_MEDIUM) == 0 || !query.CandidateTriangleFrontFace())
+                continue;
+            uint triangle = query.CandidatePrimitiveIndex();
+            Surface s = surfaceAt(instance, part, triangle, query.CandidateTriangleBarycentrics(),
+                query.CandidateObjectToWorld3x4());
+            bool goesOut = leavesMedium(m.flags, m.tintByAlpha, triangle, s.flat, along);
+            if (goesOut ? at != leaves || foundOut : at != enters || foundIn)
+                continue;
+            if (goesOut)
+                outBy = wayOf(way(s.flat));
+            else
+                inBy = wayOf(way(s.flat));
+            foundOut = foundOut || goesOut;
+            foundIn = foundIn || !goesOut;
+            if (foundIn && foundOut)
+                query.Abort();
+        }
     }
 
     // What gets through of it, to a place so far along the ray
@@ -866,17 +907,9 @@ float lets(uint instance, uint part, uint triangle, bool front, float2 corner, f
     if (medium)
     {
         if (leavesMedium(flags, m.tintByAlpha, triangle, s.flat, along))
-        {
-            if (distance < wet.leaves)
-                wet.leavesBy = Wet.way(s.flat);
             wet.leaves = min(wet.leaves, distance);
-        }
         else
-        {
-            if (distance > wet.enters)
-                wet.entersBy = Wet.way(s.flat);
             wet.enters = max(wet.enters, distance);
-        }
         wet.medium = material + 1;
     }
     else if (laid(along, distance, s.flat))
@@ -1024,17 +1057,9 @@ Wet waterOn(float3 from, float3 along, float distance, uint layers)
             query.CandidateObjectToWorld3x4());
         float at = query.CandidateTriangleRayT();
         if (leavesMedium(m.flags, m.tintByAlpha, triangle, s.flat, along))
-        {
-            if (at < wet.leaves)
-                wet.leavesBy = Wet.way(s.flat);
             wet.leaves = min(wet.leaves, at);
-        }
         else
-        {
-            if (at > wet.enters)
-                wet.entersBy = Wet.way(s.flat);
             wet.enters = max(wet.enters, at);
-        }
         wet.medium = material + 1;
     }
     return wet;
@@ -1159,7 +1184,7 @@ Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored, bool lo
         Material m = frame->materials[wet.medium - 1];
         float far = max(wet.leaves < 1e30 ? wet.leaves : 0, wet.enters);
         covers = causticsCover(lit.place, far, causticAside(mediumEta(m), (m.flags & MATERIAL_SOLID) != 0), looked);
-        straight = wet.straight(along, frame->sunTowards, frame->sunRadius, mediumEta(m));
+        straight = wet.straight(lit.start(), along, lit.layers(), frame->sunTowards, frame->sunRadius, mediumEta(m));
     }
     bool known;
     Bands bent = causticAt(lit.place, lit.flat, looked, FROM_SUN, wet.medium == 0, known);

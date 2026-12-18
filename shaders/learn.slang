@@ -212,7 +212,8 @@ void main(uint3 id : SV_DispatchThreadID)
             bool solid = (m.flags & MATERIAL_SOLID) != 0;
             if (causticsCover(lit.place, far, causticAside(mediumEta(m), solid), false) && kept)
                 light = Bands(0);
-            else if (wet.straight(frame->sunTowards, frame->sunTowards, frame->sunRadius, mediumEta(m)))
+            else if (wet.straight(from, frame->sunTowards, lit.layers(), frame->sunTowards, frame->sunRadius,
+                mediumEta(m)))
                 straightOnly = true;
             else
                 light = Bands(0);
