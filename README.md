@@ -105,6 +105,10 @@ pictures and frame times in `runs/<name>`. With `SPECTER_GAME=none` Specter play
 knows of Garry's Mod, which is how other games will look to it. The goal is 100 frames a second at 1366x768 traced at
 full size, with the slowest 1% of frames within 12.5 ms, on a GeForce RTX 5060 Ti without frame generation.
 
+Several tours can run at once: each takes a lane of its own (`tools/testbed/lanes.py`), a copy of the test game whose
+read-only files are hard links to the first one's. `tour.py --timed`, or `lanes.py run --timed -- COMMAND`, waits until
+it has the card to itself and holds the others back meanwhile, so that its frame times compare.
+
 `tools/live/game.py start` keeps one such game running while Specter changes: `tools/live/shaders.py` compiles each
 shader you save and the game makes it into a new kernel before its next frame, `tools/live/set.py NAME=value` retunes
 it, and `game.py say`, `shot` and `log` talk to it. A shader that does not compile leaves the game as it was. Changes to

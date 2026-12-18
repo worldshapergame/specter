@@ -3,12 +3,12 @@
 
   tour.py NAME [--stock] [--map gm_construct] [--stops tools/testbed/gm_construct.json]
 
-The results go to runs/NAME: one PNG per stop, times.json, specter.log and DXVK's log. The game runs behind the windows in
-use, at full speed, and leaves the keyboard and the mouse to them (aside.py); --front shows it instead. --stock takes
-Specter's files out first, so the same tour shows the plain game. Ray Reconstruction is there where SPECTER_DLSS_SDK
-names NVIDIA's DLSS SDK. Specter's files are those in target/release, or in the folder that SPECTER_BUILD names. Source
-keeps its video settings in the registry, shared by every copy of the game, so they are saved before the run and put back
-after it.
+The results go to runs/NAME: one PNG per stop, times.json, specter.log and DXVK's log. The game runs behind the windows
+in use, at full speed, and leaves the keyboard and the mouse to them (aside.py); --front shows it instead. It runs in a
+test lane of its own (lanes.py), beside other test games, or in the lane SPECTER_LANE names; --timed waits until it has
+the card to itself, so that its times compare. --stock takes Specter's files out first, so the same tour shows the plain
+game. Ray Reconstruction is there where SPECTER_DLSS_SDK names NVIDIA's DLSS SDK. Specter's files are those in
+target/release, or in the folder that SPECTER_BUILD names.
 """
 import argparse
 import atexit
@@ -22,9 +22,12 @@ import sys
 import time
 
 import aside
+import lanes
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-GAME = ROOT / "testbed" / "GarrysMod"
+# The lane's game folder: the test copy (testbed/GarrysMod) or one of its lanes
+LANE = int(os.environ.get("SPECTER_LANE", "0"))
+GAME = lanes.game(LANE)
 # Where the 64-bit game looks for d3d9.dll first: the folder of the engine's own DLLs
 PLACE = GAME / "bin/win64"
 BUILT = ROOT / os.environ.get("SPECTER_BUILD", "target/release")
@@ -67,14 +70,12 @@ def parts(out, frames):
 
 
 def main():
-    # (what a menu kept beside the DLL would change what is measured without saying so)
-    kept = PLACE / "specter_settings.txt"
-    if kept.exists():
-        sys.exit(f"{kept} is there: move it away, or every picture shows what it sets")
+    global GAME, PLACE, LANE
     ap = argparse.ArgumentParser()
     ap.add_argument("name")
     ap.add_argument("--stock", action="store_true")
     ap.add_argument("--front", action="store_true")
+    ap.add_argument("--timed", action="store_true")
     ap.add_argument("--map", default="gm_construct")
     ap.add_argument("--stops")
     ap.add_argument("--size", default="1366x768")
@@ -82,8 +83,25 @@ def main():
     ap.add_argument("extra", nargs="*", help="more of the game's own arguments, after --")
     args = ap.parse_args()
 
-    if running():
-        sys.exit("a Garry's Mod is already running; not starting a second one")
+    if "SPECTER_LANE" in os.environ:
+        if args.timed and not lanes.timing():
+            sys.exit("--timed in a lane taken without --timed: its times would not compare")
+        # (a lane held for a whole batch: the player still goes first before each game)
+        said = None
+        while why := lanes.player():
+            if why != said:
+                print(time.strftime("%X"), f"{args.name}: the player first: {why}", flush=True)
+                said = why
+            time.sleep(2)
+    else:
+        LANE = lanes.take(args.name, args.timed)
+        atexit.register(lanes.give, LANE)
+        GAME = lanes.game(LANE)
+        PLACE = GAME / "bin/win64"
+    # (what a menu kept beside the DLL would change what is measured without saying so)
+    kept = PLACE / "specter_settings.txt"
+    if kept.exists():
+        sys.exit(f"{kept} is there: move it away, or every picture shows what it sets")
     out = ROOT / "runs" / args.name
     if out.exists():
         shutil.rmtree(out)
@@ -113,11 +131,9 @@ def main():
     (data / "tour.json").write_text(json.dumps(plan), encoding="utf-8")
 
     width, height = args.size.split("x")
-    saved = out / "video-settings.reg"
-    subprocess.run(["reg", "export", SETTINGS, str(saved), "/y"], check=True, capture_output=True)
-    # (however this ends)
-    atexit.register(subprocess.run, ["reg", "import", str(saved)], capture_output=True)
-    command = [str(GAME / "gmod_win64.exe"), "-game", "garrysmod", "-insecure", "-noworkshop", "-novid", "-condebug",
+    # (-multirun: beside the games of other lanes; Source keeps to one otherwise)
+    command = [str(GAME / "gmod_win64.exe"), "-multirun", "-game", "garrysmod", "-insecure", "-noworkshop", "-novid",
+               "-condebug",
                # (what is set here is not to get into the settings the player has in the Steam Cloud)
                "+cl_cloud_settings", "0",
                "-windowed", "-noborder", "-w", width, "-h", height, "+volume", "0", "+fps_max", "0", "+mat_vsync", "0",
@@ -127,7 +143,9 @@ def main():
     game = (subprocess.Popen if args.front else aside.start)(command, cwd=GAME, env={**FREE, **os.environ, "SPECTER_TIMES": "1"})
     done = data / "out" / "done.txt"
     verdict = "timeout"
+    company = set()
     while time.time() - start < args.timeout:
+        company.update(lanes.company(LANE))
         if done.exists():
             verdict = "done"
             break
@@ -152,7 +170,9 @@ def main():
         if log.exists():
             shutil.copy2(log, out)
     lua.unlink(missing_ok=True)
-    print(f"{args.name}: {verdict} after {time.time() - start:.0f} s")
+    print(f"{args.name}: {verdict} after {time.time() - start:.0f} s in lane {LANE}")
+    if company:
+        print(f"  (not alone on the card: {', '.join(sorted(company))}; its times do not compare, --timed for those)")
     if (out / "times.json").exists():
         card = {} if args.stock else parts(out, plan["frames"])
         for row in json.loads((out / "times.json").read_text()):
