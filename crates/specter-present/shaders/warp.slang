@@ -6,6 +6,9 @@
 // things that move with the camera (a held weapon: they did not move on screen while the camera turned). Between the
 // game's frames, everything else is carried on along its own motion, found by a few fixed-point steps. A frame that a
 // maker of frames between (DLSS, FSR) made is turned the same way: its panels are told from the game's own frame.
+// The steps start on what was here and stay on it if it stood still, so something nearer that comes here from around
+// is looked for too, and shown in front. Where no place is found (something moved off what was behind it, which the
+// game's frame never saw), the farthest thing nearby is shown there: what is behind goes on behind what moved.
 
 // A camera: right and up as long as the tangents of half the picture, as shaders/scene.slang's Eye has them.
 struct Look
@@ -42,6 +45,7 @@ static const uint MADE = 32;    // the frame was made between the game's: its sc
 [[vk::binding(4)]] SamplerState smooth;
 [[vk::binding(5)]] StructuredBuffer<Warp> warps;
 [[vk::binding(6)]] Texture2D<float4> real; // the game's own frame: `frame` unless that was made between
+[[vk::binding(7)]] Texture2D<float> nearness; // of Specter's picture, as its motion: 1 / distance ahead, 0 the sky
 
 // The way through a point of a picture (0 to 1 across, from the upper left).
 float3 way(Look look, float2 at)
@@ -73,6 +77,13 @@ float2 moved(Warp warp, float2 at)
     return motion.Load(int3(pixel, 0)) / traced;
 }
 
+// How near what is at `at` is: 1 / its distance ahead, nought for the sky.
+float near(Warp warp, float2 at)
+{
+    float2 traced = warp.sizes2.zw;
+    return nearness.Load(int3(clamp(int2(at * traced), 0, int2(traced) - 1), 0));
+}
+
 // Whether what is at `at` moves with the camera: it stayed on screen while the camera turned.
 bool held(Warp warp, float2 at)
 {
@@ -82,6 +93,25 @@ bool held(Warp warp, float2 at)
     float turned = length(turning(warp, at) * traced);
     return turned > 2 && length(moved(warp, at) * traced) < 0.25 * turned;
 }
+
+// How far what is at `at` goes on in a frame of the game's (0 to 1, against the way it moved), less the camera's
+// turning when the mouse says that better.
+float2 carried(Warp warp, float2 at)
+{
+    float2 own = moved(warp, at);
+    if ((warp.flags & MOUSE) != 0)
+        own -= turning(warp, at);
+    return own;
+}
+
+// How far, in traced pixels, what is at `from` misses `start` when carried on.
+float misses(Warp warp, float2 start, float2 from)
+{
+    return length((start + warp.along * carried(warp, from) - from) * warp.sizes2.zw);
+}
+
+// How far around, in traced pixels, nearer things that come here are looked for.
+static const float AROUND[3] = { 3, 10, 24 };
 
 bool differs(float3 a, float3 b)
 {
@@ -122,12 +152,48 @@ void main(uint3 id: SV_DispatchThreadID)
         if (warp.along > 0 && (warp.flags & MOTION) != 0)
         {
             float2 start = from;
-            for (int step = 0; step < 3; step++)
+            for (int step = 0; step < 4; step++)
+                from = start + warp.along * carried(warp, from);
+            float2 traced = warp.sizes2.zw;
+            // Something nearer, from around, whose own motion brings it here, is in front of what the steps found
+            float nearest = misses(warp, start, from) <= 1 ? near(warp, from) : -1;
+            for (int ring = 0; ring < 3; ring++)
             {
-                float2 own = moved(warp, from);
-                if ((warp.flags & MOUSE) != 0)
-                    own -= turning(warp, from);
-                from = start + warp.along * own;
+                for (int around = 0; around < 8; around++)
+                {
+                    float angle = around * 0.7853982;
+                    float2 there = start + float2(cos(angle), sin(angle)) * AROUND[ring] / traced;
+                    if (near(warp, there) <= nearest)
+                        continue;
+                    float2 come = start + warp.along * carried(warp, there);
+                    float comeNear = near(warp, come);
+                    if (comeNear > nearest && misses(warp, start, come) <= 1)
+                    {
+                        nearest = comeNear;
+                        from = come;
+                    }
+                }
+            }
+            // Found no place: what is seen now was behind something in the game's frame. Of the places around, as far
+            // as the steps missed by, the farthest is shown.
+            float reach = misses(warp, start, from);
+            if (nearest < 0 && scene_known)
+            {
+                float2 best = from;
+                float nearest = near(warp, from);
+                for (int around = 0; around < 8; around++)
+                {
+                    float angle = around * 0.7853982;
+                    float2 there = from + float2(cos(angle), sin(angle)) * min(reach, 64) / traced;
+                    float thereNear = near(warp, there);
+                    if (thereNear < nearest)
+                    {
+                        nearest = thereNear;
+                        best = there;
+                    }
+                }
+                // (at the middle of its own texel: the fill never takes in some of what is near)
+                from = (floor(best * traced) + 0.5) / traced;
             }
         }
         // (the scene alone where there is Specter's picture: the panels over it stay out of the turned one)

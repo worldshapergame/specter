@@ -2239,6 +2239,7 @@ impl Shower {
                             real,
                             scene: taken.picture,
                             motion: taken.motion,
+                            depth: taken.images[2].1,
                             target: (target, extent),
                             params,
                         };

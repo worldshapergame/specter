@@ -300,9 +300,10 @@ pub(crate) struct Inputs {
     /// The frame as the game made it, or as it was made between the game's (then `real` is the game's own),
     pub frame: (vk::Image, vk::ImageView),
     pub real: (vk::Image, vk::ImageView),
-    /// Specter's own picture in it, and its motion,
+    /// Specter's own picture in it, its motion and how near things are (R32_SFLOAT, 1 / distance, the sky nought),
     pub scene: vk::ImageView,
     pub motion: vk::ImageView,
+    pub depth: vk::ImageView,
     pub target: (vk::Image, vk::Extent2D),
     pub params: Params,
 }
@@ -332,6 +333,7 @@ impl Warper {
                 binding(4, vk::DescriptorType::SAMPLER),
                 binding(5, vk::DescriptorType::STORAGE_BUFFER),
                 binding(6, vk::DescriptorType::SAMPLED_IMAGE),
+                binding(7, vk::DescriptorType::SAMPLED_IMAGE),
             ];
             let set_layout = device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -363,7 +365,7 @@ impl Warper {
                 vk::DescriptorPoolSize::default().ty(kind).descriptor_count(count * slots as u32)
             };
             let sizes = [
-                size(vk::DescriptorType::SAMPLED_IMAGE, 4),
+                size(vk::DescriptorType::SAMPLED_IMAGE, 5),
                 size(vk::DescriptorType::STORAGE_IMAGE, 1),
                 size(vk::DescriptorType::SAMPLER, 1),
                 size(vk::DescriptorType::STORAGE_BUFFER, 1),
@@ -443,6 +445,7 @@ impl Warper {
             let real_info = image_info(real_view);
             let scene_info = image_info(inputs.scene);
             let motion_info = image_info(inputs.motion);
+            let depth_info = image_info(inputs.depth);
             let output_info = image_info(output.view);
             let sampler_info = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
             let buffer_info = [vk::DescriptorBufferInfo::default()
@@ -461,6 +464,7 @@ impl Warper {
                 write(4, vk::DescriptorType::SAMPLER).image_info(&sampler_info),
                 write(5, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer_info),
                 write(6, vk::DescriptorType::SAMPLED_IMAGE).image_info(&real_info),
+                write(7, vk::DescriptorType::SAMPLED_IMAGE).image_info(&depth_info),
             ];
             device.update_descriptor_sets(&writes, &[]);
 
@@ -648,8 +652,9 @@ mod tests {
     #[ignore = "needs a Vulkan card"]
     fn the_kernel_turns_the_frame_as_a_pinhole_camera_does() {
         let (made, shown) = (turned(0.0, 0.0), turned(3f32.to_radians(), -2f32.to_radians()));
+        let case = Case { made, shown, along: 0.0, block: None };
         // SAFETY: all made there is freed there, after the card is idle.
-        let output = unsafe { warp_on_the_card(&made, &shown) }.expect("the card");
+        let output = unsafe { warp_on_the_card(&case) }.expect("the card");
         let (mut checked, mut worst) = (0, 0.0f32);
         let in_panel = |x: u32, y: u32| {
             (PANEL.0[0]..PANEL.0[1]).contains(&x) && (PANEL.1[0]..PANEL.1[1]).contains(&y)
@@ -692,12 +697,65 @@ mod tests {
         );
     }
 
-    /// Runs the warp of a ramp (red across, green down; a panel in blue) from `made` to `shown` on the first card,
-    /// and answers the RGBA8 bytes written.
+    /// Where the near block is in the game's frame, across and down, and how far it goes right in a frame.
+    const BLOCK: ([u32; 2], [u32; 2]) = ([60, 92], [40, 80]);
+    const BLOCK_MOVES: f32 = 8.0;
+
+    /// A frame made between the game's, half a frame on: a near block moving right over a far ramp is carried on
+    /// along its motion, in front of the ramp where it moves onto it, and what it moved off (which the game's frame
+    /// never saw) is filled from what is farther, not smeared from the block. Needs a Vulkan card: `cargo test -p specter-present --release -- --ignored`.
+    #[test]
+    #[ignore = "needs a Vulkan card"]
+    fn what_moved_off_the_far_things_is_filled_from_them() {
+        let still = turned(0.0, 0.0);
+        let case = Case { made: still, shown: still, along: 0.5, block: Some(BLOCK_MOVES) };
+        // SAFETY: all made there is freed there, after the card is idle.
+        let output = unsafe { warp_on_the_card(&case) }.expect("the card");
+        let on = (BLOCK_MOVES * case.along) as u32;
+        let (mut uncovered, mut carried) = (0, 0);
+        for y in BLOCK.1[0]..BLOCK.1[1] {
+            for x in BLOCK.0[0]..BLOCK.0[1] + on {
+                let pixel = &output[4 * (y * WIDE + x) as usize..][..4];
+                let got = |c: usize| f32::from(pixel[c]) / 255.0;
+                if x < BLOCK.0[0] + on {
+                    // What the block moved off: far, so the ramp's blue, not the block's
+                    assert!(
+                        (got(2) - 0.25).abs() <= 1.0 / 255.0,
+                        "pixel {x},{y} uncovered: {pixel:?}"
+                    );
+                    uncovered += 1;
+                } else {
+                    // The block, carried on: what was `on` to the left of it in the game's frame
+                    let want = (x - on) as f32 + 0.5;
+                    assert!(
+                        (got(0) - want / WIDE as f32).abs() <= 1.5 / 255.0
+                            && (got(2) - 1.0).abs() <= 1.0 / 255.0,
+                        "pixel {x},{y} on the block: {pixel:?}, want red {}",
+                        want / WIDE as f32
+                    );
+                    carried += 1;
+                }
+            }
+        }
+        eprintln!(
+            "{uncovered} pixels uncovered filled from what is farther, {carried} carried on with the block"
+        );
+    }
+
+    /// What the card is asked to warp: a ramp (red across, green down) seen by `made` and shown by `shown`, `along`
+    /// frames on; with a panel in blue, or else a near block in blue moving right by so many pixels a frame.
+    struct Case {
+        made: Camera,
+        shown: Camera,
+        along: f32,
+        block: Option<f32>,
+    }
+
+    /// Runs the warp of a case on the first card, and answers the RGBA8 bytes written.
     ///
     /// # Safety
     /// Plain Vulkan; all made is freed again.
-    unsafe fn warp_on_the_card(made: &Camera, shown: &Camera) -> Any<Vec<u8>> {
+    unsafe fn warp_on_the_card(case: &Case) -> Any<Vec<u8>> {
         // SAFETY: by the caller's word.
         unsafe {
             let entry = ash::Entry::load()?;
@@ -727,7 +785,7 @@ mod tests {
                     .enabled_features(&features);
                 let device = instance.create_device(physical, &info, None)?;
                 let memory = instance.get_physical_device_memory_properties(physical);
-                let result = run(&device, &memory, family, made, shown);
+                let result = run(&device, &memory, family, case);
                 device.destroy_device(None);
                 result
             })();
@@ -742,8 +800,7 @@ mod tests {
         device: &ash::Device,
         memory: &vk::PhysicalDeviceMemoryProperties,
         family: u32,
-        made: &Camera,
-        shown: &Camera,
+        case: &Case,
     ) -> Any<Vec<u8>> {
         // SAFETY: by the caller's word; the card is idle before anything is freed.
         unsafe {
@@ -754,29 +811,40 @@ mod tests {
             let frame = image(device, memory, &[], (extent, float4), sampled)?;
             let scene = image(device, memory, &[], (extent, float4), sampled)?;
             let motion = image(device, memory, &[], (extent, vk::Format::R32G32_SFLOAT), sampled)?;
+            let depth = image(device, memory, &[], (extent, vk::Format::R32_SFLOAT), sampled)?;
             let both = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
             let target = image(device, memory, &[], (extent, vk::Format::R8G8B8A8_UNORM), both)?;
             let size = 16 * texels as u64;
-            let upload = Mapped::new(device, memory, 3 * size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let upload = Mapped::new(device, memory, 4 * size, vk::BufferUsageFlags::TRANSFER_SRC)?;
             let download =
                 Mapped::new(device, memory, 4 * texels as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
-            let floats = std::slice::from_raw_parts_mut(upload.bytes.cast::<f32>(), 3 * 4 * texels);
+            let floats = std::slice::from_raw_parts_mut(upload.bytes.cast::<f32>(), 4 * 4 * texels);
             for y in 0..HIGH {
                 for x in 0..WIDE {
-                    let at = 4 * (y * WIDE + x) as usize;
+                    let number = (y * WIDE + x) as usize;
+                    let at = 4 * number;
                     let ramp = [(x as f32 + 0.5) / WIDE as f32, (y as f32 + 0.5) / HIGH as f32];
-                    let panel = (PANEL.0[0]..PANEL.0[1]).contains(&x)
-                        && (PANEL.1[0]..PANEL.1[1]).contains(&y);
-                    floats[at..at + 4].copy_from_slice(&[
-                        ramp[0],
-                        ramp[1],
-                        if panel { 1.0 } else { 0.25 },
-                        1.0,
-                    ]);
-                    floats[4 * texels + at..][..4].copy_from_slice(&[ramp[0], ramp[1], 0.25, 1.0]);
+                    let inside = |(across, down): ([u32; 2], [u32; 2])| {
+                        (across[0]..across[1]).contains(&x) && (down[0]..down[1]).contains(&y)
+                    };
+                    let blue = |inside| if inside { 1.0 } else { 0.25 };
+                    let (frame_blue, scene_blue) = match case.block {
+                        None => (blue(inside(PANEL)), 0.25),
+                        Some(_) => (blue(inside(BLOCK)), blue(inside(BLOCK))),
+                    };
+                    floats[at..at + 4].copy_from_slice(&[ramp[0], ramp[1], frame_blue, 1.0]);
+                    floats[4 * texels + at..][..4]
+                        .copy_from_slice(&[ramp[0], ramp[1], scene_blue, 1.0]);
+                    // The block moved right: it was to the left in the frame before; it is near, the ramp far
+                    if let Some(moves) = case.block.filter(|_| inside(BLOCK)) {
+                        floats[2 * 4 * texels + 2 * number] = -moves;
+                        floats[3 * 4 * texels + number] = 0.5;
+                    } else if case.block.is_some() {
+                        floats[3 * 4 * texels + number] = 0.01;
+                    }
                 }
             }
-            // (the motion stays nought: the buffer is made cleared)
+            // (where nothing is said, the motion and nearness stay nought: the buffer is made cleared)
             let pool = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(family),
                 None,
@@ -819,6 +887,7 @@ mod tests {
                 barrier(frame.image, undefined, filled),
                 barrier(scene.image, undefined, filled),
                 barrier(motion.image, undefined, filled),
+                barrier(depth.image, undefined, filled),
             ]);
             let copy = |at: u64| {
                 [vk::BufferImageCopy::default()
@@ -841,20 +910,28 @@ mod tests {
                 filled,
                 &copy(2 * size),
             );
+            device.cmd_copy_buffer_to_image(
+                commands,
+                upload.buffer,
+                depth.image,
+                filled,
+                &copy(3 * size),
+            );
             wait(&[
                 // (the frame as DXVK presents it)
                 barrier(frame.image, filled, vk::ImageLayout::PRESENT_SRC_KHR),
                 barrier(scene.image, filled, general),
                 barrier(motion.image, filled, general),
+                barrier(depth.image, filled, general),
             ]);
             let params = Params {
-                made: Look::of(made),
-                before: Look::of(made),
-                shown: Look::of(shown),
+                made: Look::of(&case.made),
+                before: Look::of(&case.made),
+                shown: Look::of(&case.shown),
                 sizes: [WIDE as f32, HIGH as f32, WIDE as f32, HIGH as f32],
                 sizes2: [WIDE as f32, HIGH as f32, WIDE as f32, HIGH as f32],
-                along: 0.0,
-                flags: SCENE,
+                along: case.along,
+                flags: if case.block.is_some() { SCENE | MOTION } else { SCENE },
                 pad: [0; 2],
             };
             let inputs = Inputs {
@@ -862,6 +939,7 @@ mod tests {
                 real: (frame.image, frame.view),
                 scene: scene.view,
                 motion: motion.view,
+                depth: depth.view,
                 target: (target.image, extent),
                 params,
             };
@@ -889,7 +967,7 @@ mod tests {
             device.destroy_command_pool(pool, None);
             upload.free(device);
             download.free(device);
-            for made in [frame, scene, motion, target] {
+            for made in [frame, scene, motion, depth, target] {
                 made.free(device);
             }
             Ok(bytes)
