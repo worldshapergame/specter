@@ -161,6 +161,20 @@ pub static KNOBS: &[Knob] = &[
         effect: Effect::Now,
         help: "Off shows the game's own picture, to compare.",
     },
+    // The menu's own glass, read by the menu alone
+    Knob {
+        name: "SPECTER_MENU_LOOK",
+        label: "Menu look",
+        section: "Specter",
+        kind: Kind::Choice(&[
+            (None, "liquid"),
+            (Some("shards"), "shards"),
+            (Some("plain"), "plain"),
+        ]),
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "Liquid: rainbow chrome that flows; shards: pieces of dichroic glass; plain: frosted glass.",
+    },
     // The picture
     Knob {
         name: "SPECTER_MODEL",

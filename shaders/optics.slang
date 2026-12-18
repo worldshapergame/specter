@@ -25,6 +25,77 @@ float dielectric(float upright, float eta, out float on)
     return 0.5 * (along * along + across * across);
 }
 
+// Complex numbers, for waves: how far along and how far behind.
+float2 waveTimes(float2 a, float2 b)
+{
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+float2 waveOver(float2 a, float2 b)
+{
+    return float2(a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y) / dot(b, b);
+}
+
+// The root whose real part is not below 0 (in a metal, the wave dies on the way in).
+float2 waveRoot(float2 z)
+{
+    float size = length(z);
+    float imaginary = sqrt(max(0.5 * (size - z.x), 0));
+    return float2(sqrt(max(0.5 * (size + z.x), 0)), z.y < 0 ? -imaginary : imaginary);
+}
+
+// What a smooth face under a coat thinner than light's waves gives back of light that swings every way, coming from air
+// at `upright`, at `wavelength` nanometres: optics.rs's coated, where it is tested. The coat is `pairs` pairs of layers,
+// `first` (nearer the air) and `second`, each its index and its thickness in nanometres, taking nothing; `under`: the n
+// and k of what the coat lies on, k 0 for a clear thing. (Each layer's matrix, and so all of them together, is real on
+// its diagonal and imaginary off it: four real numbers hold it, as `pairTimes` multiplies them. The pairs being alike,
+// one pair's is worked out and multiplied by itself.)
+float4 pairTimes(float4 a, float4 b)
+{
+    return float4(a.x * b.x - a.y * b.z, a.x * b.y + a.y * b.w, a.z * b.x + a.w * b.z, a.w * b.w - a.z * b.y);
+}
+
+float coated(float upright, float2 first, float2 second, uint pairs, float2 under, float wavelength)
+{
+    float c = clamp(upright, 1e-6, 1);
+    float sine2 = 1 - c * c;
+    float4 pairAlong = float4(1, 0, 0, 1);
+    float4 pairAcross = pairAlong;
+    for (uint k = 0; k < 2; k++)
+    {
+        float2 layer = first;
+        if (k == 1)
+            layer = second;
+        float inside = sqrt(max(1 - sine2 / (layer.x * layer.x), 1e-6));
+        float phase = 6.28318531 * layer.x * inside * layer.y / wavelength;
+        float on = cos(phase), side = sin(phase);
+        float2 admit = float2(layer.x * inside, layer.x / inside);
+        pairAlong = pairTimes(pairAlong, float4(on, side / admit.x, admit.x * side, on));
+        pairAcross = pairTimes(pairAcross, float4(on, side / admit.y, admit.y * side, on));
+    }
+    float4 along = pairAlong;
+    float4 across = pairAcross;
+    for (uint k = 1; k < pairs; k++)
+    {
+        along = pairTimes(along, pairAlong);
+        across = pairTimes(across, pairAcross);
+    }
+    float2 n = float2(under.x, -under.y);
+    float2 lean = waveRoot(float2(1, 0) - waveOver(float2(sine2, 0), waveTimes(n, n)));
+    float given = 0;
+    for (uint way = 0; way < 2; way++)
+    {
+        float4 m = way == 0 ? along : across;
+        float2 last = way == 0 ? waveTimes(n, lean) : waveOver(n, lean);
+        float first = way == 0 ? c : 1 / c;
+        float2 b = float2(m.x - m.y * last.y, m.y * last.x);
+        float2 d = float2(m.w * last.x, m.z + m.w * last.y);
+        float2 back = waveOver(first * b - d, first * b + d);
+        given += 0.5 * dot(back, back);
+    }
+    return given;
+}
+
 // Hoffman's term ("Generalization of Adobe's Fresnel model", 2023) at `upright`, 1 where it is most, at about 82 degrees
 // from straight: metals give back so much less than Schlick's curve says there, for what specter-core's metals.rs calls
 // their drop.
@@ -154,6 +225,20 @@ static const float WATER_ETA = WATER_N_HIGH.x;
 // Window glass (soda-lime, Rubin 1985: optics.rs's WINDOW): how many times slower light is in it at each wavelength.
 static const float4 WINDOW_N_LOW = float4(1.53518, 1.53314, 1.53076, 1.52802);
 static const float4 WINDOW_N_HIGH = float4(1.52553, 1.52343, 1.52209, 1.52072);
+
+// Titania laid down as a thin film, as in coatings (optics.rs's TITANIA), and fused silica (SILICA): their indices.
+static const float4 TITANIA_N_LOW = float4(2.62453, 2.57695, 2.52855, 2.48016);
+static const float4 TITANIA_N_HIGH = float4(2.44150, 2.41226, 2.39507, 2.37857);
+static const float4 SILICA_N_LOW = float4(1.46833, 1.46660, 1.46459, 1.46230);
+static const float4 SILICA_N_HIGH = float4(1.46023, 1.45850, 1.45740, 1.45627);
+// Titanium (optics.rs's TITANIUM): its n and k.
+static const float4 TITANIUM_N_LOW = float4(2.1575, 2.2280, 2.3013, 2.3744);
+static const float4 TITANIUM_N_HIGH = float4(2.5168, 2.6090, 2.6764, 2.7622);
+static const float4 TITANIUM_K_LOW = float4(2.9875, 3.0190, 3.0774, 3.2095);
+static const float4 TITANIUM_K_HIGH = float4(3.3994, 3.5977, 3.7284, 3.8426);
+// The eight wavelengths, in nanometres (spectral.rs's WAVELENGTHS).
+static const float4 WAVELENGTHS_LOW = float4(417.5, 437.0, 463.5, 500.5);
+static const float4 WAVELENGTHS_HIGH = float4(542.5, 586.5, 620.0, 660.0);
 
 // The wavelengths a way carries, as Parting has them: all eight, from the first up to but not the ninth.
 static const uint ALL_BANDS = 8 << 4;

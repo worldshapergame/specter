@@ -6,7 +6,9 @@
 //! copy the panel back. Copying through a surface of its own keeps the menu off the back buffer's format and samples.
 //!
 //! For tests without anyone at the keyboard: `SPECTER_UI=open` opens it at once, and `SPECTER_UI_SCRIPT` names a file
-//! of steps it takes as if they were pressed, one line each (see [`Step`]).
+//! of steps it takes as if they were pressed, one line each (see [`Step`]). To time its parts, `SPECTER_UI_PARTS`
+//! names those of the glass to draw, by commas: `frame`, `body` (what lies between the frame and the plates), `parts`
+//! (knobs, switches and plaques), or `none`; all unless it says.
 
 mod canvas;
 pub mod input;
@@ -153,6 +155,41 @@ pub struct Menu {
     script: VecDeque<Step>,
     waiting: u32,
     broken: bool,
+    /// Which parts of the glass are drawn (paint.rs's `Job::parts`).
+    parts: u32,
+    /// When the menu was last opened: its glass moves from then on.
+    began: Instant,
+    /// How the glass is tilted towards the pointer, each way -1 to 1, eased.
+    tilt: (f32, f32),
+}
+
+/// Which parts of the glass `SPECTER_UI_PARTS` asks for: 1 the frame, 2 the body, 4 the small parts; all unless it
+/// says otherwise.
+fn parts(asked: Option<&str>) -> u32 {
+    let Some(asked) = asked else { return 7 };
+    asked.split(',').fold(0, |parts, word| {
+        parts
+            | match word.trim() {
+                "frame" => 1,
+                "body" => 2,
+                "parts" => 4,
+                "all" => 7,
+                _ => 0,
+            }
+    })
+}
+
+/// How long the glass's tilt takes to go most of the way to the pointer.
+const TILT_EASE: f32 = 0.35;
+/// How long the light the glass shows takes to go once round.
+const DRIFT: f32 = 12.0;
+/// The glass's clock goes back to 0 so often, so it keeps its precision.
+const CLOCK_WRAP: f32 = 3600.0;
+
+/// How the glass leans towards the pointer at `pointer` on a panel of this size, each way -1 to 1.
+fn leaning((x, y): (f32, f32), (width, height): (f32, f32)) -> (f32, f32) {
+    let way = |at: f32, size: f32| ((at - size * 0.5) / (size * 0.5).max(1.0)).clamp(-1.0, 1.0);
+    (way(x, width), way(y, height))
 }
 
 impl Menu {
@@ -176,6 +213,9 @@ impl Menu {
             script: VecDeque::new(),
             waiting: 0,
             broken: false,
+            parts: parts(std::env::var("SPECTER_UI_PARTS").ok().as_deref()),
+            began: Instant::now(),
+            tilt: (0.0, 0.0),
         };
         if std::env::var("SPECTER_UI").is_ok_and(|value| value == "open") {
             menu.script.push_back(Step::Event(Event::Toggle));
@@ -242,6 +282,7 @@ impl Menu {
         if let Some(ui) = &mut self.ui {
             ui.opened(now);
         }
+        (self.began, self.tilt) = (now, (0.0, 0.0));
     }
 
     /// The steps of the script up to the next wait.
@@ -334,12 +375,24 @@ impl Menu {
         let canvas = &ui.canvas;
         let row = canvas.width as usize * 4;
         let rows = rows.map(|(first, last)| {
-            (first, canvas.pixels[first as usize * row..last as usize * row].to_vec())
+            let rows = first as usize * row..last as usize * row;
+            (first, canvas.pixels[rows.clone()].to_vec(), canvas.relief[rows].to_vec())
         });
         let pointer = ui.pointer();
         let seen = f32::from_bits(self.seen.load(Relaxed));
         let since = now.duration_since(self.light.1).as_secs_f32();
         self.light = (glass_way(self.light.0, seen, since), now);
+        let want = leaning(pointer, (wide as f32, high as f32));
+        let eased = 1.0 - (-since.min(0.25) / TILT_EASE).exp();
+        self.tilt.0 += (want.0 - self.tilt.0) * eased;
+        self.tilt.1 += (want.1 - self.tilt.1) * eased;
+        let clock = now.duration_since(self.began).as_secs_f32() % CLOCK_WRAP;
+        // (the eye is before the middle of the screen, as far from it as the screen is wide and a fifth)
+        let eye = [
+            screen.0 as f32 * 0.5 - take[0] as f32,
+            screen.1 as f32 * 0.5 - take[1] as f32,
+            screen.0 as f32 * 1.2,
+        ];
         let job = Job {
             painter: self.painter.clone(),
             size,
@@ -350,6 +403,14 @@ impl Menu {
             scale: ui.scale(),
             packing: 0,
             light: self.light.0,
+            cut: ui.cut(),
+            look: ui.look(),
+            parts: self.parts,
+            frame: ui.frame_width(),
+            time: clock,
+            eye,
+            drift: (clock / DRIFT).fract() * std::f32::consts::TAU,
+            tilt: [self.tilt.0, self.tilt.1],
         };
         let from =
             [corner.0 as i32, corner.1 as i32, corner.0 as i32 + wide, corner.1 as i32 + high];
@@ -393,7 +454,24 @@ impl Drop for Menu {
 
 #[cfg(test)]
 mod tests {
-    use super::glass_way;
+    use super::{glass_way, leaning, parts};
+
+    #[test]
+    fn parts_asked() {
+        assert_eq!(parts(None), 7);
+        assert_eq!(parts(Some("none")), 0);
+        assert_eq!(parts(Some("frame")), 1);
+        assert_eq!(parts(Some("body, parts")), 6);
+        assert_eq!(parts(Some("all")), 7);
+    }
+
+    #[test]
+    fn glass_leans_to_the_pointer() {
+        assert_eq!(leaning((50.0, 100.0), (100.0, 200.0)), (0.0, 0.0));
+        assert_eq!(leaning((0.0, 200.0), (100.0, 200.0)), (-1.0, 1.0));
+        // (past the panel it leans no further)
+        assert_eq!(leaning((500.0, -50.0), (100.0, 200.0)), (1.0, -1.0));
+    }
 
     #[test]
     fn glass_turns_only_when_clear() {

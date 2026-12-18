@@ -65,6 +65,12 @@ pub const DIAMOND: Clear = Clear {
     n: [2.45671, 2.44957, 2.44140, 2.43225, 2.42419, 2.41763, 2.41358, 2.40956],
     takes: [0.0; 8],
 };
+/// Titania laid down as a thin film (Siefke and others 2016), as in coatings. What it takes counts only over metres; over
+/// the fraction of a micrometre a coat is, it takes less than a thousandth even of the bluest.
+pub const TITANIA: Clear = Clear {
+    n: [2.62453, 2.57695, 2.52855, 2.48016, 2.44150, 2.41226, 2.39507, 2.37857],
+    takes: [4577.627, 998.4312, 154.3738, 15.8978, 1.7584, 0.2447, 0.0653, 0.0150],
+};
 pub const SILVER: Metal = Metal {
     n: [0.0476, 0.0400, 0.0461, 0.0500, 0.0578, 0.0513, 0.0593, 0.0499],
     k: [2.3193, 2.5225, 2.7854, 3.1343, 3.5266, 3.8941, 4.1759, 4.4868],
@@ -133,6 +139,106 @@ pub fn conductor(upright: f32, n: f32, k: f32) -> f32 {
     let (top, side) = (c2 * both + s2 * s2, side * s2);
     let across = along * (top - side) / (top + side);
     0.5 * (along + across)
+}
+
+/// One layer of a coat thinner than light's waves: how many times slower light is in it, and how thick it is in
+/// nanometres. What each face of the coat gives back meets the rest again and adds to it or cancels it, by how far behind
+/// it is in its wave, and so by wavelength: the colours of soap bubbles, of oil on water, of anodised titanium and of
+/// dichroic glass. A layer is taken to take nothing on the way (see [`TITANIA`]).
+pub type Layer = (f32, f32);
+
+/// What a smooth face under a coat of `layers` (from the air down) gives back of light that swings every way, coming from
+/// air at `upright` (the cosine of its angle to the normal), at `wavelength` nanometres. `under`: the n and k of what the
+/// coat lies on, k 0 for a clear thing. By Abeles's matrices (Born and Wolf, Principles of Optics, 1.6; Macleod,
+/// Thin-Film Optical Filters, 2.2), for light swinging along the faces and across them. With no layers it is
+/// [`dielectric`] or [`conductor`].
+pub fn coated(upright: f32, layers: &[Layer], under: (f32, f32), wavelength: f32) -> f32 {
+    let c = f64::from(upright.clamp(1e-6, 1.0));
+    let sine2 = Wave(1.0 - c * c, 0.0);
+    // (how a layer of index `n` leans light coming from air at this angle: the cosine of its way in it)
+    let leaning = |n: Wave| (Wave(1.0, 0.0) - sine2 / (n * n)).root();
+    let below = Wave(f64::from(under.0), -f64::from(under.1));
+    let below_cos = leaning(below);
+    let mut given = 0.0;
+    for along in [true, false] {
+        // (each medium's admittance: how much of a wave's push goes on as its pull, for each way of swinging)
+        let admits = |n: Wave, cos: Wave| if along { n * cos } else { n / cos };
+        let mut matrix = [[Wave(1.0, 0.0), Wave(0.0, 0.0)], [Wave(0.0, 0.0), Wave(1.0, 0.0)]];
+        for &(n, thick) in layers {
+            let n = Wave(f64::from(n), 0.0);
+            let cos = leaning(n);
+            let admit = admits(n, cos);
+            let phase = n
+                * cos
+                * Wave(std::f64::consts::TAU * f64::from(thick) / f64::from(wavelength), 0.0);
+            let (on, side) = (phase.cos(), phase.sin());
+            let layer = [[on, Wave(0.0, 1.0) * side / admit], [Wave(0.0, 1.0) * admit * side, on]];
+            matrix = std::array::from_fn(|i| {
+                std::array::from_fn(|j| matrix[i][0] * layer[0][j] + matrix[i][1] * layer[1][j])
+            });
+        }
+        let last = admits(below, below_cos);
+        let b = matrix[0][0] + matrix[0][1] * last;
+        let d = matrix[1][0] + matrix[1][1] * last;
+        let first = admits(Wave(1.0, 0.0), Wave(c, 0.0));
+        let back = (first * b - d) / (first * b + d);
+        given += 0.5 * (back.0 * back.0 + back.1 * back.1);
+    }
+    given as f32
+}
+
+/// A complex number, for waves: how far along and how far behind.
+#[derive(Debug, Clone, Copy)]
+struct Wave(f64, f64);
+
+impl std::ops::Add for Wave {
+    type Output = Wave;
+    fn add(self, other: Wave) -> Wave {
+        Wave(self.0 + other.0, self.1 + other.1)
+    }
+}
+
+impl std::ops::Sub for Wave {
+    type Output = Wave;
+    fn sub(self, other: Wave) -> Wave {
+        Wave(self.0 - other.0, self.1 - other.1)
+    }
+}
+
+impl std::ops::Mul for Wave {
+    type Output = Wave;
+    fn mul(self, other: Wave) -> Wave {
+        Wave(self.0 * other.0 - self.1 * other.1, self.0 * other.1 + self.1 * other.0)
+    }
+}
+
+impl std::ops::Div for Wave {
+    type Output = Wave;
+    fn div(self, other: Wave) -> Wave {
+        let size = other.0 * other.0 + other.1 * other.1;
+        Wave(
+            (self.0 * other.0 + self.1 * other.1) / size,
+            (self.1 * other.0 - self.0 * other.1) / size,
+        )
+    }
+}
+
+impl Wave {
+    /// The root whose real part is not below 0 (in a metal, the wave dies on the way in).
+    fn root(self) -> Wave {
+        let size = self.0.hypot(self.1);
+        let real = (0.5 * (size + self.0)).max(0.0).sqrt();
+        let imaginary = (0.5 * (size - self.0)).max(0.0).sqrt();
+        Wave(real, if self.1 < 0.0 { -imaginary } else { imaginary })
+    }
+
+    fn cos(self) -> Wave {
+        Wave(self.0.cos() * self.1.cosh(), -self.0.sin() * self.1.sinh())
+    }
+
+    fn sin(self) -> Wave {
+        Wave(self.0.sin() * self.1.cosh(), self.0.cos() * self.1.sinh())
+    }
 }
 
 /// The way light goes on beyond a face: `way` comes in towards it, `normal` faces where it comes from, and `eta` is as for
@@ -390,6 +496,48 @@ mod tests {
             let x = 1.0 / (nm / 1000.0).powi(2);
             a + b * x + c * x * x
         }
+    }
+
+    #[test]
+    fn bare_faces_are_fresnel() {
+        // (a coat of nothing, or of layers no thicker than nothing, is no coat)
+        for upright in [1.0, 0.8, 0.5, 0.2] {
+            for nm in [417.5, 542.5, 660.0] {
+                let glass = dielectric(upright, 1.52);
+                for layers in [&[][..], &[(2.4, 0.0), (1.46, 0.0)][..]] {
+                    let coat = coated(upright, layers, (1.52, 0.0), nm);
+                    assert!((coat - glass).abs() < 1e-5, "{coat} against {glass} at {upright}");
+                }
+                let metal = conductor(upright, 3.12, 3.33);
+                let coat = coated(upright, &[], (3.12, 3.33), nm);
+                assert!((coat - metal).abs() < 1e-4, "{coat} against {metal} at {upright}");
+            }
+        }
+    }
+
+    #[test]
+    fn quarter_and_half_waves() {
+        // A layer a quarter of a wave thick (in it) gives back ((n0 ns - n1^2) / (n0 ns + n1^2))^2 straight on: the
+        // textbook antireflection coat. One half a wave thick is as if it were not there.
+        let (n1, ns, nm) = (1.38, 1.52, 550.0);
+        let quarter = coated(1.0, &[(n1, nm / (4.0 * n1))], (ns, 0.0), nm);
+        let want = ((ns - n1 * n1) / (ns + n1 * n1)).powi(2);
+        assert!((quarter - want).abs() < 1e-6, "{quarter} against {want}");
+        let half = coated(1.0, &[(TITANIA.n[4], nm / (2.0 * TITANIA.n[4]))], (ns, 0.0), nm);
+        assert!((half - dielectric(1.0, ns)).abs() < 1e-6, "{half}");
+        // Pairs of quarter waves of titania and silica give back nearly all of their wavelength: a dichroic mirror
+        let pairs: Vec<Layer> = (0..4)
+            .flat_map(|_| {
+                [
+                    (TITANIA.n[4], 542.5 / (4.0 * TITANIA.n[4])),
+                    (SILICA.n[4], 542.5 / (4.0 * SILICA.n[4])),
+                ]
+            })
+            .collect();
+        let mirror = coated(1.0, &pairs, (WINDOW.n[4], 0.0), 542.5);
+        assert!(mirror > 0.9 && mirror <= 1.0, "{mirror}");
+        let away = coated(1.0, &pairs, (WINDOW.n[0], 0.0), 417.5);
+        assert!(away < mirror * 0.5, "{away} at 417.5 nm against {mirror}");
     }
 
     #[test]
@@ -672,6 +820,11 @@ mod tests {
         assert_eq!(eight("WATER_TAKES"), WATER.takes);
         assert_eq!(eight("WINDOW_TAKES"), WINDOW.takes);
         assert_eq!(eight("WINDOW_N"), WINDOW.n);
+        assert_eq!(eight("TITANIA_N"), TITANIA.n);
+        assert_eq!(eight("SILICA_N"), SILICA.n);
+        assert_eq!(eight("TITANIUM_N"), TITANIUM.n);
+        assert_eq!(eight("TITANIUM_K"), TITANIUM.k);
+        assert_eq!(eight("WAVELENGTHS"), WAVELENGTHS);
         assert_eq!(four("FIT_HOFFMAN"), FIT_HOFFMAN);
         assert_eq!(four("FIT_BESIDES"), FIT_BESIDES);
         let one = |name: &str| -> f32 {

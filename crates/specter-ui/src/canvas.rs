@@ -1,5 +1,10 @@
 //! What the menu draws, as the card takes it: four bytes to a pixel, each the coverage of one kind of mark. The colours
 //! are decided on the card, from what lies behind each pixel; here there are only shapes and how much they cover.
+//!
+//! Beside the marks, the shape of the glass the panel is (its `relief`): for each pixel, how a face there leans and how
+//! much of the pixel it covers, and how much of it is a frosted plate for words to lie on. Things shaped as stones
+//! have a flat table in the middle and around it a ring of faces, each leaning away from the table towards its own edge
+//! of the outline: cut flat (a gem), or rounding over (a bead), as `smooth` says.
 
 /// The kinds of mark, by their byte in a pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +23,14 @@ pub struct Canvas {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    /// Four bytes to a pixel: how the face there leans across the screen, as the sine of its lean towards the side it
+    /// falls away to (each of the two 128 and 127 times it), how much of the pixel is a plate, and how much of it the
+    /// face covers.
+    pub relief: Vec<u8>,
+    /// Stones round over from their table to their outline, as beads, instead of being cut in flat faces.
+    pub smooth: bool,
+    /// Stones cover their tables too, with no lean there; else only their ring of faces.
+    pub tables: bool,
     /// What may be drawn on now: left, top, right, bottom.
     clip: [f32; 4],
     /// The rows drawn anew since they were last taken.
@@ -26,12 +39,18 @@ pub struct Canvas {
 
 const SQRT_HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
+/// How far inside one edge of an outline a point is, and which way that edge faces out.
+type Edge = (f32, [f32; 2]);
+
 impl Canvas {
     pub fn new(width: u32, height: u32) -> Self {
         Canvas {
             width,
             height,
             pixels: vec![0; width as usize * height as usize * 4],
+            relief: vec![0; width as usize * height as usize * 4],
+            smooth: false,
+            tables: false,
             clip: [0.0, 0.0, width as f32, height as f32],
             dirty: Some((0, height)),
         }
@@ -42,6 +61,7 @@ impl Canvas {
         let (top, bottom) = (top.min(self.height), bottom.min(self.height));
         let row = self.width as usize * 4;
         self.pixels[top as usize * row..bottom as usize * row].fill(0);
+        self.relief[top as usize * row..bottom as usize * row].fill(0);
         self.clip = [0.0, top as f32, self.width as f32, bottom as f32];
         self.dirty = match self.dirty {
             Some((from, to)) => Some((from.min(top), to.max(bottom))),
@@ -99,9 +119,9 @@ impl Canvas {
         *pixel = (*pixel).max(value);
     }
 
-    /// What lies between rows `from` and `to` (either way round) fades out towards `to`, in these marks only: what
-    /// scrolls past an edge goes softly instead of being cut. Only rows that may be drawn on now are touched, so none
-    /// fades twice.
+    /// What lies between rows `from` and `to` (either way round) fades out towards `to`, in these marks only, and the
+    /// faces cut there: what scrolls past an edge goes softly instead of being cut. Only rows that may be drawn on now
+    /// are touched, so none fades twice.
     pub fn fade(&mut self, from: f32, to: f32, marks: &[Mark]) {
         let (_, rows) = self.span([0.0, from.min(to), self.width as f32, from.max(to)]);
         for y in rows {
@@ -113,6 +133,11 @@ impl Canvas {
                 for &mark in marks {
                     let value = &mut pixel[mark as usize];
                     *value = (*value as f32 * kept + 0.5) as u8;
+                }
+            }
+            for pixel in self.relief[row..row + self.width as usize * 4].chunks_exact_mut(4) {
+                for at in [2, 3] {
+                    pixel[at] = (pixel[at] as f32 * kept + 0.5) as u8;
                 }
             }
         }
@@ -141,6 +166,115 @@ impl Canvas {
         sides.min((corners - cut) * SQRT_HALF)
     }
 
+    /// The same for each of its eight edges, with the way each faces out.
+    fn cut_edges(area: [f32; 4], cut: f32, x: f32, y: f32) -> [Edge; 8] {
+        let (left, top, right, bottom) = (x - area[0], y - area[1], area[2] - x, area[3] - y);
+        let corner = |a: f32, b: f32| (a + b - cut) * SQRT_HALF;
+        let h = SQRT_HALF;
+        [
+            (left, [-1.0, 0.0]),
+            (top, [0.0, -1.0]),
+            (right, [1.0, 0.0]),
+            (bottom, [0.0, 1.0]),
+            (corner(left, top), [-h, -h]),
+            (corner(right, top), [h, -h]),
+            (corner(left, bottom), [-h, h]),
+            (corner(right, bottom), [h, h]),
+        ]
+    }
+
+    /// Covers a pixel with a polished face leaning `lean` (as `relief` keeps it), where less of it is covered already.
+    fn lean(&mut self, x: i32, y: i32, lean: [f32; 2], amount: f32) {
+        if amount <= 0.0 {
+            return;
+        }
+        let at = (y as usize * self.width as usize + x as usize) * 4;
+        let value = (amount.min(1.0) * 255.0 + 0.5) as u8;
+        let pixel = &mut self.relief[at..at + 4];
+        if value >= pixel[3] {
+            let byte = |sine: f32| (128.0 + 127.0 * sine.clamp(-1.0, 1.0)).round() as u8;
+            (pixel[0], pixel[1], pixel[3]) = (byte(lean[0]), byte(lean[1]), value);
+        }
+    }
+
+    /// Cuts a stone within `area` whose outline `edges` gives for each point: a ring of faces `width` pixels wide inside
+    /// the outline, each leaning so that the sine of its lean is `lean`, away from the table towards its own edge.
+    /// Where two faces meet, a pixel takes some of each, by how close it is to the other. Smooth, each leans the more
+    /// the nearer the outline, from none at the table.
+    fn stone(
+        &mut self,
+        area: [f32; 4],
+        edges: impl Fn(f32, f32) -> Vec<Edge>,
+        width: f32,
+        lean: f32,
+        amount: f32,
+    ) {
+        let (columns, rows) = self.span(area);
+        for y in rows {
+            for x in columns.clone() {
+                let all = edges(x as f32 + 0.5, y as f32 + 0.5);
+                let (mut near, mut next) = ((f32::MAX, [0.0; 2]), (f32::MAX, [0.0; 2]));
+                for edge in all {
+                    if edge.0 < near.0 {
+                        (next, near) = (near, edge);
+                    } else if edge.0 < next.0 {
+                        next = edge;
+                    }
+                }
+                let inside = near.0;
+                let whole = (inside + 0.5).clamp(0.0, 1.0);
+                let ring = whole - (inside + 0.5 - width).clamp(0.0, 1.0);
+                let band = if self.tables { whole } else { ring };
+                if band <= 0.0 {
+                    continue;
+                }
+                let mine = (0.5 + 0.5 * (next.0 - inside)).clamp(0.5, 1.0);
+                let way: [f32; 2] =
+                    std::array::from_fn(|i| mine * near.1[i] + (1.0 - mine) * next.1[i]);
+                let steep = if self.smooth {
+                    let over = ((width - inside) / width.max(1e-3)).clamp(0.0, 1.0);
+                    lean * over.sqrt()
+                } else {
+                    lean
+                };
+                // (on the table, none)
+                let steep = steep * ring / band;
+                self.lean(x, y, way.map(|w| w * steep), amount * band);
+            }
+        }
+    }
+
+    /// A stone cut as a rectangle with its corners cut off (`cut_rect`'s outline): a step cut.
+    pub fn cut_stone(&mut self, area: [f32; 4], cut: f32, width: f32, lean: f32, amount: f32) {
+        self.stone(area, |x, y| Self::cut_edges(area, cut, x, y).to_vec(), width, lean, amount);
+    }
+
+    /// A stone cut as a regular polygon of `sides` sides around `centre`, `radius` from it to the middle of each side,
+    /// the first side facing right.
+    pub fn round_stone(
+        &mut self,
+        centre: (f32, f32),
+        radius: f32,
+        sides: u32,
+        width: f32,
+        lean: f32,
+        amount: f32,
+    ) {
+        let reach = radius / (std::f32::consts::PI / sides as f32).cos();
+        let area = [centre.0 - reach, centre.1 - reach, centre.0 + reach, centre.1 + reach];
+        let ways: Vec<[f32; 2]> = (0..sides)
+            .map(|side| {
+                let angle = std::f32::consts::TAU * side as f32 / sides as f32;
+                [angle.cos(), angle.sin()]
+            })
+            .collect();
+        let edges = |x: f32, y: f32| {
+            let (dx, dy) = (x - centre.0, y - centre.1);
+            ways.iter().map(|way| (radius - dx * way[0] - dy * way[1], *way)).collect()
+        };
+        self.stone(area, edges, width, lean, amount);
+    }
+
     /// A rectangle with its corners cut off, as an emerald is cut.
     pub fn cut_rect(&mut self, area: [f32; 4], cut: f32, mark: Mark, amount: f32) {
         let (columns, rows) = self.span(area);
@@ -148,6 +282,19 @@ impl Canvas {
             for x in columns.clone() {
                 let inside = Self::inside_cut(area, cut, x as f32 + 0.5, y as f32 + 0.5);
                 self.cover(x, y, mark, amount * (inside + 0.5).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    /// A frosted plate for words to lie on, as `cut_rect` outlines it.
+    pub fn plate(&mut self, area: [f32; 4], cut: f32, amount: f32) {
+        let (columns, rows) = self.span(area);
+        for y in rows {
+            for x in columns.clone() {
+                let inside = Self::inside_cut(area, cut, x as f32 + 0.5, y as f32 + 0.5);
+                let value = (amount * (inside + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let at = (y as usize * self.width as usize + x as usize) * 4 + 2;
+                self.relief[at] = self.relief[at].max(value);
             }
         }
     }
@@ -232,5 +379,39 @@ mod tests {
         assert_eq!(at(&canvas, 20, 11, Mark::Ink), 128);
         assert_eq!(canvas.take_dirty(), Some((0, 30)));
         assert_eq!(canvas.take_dirty(), None);
+    }
+
+    fn face(canvas: &Canvas, x: u32, y: u32) -> ([f32; 2], u8) {
+        let at = ((y * canvas.width + x) * 4) as usize;
+        let sine = |byte: u8| (f32::from(byte) - 128.0) / 127.0;
+        let pixel = &canvas.relief[at..at + 4];
+        ([sine(pixel[0]), sine(pixel[1])], pixel[3])
+    }
+
+    #[test]
+    fn stones_lean_out() {
+        let mut canvas = Canvas::new(40, 30);
+        canvas.begin(0, 30);
+        canvas.cut_stone([2.0, 2.0, 38.0, 28.0], 4.0, 3.0, 0.5, 1.0);
+        // Each face of the ring leans out towards its own edge; the table and what is outside have none
+        let (left, cover) = face(&canvas, 3, 15);
+        assert_eq!(cover, 255);
+        assert!((left[0] + 0.5).abs() < 0.01 && left[1].abs() < 0.01, "{left:?}");
+        let (bottom, _) = face(&canvas, 20, 26);
+        assert!(bottom[0].abs() < 0.01 && (bottom[1] - 0.5).abs() < 0.01, "{bottom:?}");
+        assert_eq!(face(&canvas, 20, 15).1, 0);
+        assert_eq!(face(&canvas, 1, 15).1, 0);
+        // A cut corner leans both ways
+        let (corner, _) = face(&canvas, 4, 4);
+        assert!(corner[0] < -0.3 && corner[1] < -0.3, "{corner:?}");
+        // An octagon's faces lean away from its middle
+        canvas.begin(0, 30);
+        canvas.round_stone((20.0, 15.0), 8.0, 8, 2.5, 0.6, 1.0);
+        let (right, cover) = face(&canvas, 27, 15);
+        assert!(cover > 200 && right[0] > 0.4, "{right:?} {cover}");
+        assert_eq!(face(&canvas, 20, 15).1, 0);
+        // The rows begun again lose their faces
+        canvas.begin(0, 30);
+        assert_eq!(face(&canvas, 27, 15).1, 0);
     }
 }

@@ -26,8 +26,11 @@ const HOVER: f32 = 0.07;
 const HELD: f32 = 0.16;
 const SELECTED: f32 = 0.20;
 const PANEL_EDGE: f32 = 0.45;
-const TRACK: f32 = 0.10;
+const TRACK: f32 = 0.30;
 const FILL: f32 = 0.34;
+/// A slider's track up to its value: set, and left as it usually is.
+const TRACK_SET: f32 = 0.85;
+const TRACK_USUAL: f32 = 0.55;
 const HANDLE: f32 = 0.95;
 const TOGGLE_TRACK: f32 = 0.12;
 const TOGGLE_EDGE: f32 = 0.35;
@@ -36,6 +39,24 @@ const DISABLED: f32 = 0.35;
 const DIVIDER: f32 = 0.22;
 const HEADER: f32 = 0.10;
 const THUMB: f32 = 0.30;
+/// The ink over a knob's faces, to show its shape where nothing behind shows them.
+const KNOB_VEIL: f32 = 0.25;
+
+/// How far the panel's corners are cut off.
+const CUT: f32 = 10.0;
+/// How wide the plain panel's rim of faces is (menu.slang's RIM_OUTER and RIM_INNER): rows lie inside it.
+const RIM: f32 = 10.0;
+/// How wide the frame of the liquid and shard looks is (menu.slang's frame): rows lie inside it.
+const FRAME: f32 = 16.0;
+/// How far a plate reaches round its words, and how far its corners are cut.
+const PLATE_PAD: f32 = 4.0;
+const PLATE_CUT: f32 = 3.0;
+/// The small things cut in the crystal: how steeply their faces lean (sines: 30 degrees for plaques, 40 for knobs and
+/// switches) and how wide their rings of faces are.
+const PLAQUE_LEAN: f32 = 0.5;
+const KNOB_LEAN: f32 = 0.642_787_6;
+const PLAQUE_FACES: f32 = 2.0;
+const KNOB_FACES: f32 = 2.0;
 
 /// The section whose knobs are always shown, above the presets.
 const ALWAYS: &str = "Specter";
@@ -128,6 +149,13 @@ pub struct Ui {
     times_drawn: Instant,
     /// The spots are being made anew.
     full: bool,
+    /// As the look last drawn has them: the frame's width, how far words keep from the panel's sides, and how far
+    /// the head is moved down from where the plain look has it.
+    frame: f32,
+    pad: f32,
+    head: f32,
+    /// Words lie on plates.
+    plates: bool,
 }
 
 /// Where a value lies on a slider, 0 to 1.
@@ -193,6 +221,10 @@ impl Ui {
             help_shown: false,
             times_drawn: now,
             full: false,
+            frame: RIM,
+            pad: 14.0,
+            head: 0.0,
+            plates: false,
         };
         ui.fit(screen);
         Ok(ui)
@@ -218,6 +250,25 @@ impl Ui {
 
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// How far the panel's corners are cut off, in pixels.
+    pub fn cut(&self) -> f32 {
+        CUT * self.scale
+    }
+
+    /// The menu's own look (`SPECTER_MENU_LOOK`): 0 plain frosted glass, 1 liquid, 2 shards.
+    pub fn look(&self) -> u32 {
+        match settings::knob("SPECTER_MENU_LOOK").and_then(|knob| self.value(knob)).as_deref() {
+            Some("plain") => 0,
+            Some("shards") => 2,
+            _ => 1,
+        }
+    }
+
+    /// How wide the panel's frame is, in pixels: rows lie inside it.
+    pub fn frame_width(&self) -> f32 {
+        (if self.look() == 0 { RIM } else { FRAME }) * self.scale
     }
 
     pub fn typing(&self) -> bool {
@@ -648,7 +699,7 @@ impl Ui {
 
     fn times_band(&self) -> (u32, u32) {
         let s = self.scale;
-        ((38.0 * s).floor() as u32, (114.0 * s).ceil() as u32)
+        ((38.0 * s + self.head).floor() as u32, (114.0 * s + self.head).ceil() as u32)
     }
 
     fn spot(&mut self, area: [f32; 4], hit: Hit) {
@@ -667,7 +718,24 @@ impl Ui {
     }
 
     fn write(&mut self, text: &str, at: (f32, f32), style: Style, amount: f32) -> f32 {
-        self.fonts.draw(&mut self.canvas, text, at, style, Mark::Ink, amount)
+        let wide = self.fonts.draw(&mut self.canvas, text, at, style, Mark::Ink, amount);
+        self.plate(at, wide, style);
+        wide
+    }
+
+    /// The plate under words this wide from `at` on their baseline, in the looks that have them.
+    fn plate(&mut self, (x, y): (f32, f32), wide: f32, style: Style) {
+        if self.plates && wide > 0.0 {
+            let s = self.scale;
+            let (side, over) = (PLATE_PAD * s, PLATE_PAD * 0.75 * s);
+            let area = [
+                x - side,
+                y - 0.78 * style.size - over,
+                x + wide + side,
+                y + 0.26 * style.size + over,
+            ];
+            self.canvas.plate(area, PLATE_CUT * s, 1.0);
+        }
     }
 
     fn write_right(&mut self, text: &str, right: f32, y: f32, style: Style, amount: f32) -> f32 {
@@ -689,22 +757,34 @@ impl Ui {
         }
         let s = self.scale;
         let (width, height) = (self.canvas.width as f32, self.canvas.height as f32);
-        let pad = 14.0 * s;
-        let cut = 10.0 * s;
+        // (the liquid and shard looks have a thicker frame, and words on plates inside it)
+        let look = self.look();
+        let plain = look == 0;
+        self.frame = self.frame_width();
+        self.pad = if plain { 14.0 * s } else { self.frame + 7.0 * s };
+        let (head, tail) = if plain { (0.0, 0.0) } else { (9.0 * s, 14.0 * s) };
+        self.head = head;
+        self.plates = !plain;
+        self.canvas.smooth = look == 1;
+        self.canvas.tables = !plain;
+        let (pad, frame) = (self.pad, self.frame);
+        let cut = self.cut();
         let small = Style::new(11.5 * s);
         self.canvas.cut_rect([0.0, 0.0, width, height], cut, Mark::Glass, 1.0);
-        self.canvas.cut_edge([0.0, 0.0, width, height], cut, 1.0, Mark::Rim, PANEL_EDGE);
+        if plain {
+            self.canvas.cut_edge([0.0, 0.0, width, height], cut, 1.0, Mark::Rim, PANEL_EDGE);
+        }
         // The head
-        self.write("Specter", (pad, 25.0 * s), Style::new(15.0 * s).bold(), 1.0);
-        self.write_right("numpad 8 closes", width - pad, 25.0 * s, small, QUIET);
+        self.write("Specter", (pad, 25.0 * s + head), Style::new(15.0 * s).bold(), 1.0);
+        self.write_right("numpad 8 closes", width - pad, 25.0 * s + head, small, QUIET);
         self.paint_times(times, parts, own, pad);
         let divider = |canvas: &mut Canvas, y: f32| {
             canvas.rect([pad, y, width - pad, y + 1.0], Mark::Ink, DIVIDER);
         };
-        divider(&mut self.canvas, (114.0 * s).round());
+        divider(&mut self.canvas, (114.0 * s + head).round());
         // What scrolls
-        let foot = height - 58.0 * s;
-        let top = 118.0 * s;
+        let foot = height - 58.0 * s - tail;
+        let top = 118.0 * s + head;
         self.content.1 = foot - top;
         self.clamp_scroll();
         let outer = self.canvas.clip([0.0, top, width, foot]);
@@ -738,7 +818,7 @@ impl Ui {
             let tall = (room * room / content).max(24.0 * s);
             let from = top + (room - tall) * self.scroll / (content - room);
             self.canvas.rect(
-                [width - 6.0 * s, from, width - 3.0 * s, from + tall],
+                [width - frame - 2.5 * s, from, width - frame - 0.5 * s, from + tall],
                 Mark::Ink,
                 THUMB,
             );
@@ -766,7 +846,7 @@ impl Ui {
         let mark = if refused { Mark::Stated } else { Mark::Ink };
         for (at, line) in lines.iter().take(3).enumerate() {
             let y = foot + (18.0 + 15.0 * at as f32) * s;
-            self.fonts.draw(
+            let wide = self.fonts.draw(
                 &mut self.canvas,
                 line,
                 (pad, y),
@@ -774,6 +854,7 @@ impl Ui {
                 mark,
                 if refused { 1.0 } else { 0.8 },
             );
+            self.plate((pad, y), wide, small);
         }
     }
 
@@ -818,7 +899,16 @@ impl Ui {
         let width = self.canvas.width as f32;
         let number = Style::new(13.0 * s).bold().tabular();
         let small = Style::new(11.5 * s);
-        let y = 54.0 * s;
+        let head = self.head;
+        // (one plate for all of it, the graph too)
+        let plates = self.plates;
+        if plates {
+            let reach = PLATE_PAD * s;
+            let area = [pad - reach, 40.0 * s + head, width - pad + reach, 112.0 * s + head];
+            self.canvas.plate(area, PLATE_CUT * s, 1.0);
+            self.plates = false;
+        }
+        let y = 54.0 * s + head;
         let mut x = pad;
         if times.count() > 1 {
             let mean = times.mean();
@@ -834,7 +924,7 @@ impl Ui {
             self.write("Counting frames…", (x, y), small, QUIET);
         }
         // The last frames, a column each, against the budget of 10 ms (100 fps; the slowest 1% within 12.5)
-        let (top, bottom) = (61.0 * s, 92.0 * s);
+        let (top, bottom) = (61.0 * s + head, 92.0 * s + head);
         let (left, right) = (pad, width - pad);
         let most = 20.0;
         let height = |ms: f32| bottom - (ms / most).min(1.0) * (bottom - top);
@@ -861,16 +951,23 @@ impl Ui {
         let menu = format!("menu {own:.3} ms");
         let room = right - left - self.fonts.width(&menu, small) - 12.0 * s;
         let line = self.fonts.fit(&line, small, room);
-        let y = 107.0 * s;
+        let y = 107.0 * s + head;
         self.write(&line, (left, y), small, QUIET);
         self.write_right(&menu, right, y, small, QUIET);
+        self.plates = plates;
     }
 
-    fn wash(&mut self, area: [f32; 4], hit: &Hit) {
+    /// What is pointed at lies on a plaque cut in the crystal (its corners cut off so far), and is washed with ink;
+    /// more while it is held.
+    fn wash(&mut self, area: [f32; 4], cut: f32, hit: &Hit) {
+        if self.hover.as_ref() == Some(hit) {
+            let s = self.scale;
+            self.canvas.cut_stone(area, cut, PLAQUE_FACES * s, PLAQUE_LEAN, 1.0);
+        }
         if self.held.as_ref() == Some(hit) && self.hover.as_ref() == Some(hit) {
-            self.canvas.rect(area, Mark::Ink, HELD);
+            self.canvas.cut_rect(area, cut, Mark::Ink, HELD);
         } else if self.hover.as_ref() == Some(hit) {
-            self.canvas.rect(area, Mark::Ink, HOVER);
+            self.canvas.cut_rect(area, cut, Mark::Ink, HOVER);
         }
     }
 
@@ -910,10 +1007,11 @@ impl Ui {
                 Hit::Default => self.preset.is_none() && self.values.0.is_empty(),
                 _ => false,
             };
+            self.canvas.cut_stone(area, 4.0 * s, PLAQUE_FACES * s, PLAQUE_LEAN, 1.0);
             if chosen {
-                self.canvas.rect(area, Mark::Ink, SELECTED);
+                self.canvas.cut_rect(area, 4.0 * s, Mark::Ink, SELECTED);
             }
-            self.wash(area, &hit);
+            self.wash(area, 4.0 * s, &hit);
             self.canvas.cut_edge(area, 4.0 * s, 1.0, Mark::Ink, TOGGLE_EDGE);
             self.spot(area, hit.clone());
             let baseline = y + 16.5 * s;
@@ -963,12 +1061,14 @@ impl Ui {
         let tall = 30.0 * s;
         let open = self.unfolded.contains(section);
         let hit = Hit::Section(section);
-        let area = [6.0 * s, y, width - 6.0 * s, y + tall];
+        let inside = self.frame + 1.0 * s;
+        let area = [inside, y + 1.0 * s, width - inside, y + tall - 1.0 * s];
+        self.canvas.cut_stone(area, 4.0 * s, PLAQUE_FACES * s, PLAQUE_LEAN, 1.0);
         if open {
-            self.canvas.rect(area, Mark::Ink, HEADER);
+            self.canvas.cut_rect(area, 4.0 * s, Mark::Ink, HEADER);
         }
-        self.wash(area, &hit);
-        self.spot(area, hit);
+        self.wash(area, 4.0 * s, &hit);
+        self.spot([area[0], y, area[2], y + tall], hit);
         let baseline = y + 19.5 * s;
         let bold = Style::new(13.0 * s).bold();
         let fold = Style::new(8.0 * s);
@@ -1001,7 +1101,7 @@ impl Ui {
     fn paint_knob(&mut self, knob: &'static Knob, y: f32, left: f32, now: Instant) -> f32 {
         let s = self.scale;
         let width = self.canvas.width as f32;
-        let right = width - 14.0 * s;
+        let right = width - self.pad;
         let body = Style::new(13.0 * s);
         let small = Style::new(11.5 * s);
         let locked = settings::locked(knob.name);
@@ -1015,10 +1115,11 @@ impl Ui {
         if !self.canvas.visible([0.0, y, width, y + tall]) {
             return y + tall;
         }
-        let row = [6.0 * s, y, width - 6.0 * s, y + tall];
+        let inside = self.frame + 1.0 * s;
+        let row = [inside, y, width - inside, y + tall];
         let hit = Hit::Knob(knob.name);
         if !locked {
-            self.wash(row, &hit);
+            self.wash(row, 4.0 * s, &hit);
         }
         self.spot(row, hit);
         let baseline = y + 19.5 * s;
@@ -1042,6 +1143,7 @@ impl Ui {
                 let track = [right - track_w, mid - track_h * 0.5, right, mid + track_h * 0.5];
                 let rounding = track_h * 0.5;
                 let inside = (if on { FILL } else { TOGGLE_TRACK }) * amount;
+                self.canvas.cut_stone(track, rounding * 0.6, 2.0 * s, PLAQUE_LEAN, 1.0);
                 self.canvas.cut_rect(track, rounding * 0.6, Mark::Ink, inside);
                 self.canvas.cut_edge(track, rounding * 0.6, 1.0, Mark::Ink, TOGGLE_EDGE * amount);
                 let since = self.switched.get(knob.name).map(|when| now.duration_since(*when));
@@ -1053,7 +1155,12 @@ impl Ui {
                 let place = from + (to - from) * sprung;
                 let travel = track_w - track_h;
                 let centre = (track[0] + track_h * 0.5 + travel * place, mid);
-                self.canvas.disc(centre, track_h * 0.5 - 1.5 * s, Mark::Ink, amount);
+                // (an octagon cut as a stone, standing a little proud of the track: a ring of faces round an inked
+                // table as large as the plain knob was)
+                let radius = track_h * 0.5 + 0.5 * s;
+                self.canvas.round_stone(centre, radius, 8, KNOB_FACES * s, KNOB_LEAN, 1.0);
+                self.canvas.disc(centre, radius, Mark::Ink, KNOB_VEIL * amount);
+                self.canvas.disc(centre, radius - KNOB_FACES * s, Mark::Ink, amount);
             }
             Kind::Choice(choices) => {
                 let label = choices.iter().find(|(word, _)| *word == value.as_deref()).map_or_else(
@@ -1113,7 +1220,8 @@ impl Ui {
                         let hit = Hit::Unset(knob.name);
                         let end = right - wide - 8.0 * s;
                         let area = [end - chip, y + 6.0 * s, end, y + 24.0 * s];
-                        self.wash(area, &hit);
+                        self.canvas.cut_stone(area, 3.0 * s, 1.5 * s, PLAQUE_LEAN, 1.0);
+                        self.wash(area, 3.0 * s, &hit);
                         self.canvas.cut_edge(area, 3.0 * s, 1.0, Mark::Ink, TOGGLE_EDGE);
                         let lit = if self.hover.as_ref() == Some(&hit) { 1.0 } else { QUIET };
                         self.write("Default", (area[0] + 6.0 * s, y + 19.0 * s), small, lit);
@@ -1126,21 +1234,37 @@ impl Ui {
                 let mid = (y + 38.0 * s).round();
                 let at = place(number.unwrap_or(knob.usual), slider, log);
                 let handle = start + inset + (end - start - 2.0 * inset) * at;
+                // (on a plate of its own in the looks that have them, as words are, to stand out of the colours)
+                let half = (1.5 * s).max(1.0);
+                if self.plates {
+                    let reach = 3.0 * s;
+                    let area = [
+                        start + inset - reach,
+                        mid - half - reach,
+                        end - inset + reach,
+                        mid + half + reach,
+                    ];
+                    self.canvas.plate(area, PLATE_CUT * s, 1.0);
+                }
                 self.canvas.rect(
-                    [start + inset, mid - 1.0, end - inset, mid + 1.0],
+                    [start + inset, mid - half, end - inset, mid + half],
                     Mark::Ink,
                     TRACK * amount,
                 );
-                let fill = if set { FILL } else { TRACK * 1.5 };
+                let fill = if set { TRACK_SET } else { TRACK_USUAL };
                 self.canvas.rect(
-                    [start + inset, mid - 1.0, handle, mid + 1.0],
+                    [start + inset, mid - half, handle, mid + half],
                     Mark::Ink,
                     fill * amount,
                 );
-                let grip = (handle - 1.5 * s).round();
+                // (cut as a stone: a ring of faces round an inked table)
                 let handle_amount = if set { HANDLE } else { QUIET };
+                let grip = [handle - 4.5 * s, mid - 7.5 * s, handle + 4.5 * s, mid + 7.5 * s];
+                self.canvas.cut_stone(grip, 2.0 * s, KNOB_FACES * s, KNOB_LEAN, 1.0);
+                self.canvas.cut_rect(grip, 2.0 * s, Mark::Ink, KNOB_VEIL * amount);
+                let table = KNOB_FACES * s;
                 self.canvas.rect(
-                    [grip, mid - 6.0 * s, grip + 3.0 * s, mid + 6.0 * s],
+                    [grip[0] + table, grip[1] + table, grip[2] - table, grip[3] - table],
                     Mark::Ink,
                     handle_amount * amount,
                 );

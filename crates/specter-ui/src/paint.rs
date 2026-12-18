@@ -36,6 +36,14 @@ struct Push {
     scale: f32,
     slot: u32,
     light: f32,
+    cut: f32,
+    look: u32,
+    parts: u32,
+    frame: f32,
+    time: f32,
+    eye: [f32; 3],
+    drift: f32,
+    tilt: [f32; 2],
 }
 
 impl Push {
@@ -53,8 +61,8 @@ pub struct Job {
     /// Where the panel lies in it, and how big it is.
     pub(crate) corner: (u32, u32),
     pub(crate) panel: (u32, u32),
-    /// Rows of the menu's drawing that changed, from the first.
-    pub(crate) rows: Option<(u32, Vec<u8>)>,
+    /// Rows of the menu's drawing that changed, from the first: its marks, and the faces it cuts (as many bytes).
+    pub(crate) rows: Option<(u32, Vec<u8>, Vec<u8>)>,
     /// The cursor's tip in the picture, and its size.
     pub(crate) cursor: (f32, f32),
     pub(crate) scale: f32,
@@ -62,6 +70,22 @@ pub struct Job {
     pub(crate) packing: u32,
     /// The glass's way, 0 smoky to 1 milky.
     pub(crate) light: f32,
+    /// How far the panel's corners are cut off, in pixels.
+    pub(crate) cut: f32,
+    /// The menu's look: 0 plain, 1 liquid, 2 shards.
+    pub(crate) look: u32,
+    /// Which parts of the glass are drawn: 1 the frame, 2 the body, 4 the small parts.
+    pub(crate) parts: u32,
+    /// How wide the panel's frame is, in pixels.
+    pub(crate) frame: f32,
+    /// Seconds since the menu opened (back to 0 each hour).
+    pub(crate) time: f32,
+    /// Where the eye is, in the picture's pixels: before the middle of the screen, `z` towards it.
+    pub(crate) eye: [f32; 3],
+    /// How far round the light the glass shows has gone, in radians.
+    pub(crate) drift: f32,
+    /// How the glass is tilted towards the pointer, each way -1 to 1.
+    pub(crate) tilt: [f32; 2],
 }
 
 struct Picture {
@@ -79,6 +103,10 @@ struct Images {
     small: Picture,
     along: Picture,
     intent: Picture,
+    relief: Picture,
+    /// The game's picture under the panel as it came, for the polished faces to look through while the shot is
+    /// drawn over.
+    still: Picture,
     set: vk::DescriptorSet,
     /// Not yet in the general layout, nor wiped.
     fresh: bool,
@@ -177,14 +205,14 @@ impl Painter {
                 allocation_sizes: Default::default(),
             })
             .map_err(|error| format!("the menu's memory: {error}"))?;
-            let bindings: Vec<_> = (0..5)
+            let bindings: Vec<_> = (0..7)
                 .map(|binding| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(binding)
-                        .descriptor_type(if binding < 4 {
-                            vk::DescriptorType::STORAGE_IMAGE
-                        } else {
+                        .descriptor_type(if binding == 4 {
                             vk::DescriptorType::STORAGE_BUFFER
+                        } else {
+                            vk::DescriptorType::STORAGE_IMAGE
                         })
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -216,7 +244,7 @@ impl Painter {
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: 32,
+                    descriptor_count: 48,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -376,7 +404,9 @@ impl Painter {
         unsafe {
             let _ = self.device.free_descriptor_sets(self.sets, &[images.set]);
         }
-        for picture in [images.shot, images.small, images.along, images.intent] {
+        for picture in
+            [images.shot, images.small, images.along, images.intent, images.relief, images.still]
+        {
             self.free_picture(picture);
         }
     }
@@ -389,6 +419,8 @@ impl Painter {
         let small = self.picture("menu small", quarter, soft, vk::ImageUsageFlags::empty())?;
         let along = self.picture("menu along", quarter, soft, vk::ImageUsageFlags::empty())?;
         let intent = self.picture("menu intent", panel, vk::Format::R8G8B8A8_UNORM, copied)?;
+        let relief = self.picture("menu relief", panel, vk::Format::R8G8B8A8_UNORM, copied)?;
+        let still = self.picture("menu still", panel, vk::Format::R32_UINT, copied)?;
         // SAFETY: the set is written before any use, and its images live as long as it.
         let set = unsafe {
             let info = vk::DescriptorSetAllocateInfo::default()
@@ -396,7 +428,7 @@ impl Painter {
                 .set_layouts(std::slice::from_ref(&self.set_layout));
             let set =
                 self.device.allocate_descriptor_sets(&info).map_err(error("menu bindings"))?[0];
-            let views = [shot.view, small.view, along.view, intent.view];
+            let views = [shot.view, small.view, along.view, intent.view, relief.view, still.view];
             let infos: Vec<_> = views
                 .iter()
                 .map(|view| {
@@ -412,10 +444,12 @@ impl Painter {
             let mut writes: Vec<_> = infos
                 .iter()
                 .enumerate()
-                .map(|(binding, info)| {
+                .map(|(at, info)| {
+                    // (the images from the fifth on come after the buffer)
+                    let binding = if at < 4 { at as u32 } else { at as u32 + 1 };
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(binding as u32)
+                        .dst_binding(binding)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .image_info(info)
                 })
@@ -430,7 +464,19 @@ impl Painter {
             self.device.update_descriptor_sets(&writes, &[]);
             set
         };
-        Ok(Images { size, panel, quarter, shot, small, along, intent, set, fresh: true })
+        Ok(Images {
+            size,
+            panel,
+            quarter,
+            shot,
+            small,
+            along,
+            intent,
+            relief,
+            still,
+            set,
+            fresh: true,
+        })
     }
 
     fn done(&self, frame: u32) -> bool {
@@ -511,8 +557,8 @@ impl Painter {
                 self.leaving.push((self.frame, old));
             }
         }
-        if let Some((_, rows)) = &job.rows {
-            let wanted = rows.len() as u64;
+        if let Some((_, rows, cuts)) = &job.rows {
+            let wanted = (rows.len() + cuts.len()) as u64;
             let slot = &mut self.slots[at];
             if slot.staging.as_ref().is_none_or(|staging| staging.size < wanted) {
                 if let Some(old) = slot.staging.take() {
@@ -520,7 +566,7 @@ impl Painter {
                     unsafe { self.device.destroy_buffer(old.raw, None) };
                     let _ = self.allocator.free(old.memory);
                 }
-                let size = wanted.max(u64::from(job.panel.0) * u64::from(job.panel.1) * 4);
+                let size = wanted.max(u64::from(job.panel.0) * u64::from(job.panel.1) * 8);
                 let usage = vk::BufferUsageFlags::TRANSFER_SRC;
                 let (raw, memory) =
                     self.buffer("menu staging", size, usage, MemoryLocation::CpuToGpu)?;
@@ -529,6 +575,7 @@ impl Painter {
             let staging = self.slots[at].staging.as_mut().ok_or("no staging")?;
             let bytes = staging.memory.mapped_slice_mut().ok_or("staging the CPU cannot reach")?;
             bytes[..rows.len()].copy_from_slice(rows);
+            bytes[rows.len()..rows.len() + cuts.len()].copy_from_slice(cuts);
         }
         let device = &self.device;
         let slot = &self.slots[at];
@@ -554,7 +601,14 @@ impl Painter {
             }
             if images.fresh {
                 images.fresh = false;
-                let all = [images.shot.raw, images.small.raw, images.along.raw, images.intent.raw];
+                let all = [
+                    images.shot.raw,
+                    images.small.raw,
+                    images.along.raw,
+                    images.intent.raw,
+                    images.relief.raw,
+                    images.still.raw,
+                ];
                 let barriers: Vec<_> = all
                     .iter()
                     .map(|image| {
@@ -575,29 +629,33 @@ impl Painter {
                     &vk::DependencyInfo::default().image_memory_barriers(&barriers),
                 );
                 let clear = vk::ClearColorValue { float32: [0.0; 4] };
-                device.cmd_clear_color_image(
-                    commands,
-                    images.intent.raw,
-                    vk::ImageLayout::GENERAL,
-                    &clear,
-                    &[COLOR],
-                );
+                for image in [images.intent.raw, images.relief.raw] {
+                    device.cmd_clear_color_image(
+                        commands,
+                        image,
+                        vk::ImageLayout::GENERAL,
+                        &clear,
+                        &[COLOR],
+                    );
+                }
                 barrier(device, commands);
             }
-            if let (Some((first, rows)), Some(staging)) = (&job.rows, &slot.staging) {
+            if let (Some((first, rows, _)), Some(staging)) = (&job.rows, &slot.staging) {
                 let count = rows.len() as u32 / (job.panel.0 * 4).max(1);
                 let region = vk::BufferImageCopy::default()
                     .image_subresource(LAYERS)
                     .image_offset(vk::Offset3D { x: 0, y: *first as i32, z: 0 })
                     .image_extent(vk::Extent3D { width: job.panel.0, height: count, depth: 1 });
                 if count > 0 {
-                    device.cmd_copy_buffer_to_image(
-                        commands,
-                        staging.raw,
-                        images.intent.raw,
-                        vk::ImageLayout::GENERAL,
-                        &[region],
-                    );
+                    for (image, from) in [(images.intent.raw, 0), (images.relief.raw, rows.len())] {
+                        device.cmd_copy_buffer_to_image(
+                            commands,
+                            staging.raw,
+                            image,
+                            vk::ImageLayout::GENERAL,
+                            &[region.buffer_offset(from as u64)],
+                        );
+                    }
                 }
             }
             device.cmd_fill_buffer(commands, self.adding.0, at as u64 * 8, 8, 0);
@@ -607,6 +665,23 @@ impl Painter {
                 .dst_subresource(LAYERS)
                 .extent(vk::Extent3D { width: job.size.0, height: job.size.1, depth: 1 });
             device.cmd_copy_image(commands, image, general, images.shot.raw, general, &[whole]);
+            let corner = vk::Offset3D { x: job.corner.0 as i32, y: job.corner.1 as i32, z: 0 };
+            let panel = vk::Extent3D { width: job.panel.0, height: job.panel.1, depth: 1 };
+            if job.look != 0 {
+                let under = vk::ImageCopy::default()
+                    .src_subresource(LAYERS)
+                    .src_offset(corner)
+                    .dst_subresource(LAYERS)
+                    .extent(panel);
+                device.cmd_copy_image(
+                    commands,
+                    image,
+                    general,
+                    images.still.raw,
+                    general,
+                    &[under],
+                );
+            }
             barrier(device, commands);
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             let sets = [images.set];
@@ -631,6 +706,14 @@ impl Painter {
                 scale: job.scale,
                 slot: at as u32,
                 light: job.light,
+                cut: job.cut,
+                look: job.look,
+                parts: job.parts,
+                frame: job.frame,
+                time: job.time,
+                eye: job.eye,
+                drift: job.drift,
+                tilt: job.tilt,
             };
             for mode in 0..4 {
                 push.mode = mode;
@@ -640,13 +723,12 @@ impl Painter {
                 device.cmd_dispatch(commands, width.div_ceil(8), height.div_ceil(8), 1);
                 barrier(device, commands);
             }
-            let corner = vk::Offset3D { x: job.corner.0 as i32, y: job.corner.1 as i32, z: 0 };
             let back = vk::ImageCopy::default()
                 .src_subresource(LAYERS)
                 .src_offset(corner)
                 .dst_subresource(LAYERS)
                 .dst_offset(corner)
-                .extent(vk::Extent3D { width: job.panel.0, height: job.panel.1, depth: 1 });
+                .extent(panel);
             device.cmd_copy_image(commands, images.shot.raw, general, image, general, &[back]);
             let added =
                 vk::BufferCopy { src_offset: at as u64 * 8, dst_offset: at as u64 * 8, size: 8 };
@@ -711,6 +793,71 @@ impl Drop for Painter {
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
             ManuallyDrop::drop(&mut self.allocator);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use specter_core::spectral::{color, surface};
+
+    /// The four numbers menu.slang gives `name`.
+    fn shader_four(name: &str) -> [f64; 4] {
+        let shader = include_str!("../shaders/menu.slang");
+        let start = format!("static const float4 {name} = float4(");
+        let from =
+            shader.find(&start).unwrap_or_else(|| panic!("no {name} in menu.slang")) + start.len();
+        let numbers: Vec<f64> = shader[from..]
+            .split(')')
+            .next()
+            .unwrap_or_default()
+            .split(',')
+            .map(|number| number.trim().parse().unwrap())
+            .collect();
+        numbers.try_into().unwrap()
+    }
+
+    /// menu.slang's SPECTRUM_*: the spectra of red, green and blue on their own as spectral.rs's `surface` gives them,
+    /// mixed so that through TO_COLOR they make red, green and blue again.
+    #[test]
+    fn spectra_are_specters() {
+        let primaries = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(surface);
+        // (what each makes, column by column, and the mix that undoes that)
+        let made: [[f64; 3]; 3] = std::array::from_fn(|channel| {
+            std::array::from_fn(|p| f64::from(color(&primaries[p])[channel]))
+        });
+        let m = made;
+        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        let undo: [[f64; 3]; 3] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                let (a, b, c, e) = ((j + 1) % 3, (j + 2) % 3, (i + 1) % 3, (i + 2) % 3);
+                (m[a][c] * m[b][e] - m[a][e] * m[b][c]) / det
+            })
+        });
+        for (channel, name) in ["RED", "GREEN", "BLUE"].iter().enumerate() {
+            let low = shader_four(&format!("SPECTRUM_{name}_LOW"));
+            let high = shader_four(&format!("SPECTRUM_{name}_HIGH"));
+            for band in 0..8 {
+                let wanted: f64 =
+                    (0..3).map(|p| f64::from(primaries[p][band]) * undo[p][channel]).sum();
+                let given = if band < 4 { low[band] } else { high[band - 4] };
+                assert!((given - wanted).abs() < 1e-5, "{name} {band}: {given} for {wanted}");
+            }
+        }
+        // Through TO_COLOR they make each of the three again
+        for (channel, name) in ["RED", "GREEN", "BLUE"].iter().enumerate() {
+            let low = shader_four(&format!("SPECTRUM_{name}_LOW"));
+            let high = shader_four(&format!("SPECTRUM_{name}_HIGH"));
+            let bands: [f32; 8] = std::array::from_fn(|band| {
+                (if band < 4 { low[band] } else { high[band - 4] }) as f32
+            });
+            let made = color(&bands);
+            for (other, value) in made.iter().enumerate() {
+                let wanted = if other == channel { 1.0 } else { 0.0 };
+                assert!((value - wanted).abs() < 1e-4, "{name}: {made:?}");
+            }
         }
     }
 }

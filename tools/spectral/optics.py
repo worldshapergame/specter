@@ -45,6 +45,9 @@ CLEAR = {
     "SAPPHIRE": ("main/Al2O3/nk/Malitson-o", None),
     # Peter 1923: diamond
     "DIAMOND": ("main/C/nk/Peter", None),
+    # Siefke and others 2016: titania (TiO2) laid down as a thin film, as coatings are: what makes the colours of
+    # anodised titanium and of dichroic glass
+    "TITANIA": ("main/TiO2/nk/Siefke", None),
 }
 
 # Metals: n and k, as measured. Johnson and Christy 1972, but for aluminium (Rakic 1995) and brass (Querry 1987, 70% copper)
@@ -129,7 +132,14 @@ def taken(k):
 
 
 def row(numbers, digits):
-    return "[" + ", ".join(f"{x:.{digits}e}" if 0 < abs(x) < 1e-3 else f"{x:.{digits}f}" for x in numbers) + "]"
+    # (no more figures than an f32 holds: seven)
+    def one(x):
+        if 0 < abs(x) < 1e-3:
+            return f"{x:.{digits}e}"
+        whole = len(str(int(abs(x)))) if abs(x) >= 1 else 0
+        return f"{x:.{max(0, min(digits, 7 - whole))}f}"
+
+    return "[" + ", ".join(one(x) for x in numbers) + "]"
 
 
 folder = Path(sys.argv[1])

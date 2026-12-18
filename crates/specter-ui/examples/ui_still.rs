@@ -7,6 +7,9 @@
 //! sections unfolded and the help of a slider shown, a typed value past its maximum taken as that, with a word, a value being typed, and the Frames section. As in a game, the
 //! part of the picture under the menu goes through a surface of the menu's own and back.
 //!
+//! With `SPECTER_UI_FILM=N` it also writes N pictures of the open menu a twelfth of a second apart, the pointer going
+//! round over it, for the glass's movement (`NAME-film-NN.png`).
+//!
 //! It sets nothing that stays: the settings folder is a fresh one of its own.
 
 use ash::vk;
@@ -187,6 +190,7 @@ fn main() -> Any<()> {
     let mut said = String::new();
     // The menu's own time on the card, frame by frame (each read some frames after it was made)
     let mut card_times = Vec::new();
+    let film: u32 = std::env::var("SPECTER_UI_FILM").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
     for (name, width, height, rgba) in pictures {
         let extent = vk::Extent2D { width, height };
         let bgra: Vec<u8> = rgba.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
@@ -212,33 +216,59 @@ fn main() -> Any<()> {
         })?;
         gpu.free(staging);
         let mut surface = None;
-        let steps = [
+        let mut steps = vec![
             (
-                "open",
-                "toggle\nwait 2\nunfold Picture\nunfold Eye\nwait 2\npoint SPECTER_SHARP slider\n",
+                "open".to_owned(),
+                "toggle\nwait 2\nunfold Picture\nunfold Eye\nwait 2\npoint SPECTER_SHARP slider\n"
+                    .to_owned(),
                 40,
             ),
             (
-                "past",
-                "point SPECTER_SCALE value\nclick\nwait 1\nclick\nwait 1\ntype 5\nkey 0D\n",
+                "past".to_owned(),
+                "point SPECTER_SCALE value\nclick\nwait 1\nclick\nwait 1\ntype 5\nkey 0D\n"
+                    .to_owned(),
                 8,
             ),
             (
-                "typing",
-                "point SPECTER_EXPOSURE value\nclick\nwait 1\nclick\nwait 1\ntype 0.01\n",
+                "typing".to_owned(),
+                "point SPECTER_EXPOSURE value\nclick\nwait 1\nclick\nwait 1\ntype 0.01\n"
+                    .to_owned(),
                 8,
             ),
             // (set, a number shows its Default chip; pointed at, it says what unset means)
-            ("default", "key 0D\nwait 1\npoint SPECTER_EXPOSURE default\n", 30),
-            ("unset", "click\nwait 2\n", 8),
+            (
+                "default".to_owned(),
+                "key 0D\nwait 1\npoint SPECTER_EXPOSURE default\n".to_owned(),
+                30,
+            ),
+            ("unset".to_owned(), "click\nwait 2\n".to_owned(), 8),
             // (the frames shown: cap, vertical sync, warp and frame generation)
-            ("frames", "unfold Frames\nwait 2\nwheel -6\nwait 2\npoint SPECTER_FRAMEGEN\n", 30),
-            ("closed", "key 1B\nwait 1\nkey 1B\n", 4),
+            (
+                "frames".to_owned(),
+                "unfold Frames\nwait 2\nwheel -6\nwait 2\npoint SPECTER_FRAMEGEN\n".to_owned(),
+                30,
+            ),
         ];
+        // (the pointer round an ellipse over the panel, a frame each twelfth of a second)
+        for at in 0..film {
+            let turn = std::f32::consts::TAU * at as f32 / film.max(1) as f32;
+            let (x, y) = (190.0 + 150.0 * turn.cos(), 370.0 + 300.0 * turn.sin());
+            steps.push((format!("film-{at:02}"), format!("to {x:.0} {y:.0}\n"), 0));
+        }
+        steps.push(("closed".to_owned(), "key 1B\nwait 1\nkey 1B\n".to_owned(), 4));
+        // (film frames are written once the film is over, so writing them does not hold the next one up)
+        let mut later: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         for (shot, script, frames) in steps {
-            menu.script(script);
-            for _ in 0..frames {
-                std::thread::sleep(Duration::from_millis(16));
+            menu.script(&script);
+            let filmed = frames == 0;
+            let started = std::time::Instant::now();
+            for _ in 0..frames.max(1) {
+                if filmed {
+                    // (one frame, at its time)
+                    std::thread::sleep(Duration::from_millis(83).saturating_sub(started.elapsed()));
+                } else {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
                 let Some(paint) = menu.present((width, height), &[("trace", 2.1), ("clean", 1.4)])
                 else {
                     // (closed: the game's own picture)
@@ -327,9 +357,16 @@ fn main() -> Any<()> {
             let shown = readback.bytes().ok_or("readback the CPU cannot reach")?;
             let rgba: Vec<u8> = shown.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
             let path = out.join(format!("{name}-{shot}.png"));
-            specter_testbed::save_png(&path, width, height, &rgba)?;
             gpu.free(readback);
             said.push_str(&format!("{}\n", path.display()));
+            if filmed {
+                later.push((path, rgba));
+            } else {
+                specter_testbed::save_png(&path, width, height, &rgba)?;
+            }
+        }
+        for (path, rgba) in later {
+            specter_testbed::save_png(&path, width, height, &rgba)?;
         }
         if let Some((made, _)) = surface {
             gpu.free_image(made);
