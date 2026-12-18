@@ -182,13 +182,13 @@ pub fn gives_back(more: f32, deep: [f32; 3], units_per_meter: f32) -> Bands {
 
 /// What a clear solid takes of light of each wavelength over each unit of length, where what the game shows of it is
 /// `through` (as light) and a straight line crossing it goes `chord` units inside it on the whole: enough that that is
-/// what gets through so far, and never less than window glass takes, which is what it is taken to be where nothing says
-/// more.
+/// what gets through so far, and never less than crown glass takes, which is what it is taken to be where nothing says
+/// more. (Not window glass: the iron in that turns a hand's breadth of it deep green, where the game shows it clear)
 pub fn solid_takes(through: [f32; 3], chord: f32, units_per_meter: f32) -> Bands {
     let kept = spectral::surface(through);
     let per = 1.0 / units_per_meter.max(1e-6);
     std::array::from_fn(|band| {
-        (-kept[band].max(1e-4).ln() / chord.max(1e-6)).max(WINDOW.takes[band] * per)
+        (-kept[band].max(1e-4).ln() / chord.max(1e-6)).max(CROWN.takes[band] * per)
     })
 }
 
@@ -717,21 +717,18 @@ mod tests {
     }
 
     #[test]
-    fn solids_take_what_their_colour_says_and_never_less_than_window_glass() {
-        // Clear glass is window glass; glass that lets half through 10 cm, at 40 units a metre, takes that where window
+    fn solids_take_what_their_colour_says_and_never_less_than_crown_glass() {
+        // Clear glass is crown glass; glass that lets half through 10 cm, at 40 units a metre, takes that where crown
         // glass would take less
         let clear = solid_takes([1.0; 3], 4.0, 40.0);
         let grey = solid_takes([0.5; 3], 4.0, 40.0);
         let half = spectral::surface([0.5; 3]);
         for band in 0..8 {
-            assert!((clear[band] - WINDOW.takes[band] / 40.0).abs() < 1e-7, "{band}");
-            let wanted = (-half[band].ln() / 4.0).max(WINDOW.takes[band] / 40.0);
+            assert!((clear[band] - CROWN.takes[band] / 40.0).abs() < 1e-7, "{band}");
+            let wanted = (-half[band].ln() / 4.0).max(CROWN.takes[band] / 40.0);
             assert!((grey[band] - wanted).abs() < 1e-6, "{band}");
         }
-        assert!(
-            grey[3] > clear[3],
-            "half through 10 cm takes more of green than window glass does"
-        );
+        assert!(grey[3] > clear[3], "half through 10 cm takes more of green than crown glass does");
         assert!(solid_takes([0.0; 3], 4.0, 40.0).iter().all(|takes| takes.is_finite()));
     }
 

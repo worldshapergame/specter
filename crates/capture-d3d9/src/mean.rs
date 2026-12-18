@@ -47,6 +47,8 @@ pub struct Means {
     strips: HashMap<usize, Option<[[f32; 3]; 4]>>,
     /// What was read of textures on the card only as the game handed their pictures over: by address and [`shape`].
     handed: HashMap<(usize, [u32; 5]), Handed>,
+    /// Of all that were asked about, the alpha each has all over where it has one, by address and what it is.
+    evens: HashMap<(usize, [u32; 4]), Kept>,
     /// Whether the game was seen to hand over whole textures, and single levels of them.
     seen_handing: [bool; 2],
     /// How many whole textures were handed over, and of how many of them what they have was read; the same of levels.
@@ -62,6 +64,8 @@ pub type Part = (Option<[i32; 4]>, Option<[i32; 2]>);
 struct Handed {
     mean: Option<[f32; 4]>,
     strip: Option<[[f32; 3]; 4]>,
+    /// Its alpha all over, as [`Means::even_alpha`] has it: `Some(None)`: it has none that is the same all over.
+    even: Option<Option<f32>>,
 }
 
 /// What was read of a texture, and when.
@@ -184,9 +188,54 @@ impl Means {
                     .read(format, height, |pitch, bytes| along(format, width, height, pitch, bytes))
             })
             .flatten();
+        // SAFETY: as above.
+        let even = unsafe { even_of(from_com, from_shape) };
         self.counts[0] += 1;
         self.counts[1] += u64::from(mean.is_some());
-        self.keep_handed((to, shape), Handed { mean, strip });
+        self.keep_handed((to, shape), Handed { mean, strip, even });
+    }
+
+    /// The alpha a texture has all over, where it is the same everywhere (to within a step of eight bits): a surface it is
+    /// laid on is as solid all over, whatever the shader makes of it. `None`: it differs from place to place, or cannot be
+    /// read here. (Read once, at its largest level no more than [`EVEN_LOOKED_AT`] across: a hole smaller than one texel
+    /// there still shows in it, as less than full)
+    ///
+    /// # Safety
+    /// As [`of`](Means::of).
+    pub unsafe fn even_alpha(&mut self, texture: usize) -> Option<f32> {
+        const MOST: usize = 1 << 16;
+        if texture == 0 {
+            return None;
+        }
+        let texture_com = Com(texture as *mut c_void);
+        // SAFETY: a live texture, by the caller's word.
+        let shape = unsafe { shape(texture_com)? };
+        let [format, _, width, height, levels] = shape;
+        let key = (texture, [format, width, height, levels]);
+        let frame = self.frame;
+        if let Some(kept) = self.evens.get_mut(&key).filter(|kept| kept.holds(frame)) {
+            kept.seen = frame;
+            return kept.mean.map(|mean| mean[3]);
+        }
+        if self.evens.len() >= MOST {
+            self.evens.clear();
+        }
+        let mut desc = [0_u32; 8];
+        // SAFETY: as above.
+        let pool = unsafe {
+            (texture_com.function::<Desc>(GET_LEVEL_DESC)(texture_com.0, 0, &mut desc) >= 0)
+                .then_some(desc[3])?
+        };
+        // (one on the card only cannot be read there, but what the game handed over to it was)
+        let even = if pool == ON_THE_CARD {
+            self.handed.get(&(texture, shape)).and_then(|handed| handed.even).flatten()
+        } else {
+            // SAFETY: as above.
+            unsafe { even_of(texture_com, shape) }.flatten()
+        };
+        self.evens
+            .insert(key, Kept { mean: even.map(|alpha| [alpha; 4]), read: frame, seen: frame });
+        even
     }
 
     /// The game hands a picture in its own memory, `from`, over to a surface on the card, `to`, all of it
@@ -234,7 +283,9 @@ impl Means {
         let whole_area = area.is_none_or(|area| area == all) && at.is_none_or(|at| at == [0, 0]);
         let smallest = size == (last[6], last[7]);
         let strip = size == (width, height) && is_strip(size);
-        if !whole_area || from_size != Some(size) || !smallest && !strip {
+        // (the level its alpha all over is read from, as [`even_of`] picks it)
+        let looked_at = size == even_level(shape);
+        if !whole_area || from_size != Some(size) || !smallest && !strip && !looked_at {
             return;
         }
         let mut found = self.handed.get(&(whole, shape)).copied().unwrap_or_default();
@@ -249,6 +300,13 @@ impl Means {
             if strip {
                 found.strip = level
                     .read(format, down, |pitch, bytes| along(format, across, down, pitch, bytes));
+            }
+            if looked_at {
+                found.even = level
+                    .read(format, down, |pitch, bytes| {
+                        alpha_range(format, across, down, pitch, bytes)
+                    })
+                    .map(even_in);
             }
         }
         self.counts[3] += u64::from(found.mean.is_some());
@@ -451,6 +509,92 @@ pub unsafe fn about(texture: usize) -> Option<(u32, [u32; 5])> {
     }
     let [format, _, usage, pool, _, _, width, height] = desc;
     Some((FLAT, [format, usage, pool, width, height]))
+}
+
+/// The largest a level of a texture is read at, across and down, to see whether its alpha is the same all over.
+const EVEN_LOOKED_AT: u32 = 128;
+
+/// Of a texture of this [`shape`] that can be read: its alpha all over, at the largest level no more than
+/// [`EVEN_LOOKED_AT`] across, where that is the same everywhere. `None`: it cannot be read; `Some(None)`: it has none
+/// that is the same all over.
+///
+/// # Safety
+/// `texture` is a live flat texture of that shape, that is not on the card only.
+unsafe fn even_of(
+    texture: Com,
+    [format, _, width, height, levels]: [u32; 5],
+) -> Option<Option<f32>> {
+    let level = even_at(width, height, levels);
+    let mut desc = [0_u32; 8];
+    // SAFETY: by the caller's word, and a level it has.
+    unsafe {
+        if texture.function::<Desc>(GET_LEVEL_DESC)(texture.0, level, &mut desc) < 0 {
+            return None;
+        }
+        let [_, _, _, _, _, _, across, down] = desc;
+        Level::Of(texture, level)
+            .read(format, down, |pitch, bytes| alpha_range(format, across, down, pitch, bytes))
+            .map(even_in)
+    }
+}
+
+/// Of a texture of this size and so many levels, the one its alpha all over is read from: its largest no more than
+/// [`EVEN_LOOKED_AT`] across, or its smallest.
+fn even_at(width: u32, height: u32, levels: u32) -> u32 {
+    let mut level = 0;
+    while level + 1 < levels && (width >> level).max(height >> level) > EVEN_LOOKED_AT {
+        level += 1;
+    }
+    level
+}
+
+/// How large that level is, of a texture of this shape.
+fn even_level([_, _, width, height, levels]: [u32; 5]) -> (u32, u32) {
+    let level = even_at(width, height, levels);
+    ((width >> level).max(1), (height >> level).max(1))
+}
+
+/// The alpha all over, of the least and the most there is: `None` where they are more than a step of eight bits apart.
+fn even_in((least, most): (f32, f32)) -> Option<f32> {
+    (most - least <= 1.5 / 255.0).then_some((least + most) / 2.0)
+}
+
+/// The least and the most alpha of all the texels of a picture as in [`average`]. `None`: a format not read here.
+fn alpha_range(
+    format: u32,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bytes: &[u8],
+) -> Option<(f32, f32)> {
+    let (width, height) = (width.max(1) as usize, height.max(1) as usize);
+    let (mut least, mut most) = (f32::MAX, f32::MIN);
+    let mut add = |alpha: f32| {
+        least = least.min(alpha);
+        most = most.max(alpha);
+    };
+    if let Some(size) = block(format) {
+        for y in 0..height.div_ceil(4) {
+            for x in 0..width.div_ceil(4) {
+                let at = y * pitch + x * size;
+                let texels = unpack(format, bytes.get(at..at + size)?);
+                for (i, texel) in texels.into_iter().enumerate() {
+                    if x * 4 + i % 4 < width && y * 4 + i / 4 < height {
+                        add(texel[3]);
+                    }
+                }
+            }
+        }
+    } else {
+        let size = texel_size(format)?;
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * pitch + x * size;
+                add(texel(format, bytes.get(at..at + size)?)?[3]);
+            }
+        }
+    }
+    (least <= most).then_some((least, most))
 }
 
 /// So few texels across or down at most, and so many the other way at least, make a strip.
@@ -713,6 +857,20 @@ mod tests {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-3)
     }
 
+    /// The level a texture's alpha all over is read from, whether the texture is read on the card or as the game hands
+    /// it over one level at a time, and when that alpha is the same all over.
+    #[test]
+    fn the_level_an_even_alpha_is_read_from() {
+        assert_eq!(even_level([21, 0, 512, 256, 10]), (128, 64));
+        assert_eq!(even_level([21, 0, 64, 64, 7]), (64, 64));
+        // (one with no smaller levels is read whole)
+        assert_eq!(even_level([21, 0, 1024, 1024, 1]), (1024, 1024));
+        assert_eq!(even_level([21, 0, 2048, 8, 12]), (128, 1));
+        let even = even_in((0.5, 0.5 + 1.0 / 255.0)).expect("as much all over");
+        assert!((even - (0.5 + 0.5 / 255.0)).abs() < 1e-6, "{even}");
+        assert_eq!(even_in((0.5, 0.5 + 2.0 / 255.0)), None);
+    }
+
     #[test]
     fn a_block_of_two_colours_is_their_mean_by_how_many_of_each() {
         // Pure red and pure blue; twelve texels red, four blue
@@ -743,6 +901,23 @@ mod tests {
         block.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
         let mean = average(DXT5, 4, 4, 16, &block).expect("a mean");
         assert!(near(mean, [1.0, 1.0, 1.0, 0.0]), "{mean:?}");
+    }
+
+    #[test]
+    fn alpha_the_same_all_over_or_not() {
+        // A8R8G8B8, two by two: all half-solid, then one texel a step more
+        let mut bytes: Vec<u8> = (0..4).flat_map(|_| [9, 9, 9, 128]).collect();
+        assert_eq!(alpha_range(21, 2, 2, 8, &bytes), Some((128.0 / 255.0, 128.0 / 255.0)));
+        bytes[7] = 200;
+        assert_eq!(alpha_range(21, 2, 2, 8, &bytes), Some((128.0 / 255.0, 200.0 / 255.0)));
+        // X8R8G8B8 has none of its own: full all over
+        assert_eq!(alpha_range(22, 2, 2, 8, &bytes), Some((1.0, 1.0)));
+        // DXT1 with a hole in it
+        let (black, white) = (0_u16, 0xffff_u16);
+        let block =
+            [&black.to_le_bytes()[..], &white.to_le_bytes(), &0xc000_0000_u32.to_le_bytes()]
+                .concat();
+        assert_eq!(alpha_range(DXT1, 4, 4, 8, &block), Some((0.0, 1.0)));
     }
 
     #[test]

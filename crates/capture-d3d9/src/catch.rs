@@ -6,7 +6,7 @@ use crate::mean::{Means, Part};
 use crate::rest::{Rest, Resting, Rows};
 use crate::shader::{
     Alpha, Code, Fade, Look, Made, Matrices, Meaning, Paint, Reading, Share, Traits, alike,
-    bends_by, fades, layer, look, scales, vertex_dye,
+    bends_by, fades, layer, look, scales, vertex_alpha, vertex_dye,
 };
 use crate::sun::{self, Suns};
 use crate::through::{self, CLIP_PLANES, Painting};
@@ -338,6 +338,8 @@ pub const PIXEL_CONSTANTS: usize = 224;
 const PLACE: Meaning = (5, 0);
 const NORMAL: Meaning = (3, 0);
 const PAINT: Meaning = (10, 0);
+/// So many see-through draws that are not as much so all over are said in the log, by their shaders.
+const UNEVEN_TOLD: usize = 32;
 
 /// FNV-1a, over whole numbers.
 fn hash(numbers: impl IntoIterator<Item = u64>) -> u64 {
@@ -591,6 +593,10 @@ pub struct Catcher {
     slices: HashMap<(usize, Meaning), Option<Slice>>,
     /// What those make of the colours they are given, by those constants (see [`vertex_dye`]).
     vertex_dyes: HashMap<(usize, Meaning, u64), Option<Corners>>,
+    /// And the alpha they give all vertices alike, by those constants (see [`vertex_alpha`]).
+    vertex_alphas: HashMap<(usize, Meaning, u64), Option<f32>>,
+    /// The pixel and vertex shaders of see-through draws said in the log not to be as much so all over.
+    uneven: HashSet<(usize, usize, bool)>,
     /// Vertex shaders found to make the colours of their vertices over into others, told once each.
     vertex_dyed: HashSet<usize>,
     /// How clear surfaces fade what is behind them by how deep it lies, by pixel shader and its constants (see
@@ -816,6 +822,8 @@ impl Catcher {
             crossed: HashSet::new(),
             slices: HashMap::new(),
             vertex_dyes: HashMap::new(),
+            vertex_alphas: HashMap::new(),
+            uneven: HashSet::new(),
             vertex_dyed: HashSet::new(),
             fades: HashMap::new(),
             faded: HashSet::new(),
@@ -1591,6 +1599,36 @@ impl Catcher {
             addresses.copied().unwrap_or_default().map(|address| matches!(address, CLAMP | BORDER))
         };
         let mut finish = self.finish(look.as_ref());
+        // How solid it is by its texture's alpha, where that alpha is the same all over, is as much all over: a thing that
+        // is see-through by as much everywhere, as glass is. So where the vertices' alpha also goes into it, if the
+        // vertex shader gives all of them the same, as a material's own see-through handed to it is (that alpha still
+        // comes with each vertex, as before)
+        let painted = look.as_ref().and_then(|look| look.paint_alpha);
+        let painted_evenly = painted.is_none_or(|meaning| self.even_paint_alpha(meaning).is_some());
+        if let Some(Alpha::Texture(by)) = look.as_ref().filter(|_| !finish.even).map(|look| look.alpha)
+            && painted_evenly
+            // SAFETY: what the game has bound is live while it is bound.
+            && let Some(alpha) = unsafe { self.means.even_alpha(texture) }
+        {
+            (finish.alpha, finish.even) = (by * alpha, true);
+        }
+        if matches!(blend, Blend::Alpha) && !finish.even && self.uneven.len() < UNEVEN_TOLD {
+            let alpha = look.as_ref().map(|look| look.alpha);
+            // SAFETY: as above.
+            let texture_even = unsafe { self.means.even_alpha(texture) };
+            if self.uneven.insert((self.pixel_shader, self.vertex_shader, painted_evenly)) {
+                say!(
+                    "a see-through draw by pixel shader {:x} and vertex shader {:x} is not as much all over: alpha {:?}, \
+                     its texture's {:?}, by its vertices' {:?} (the same for all: {})",
+                    self.pixel_shader,
+                    self.vertex_shader,
+                    alpha,
+                    texture_even,
+                    painted,
+                    painted_evenly
+                );
+            }
+        }
         if let Some(dye) = finish.dye
             && self.dyed.insert(self.pixel_shader)
         {
@@ -1736,7 +1774,7 @@ impl Catcher {
                 }
                 gloss
             }
-            Blend::Alpha | Blend::Premultiplied if shines > 0.0 => Gloss::GLASS,
+            Blend::Alpha | Blend::Premultiplied if shines > 0.0 => Gloss::clear(shines),
             _ => Gloss::default(),
         };
         if only_mirrors {
@@ -1995,6 +2033,24 @@ impl Catcher {
     /// The look, dyed where the vertex shader makes the colours its vertices are given over into others, as from a mask
     /// whose red, green and blue say how much of each of three colours there is (then those are no colours to see): as
     /// the pixel shader shows the colours it gives out, so many times them.
+    /// The alpha the vertex shader gives every vertex as `meaning`, where it is the same for all of them.
+    fn even_paint_alpha(&mut self, meaning: Meaning) -> Option<f32> {
+        /// How many of those are kept at most.
+        const MOST: usize = 1 << 12;
+        let vertex = self.shaders.get(&self.vertex_shader)?;
+        let pair = (self.vertex_shader, meaning);
+        let slice = self.slices.entry(pair).or_insert_with(|| vertex.code.slice_to(meaning));
+        let (code, rows) = slice.as_ref()?;
+        let constants = &self.constants[..];
+        let row = |at: &usize| constants.get(*at).copied().unwrap_or_default();
+        let numbers = rows.iter().flat_map(row).map(|n| u64::from(n.to_bits()));
+        if self.vertex_alphas.len() >= MOST {
+            self.vertex_alphas.clear();
+        }
+        let key = (self.vertex_shader, meaning, hash(numbers));
+        *self.vertex_alphas.entry(key).or_insert_with(|| vertex_alpha(code, constants, meaning))
+    }
+
     fn dyed_by_vertices(&mut self, mut look: Look) -> Look {
         /// How many of what vertex shaders make of the colours, by their constants, are kept at most.
         const MOST: usize = 1 << 12;

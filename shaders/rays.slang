@@ -539,6 +539,16 @@ bool turnedCopy(uint triangle)
     return (triangle & 1) != 0;
 }
 
+// How many faces of media a ray goes through or is given back by before it ends. Light can be caught for good: in a box of
+// water with air round it, a way that meets every face more aslant than the critical angle is given back by each, and
+// goes round until the water takes it; where a ray gets that far, the medium it is in takes all that is left of it there,
+// as it would in the end. (Through a lens, a pane, a prism or a gem, and back out, light meets far fewer)
+static const uint MOST_FACES = 16;
+// The same for the ways light comes by after the eye's first: what they bring is weighed by what the faces before gave
+// back, a few hundredths for clear matter, so the same few faces show it. (Between the parallel top and floor of a
+// box of water, a way more aslant than the critical angle meets four faces each time round)
+static const uint MOST_FACES_AFTER = 8;
+
 // Whether a ray going `along` that meets a face of a medium there goes out of it: by the way into the medium where its
 // material says that (`inward`, Material.tintByAlpha), else by the side met. What the game draws of a medium is the side
 // it is seen from: its surface from outside it, or from within as MATERIAL_LEAVING says; where a ray meets that side, or
@@ -1553,6 +1563,7 @@ struct Way
         Parting parting = Parting.all(along);
         Plane plane = {};
         Hit hit = {};
+        uint faces = 0;
         while (true)
         {
             if (nearest == 0)
@@ -1705,6 +1716,16 @@ struct Way
                     carried = carried * (leaves ? eta * eta : 1 / (eta * eta));
                     if (leaves)
                         inWater = 0;
+                }
+                // (caught: the water it is in takes the rest, and gives back of it what its depths do, as from its
+                // surface; however far it would go first, all of it is taken in the end. Glass gives nothing back)
+                if (++faces >= MOST_FACES_AFTER)
+                {
+                    if (inWater == 0 || !surfaced)
+                        return false;
+                    lit = water.lit();
+                    even = carried * mediumGivesBack(frame->materials[inWater - 1]);
+                    return true;
                 }
                 nearest = 0;
                 continue;

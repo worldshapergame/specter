@@ -756,7 +756,7 @@ fn parted(options: Options, say: Say) -> Result<(), Box<dyn std::error::Error>> 
     let [left, _, top] = prism_corners();
     let middle = [(left[0] + top[0]) / 2.0, (left[1] + top[1]) / 2.0];
     let eye = [middle[0] - 100.0 * level.cos(), middle[1] - 100.0 * level.sin()];
-    let takes = |band: usize| f64::from(optics::WINDOW.takes[band] / PRISM_UNITS);
+    let takes = |band: usize| f64::from(optics::CROWN.takes[band] / PRISM_UNITS);
     let Some((line, _)) = through_prism(eye, level, bands[4], takes(4)) else {
         return Err("the prism's middle wavelength does not get through it".into());
     };
@@ -1439,7 +1439,7 @@ fn beamed(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::E
     let (_, level) = beamed_scene(false, false);
     let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
     let bands = optics::dispersed(n).map(f64::from);
-    let takes = |band: usize| f64::from(optics::WINDOW.takes[band] / PRISM_UNITS);
+    let takes = |band: usize| f64::from(optics::CROWN.takes[band] / PRISM_UNITS);
     // (as [`through_prism`] has it: the prism edge up and the light going up into it; here all is upside down)
     let [left, _, top] = prism_corners();
     let middle = [(left[0] + top[0]) / 2.0, (left[1] + top[1]) / 2.0];
@@ -2477,7 +2477,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     lamped(&mut renderer, &mut slow, &mut say)?;
     // Looking straight down through a box of glass 20 cm high at what only shines, white: its faces give back and let through
     // by exact Fresnel at the index its gloss says, light goes back and forth between them, and on the way the glass takes
-    // what the game's colour says gets through its mean thickness, or what window glass takes where that is more: glass
+    // what the game's colour says gets through its mean thickness, or what crown glass takes where that is more: glass
     // that shows half of white, which is clear, and glass that shows half of black, which lets half through
     for (color, lets, name) in [([255; 3], 1.0, "clear"), ([0; 3], 0.5, "grey")] {
         let mut lit = room([255; 3], 255, 6);
@@ -2490,7 +2490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let chord = 4.0 * half / 3.0 / lit.units_per_meter;
         let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
         let takes =
-            |band: usize| (-lets[band].max(1e-4).ln() / chord).max(optics::WINDOW.takes[band]);
+            |band: usize| (-lets[band].max(1e-4).ln() / chord).max(optics::CROWN.takes[band]);
         let glass = optics::Clear { n: [n; 8], takes: std::array::from_fn(takes) };
         let (back, through) = glass.pane(1.0, 2.0 * half / lit.units_per_meter);
         let right = spectral::color(&std::array::from_fn(|band| back[band] + through[band]));

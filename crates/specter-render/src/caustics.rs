@@ -28,8 +28,20 @@ const TILE_GROUPS: u32 = TILES.div_ceil(64) as u32;
 /// shaders/caustics_plan.slang picks the lamps with the whole group after the sun's tiles.
 const _: () = assert!(SUN_TILES.is_multiple_of(64) && TILE_GROUPS as u64 * 64 >= SUN_TILES + 64);
 
-/// The sun's way may change by so much, in radians, before the tiles are laid out anew and all that is kept is let go.
-const TURNS: f32 = 1e-3;
+/// The sun's way may jump by so much, in radians, from one frame to the next, before all the light that is kept is let
+/// go. Less than that, as the sun goes round in a day, the plane the tiles lie on turns with it in every frame (by a
+/// few hundredths of a degree, far less than a tile across), and the light where it changes takes the place of what
+/// was kept as fast as anything that moves does. (Let go each time it had turned a little, and the tiles laid out
+/// anew, the light was not trusted for a few frames: it flickered as the day went on)
+const JUMPS: f32 = 0.05;
+
+/// Whether a sun now `towards` jumped from the last frame's, or there was none: all that is kept is let go.
+fn jumped(last: Option<[f32; 3]>, towards: [f32; 3]) -> bool {
+    last.is_none_or(|last| {
+        let cosine: f32 = last.iter().zip(towards).map(|(a, b)| a * b).sum();
+        cosine < JUMPS.cos()
+    })
+}
 
 /// For the slow way, so many times as many paths.
 const SLOW: u32 = 64;
@@ -93,7 +105,7 @@ pub struct Caustics {
     pub list: Kernel,
     pub cast: Kernel,
     pub keep: Kernel,
-    /// The way to the sun the tiles were laid out for.
+    /// The way to the sun the tiles are laid out for: the last frame's.
     towards: Option<[f32; 3]>,
     /// Nothing in it is of use any more.
     stale: bool,
@@ -197,14 +209,8 @@ impl Caustics {
     pub fn begin(&mut self, gpu: &Gpu, commands: vk::CommandBuffer, towards: Option<[f32; 3]>) {
         // (without a sun, what is kept of the lamps' light stays, and the sun's tiles lie as they did)
         let towards = towards.or(self.towards).unwrap_or([0.0, 0.0, 1.0]);
-        let turned = self.towards.is_none_or(|was| {
-            let cosine: f32 = was.iter().zip(towards).map(|(a, b)| a * b).sum();
-            cosine < TURNS.cos()
-        });
-        if turned {
-            self.towards = Some(towards);
-            self.stale = true;
-        }
+        self.stale |= jumped(self.towards, towards);
+        self.towards = Some(towards);
         let fresh = Work { cast: [0, 1, 1], keep: [0, 1, 1], ..Work::zeroed() };
         // SAFETY: both buffers are as large as that, and the renderer keeps them until the card is done with every
         // frame.
@@ -306,6 +312,25 @@ impl Caustics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sun that goes round a little in each frame keeps the light; one that jumps lets all of it go, as the first one
+    /// does.
+    #[test]
+    fn a_sun_going_round_keeps_its_light() {
+        let way = |degrees: f32| {
+            let r = degrees.to_radians();
+            [r.cos(), 0.0, r.sin()]
+        };
+        assert!(jumped(None, way(30.0)));
+        // A day of a minute, seen at 30 frames a second: a fifth of a degree in each frame
+        let mut last = way(30.0);
+        for frame in 1..=450 {
+            let now = way(30.0 + 0.2 * frame as f32);
+            assert!(!jumped(Some(last), now), "let go at frame {frame}");
+            last = now;
+        }
+        assert!(jumped(Some(last), way(150.0)));
+    }
 
     /// The records are as large as the shaders have them.
     #[test]

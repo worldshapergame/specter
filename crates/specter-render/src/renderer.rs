@@ -12,6 +12,7 @@ use crate::kept::{Kept, Resting};
 use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
 use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
+use crate::sky_sun::SkySun;
 use crate::spare::Spare;
 use crate::store::{Shown, Still, Store};
 use crate::{Error, Light, Options, Result, learned, matter, reload};
@@ -171,8 +172,12 @@ const DENTS: u64 = 3 * 16;
 /// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
 const METER: u64 = 4 * eye::STEPS as u64;
 const METERED: u32 = 4;
-/// The brightness of the sky's picture, the first thing in `State`, is read back after that.
-const METERED_SIZE: u64 = METER + 4;
+/// The brightness of the sky's picture, the first thing in `State`, is read back after that, and then its brightest.
+const METERED_SIZE: u64 = METER + 8;
+/// Where `State.skySun` is.
+const SKY_SUN: u64 = GLOWS + 4;
+/// In every so many frames the brightest of the sky's picture is looked for.
+const SKY_SUN_EVERY: u32 = 4;
 /// `SPOT_COUNT` in shaders/spots.slang: they come after that, twice two numbers for each.
 const SPOTS: u32 = 32 * 18 * 16;
 const SPOTTED: u64 = 8 * SPOTS as u64;
@@ -327,8 +332,9 @@ macro_rules! built_in {
         [$(($name, include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &[u8])),*]
     };
 }
-const KERNELS: [(&str, &[u8]); 25] = built_in![
+const KERNELS: [(&str, &[u8]); 26] = built_in![
     "sky",
+    "sky_sun",
     "hand",
     "primary",
     "fresh",
@@ -374,6 +380,7 @@ pub struct Renderer {
     layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
     sky: Kernel,
+    sky_sun: Kernel,
     hand: Kernel,
     primary: Kernel,
     fresh: Kernel,
@@ -408,6 +415,9 @@ pub struct Renderer {
     upright: Upright,
     /// How bright the sky's picture was on average, in the last frame the card is done with.
     sky_seen: f32,
+    /// Its brightest, as shaders/sky_sun.slang keeps it, where it was looked for in that frame; and the sun it shows.
+    sky_brightest: Option<u32>,
+    sun_in_sky: SkySun,
     makers: Makers,
     cleaner: Cleaner,
     eye: eye::Eye,
@@ -511,6 +521,7 @@ impl Renderer {
                     .set_layouts(&[set_layout; SLOTS]),
             )?;
             let sky = Kernel::new(device, layout, built("sky"))?;
+            let sky_sun = Kernel::new(device, layout, built("sky_sun"))?;
             let hand = Kernel::new(device, layout, built("hand"))?;
             let primary = Kernel::new(device, layout, built("primary"))?;
             let fresh = Kernel::new(device, layout, built("fresh"))?;
@@ -588,6 +599,7 @@ impl Renderer {
                 layout,
                 pool,
                 sky,
+                sky_sun,
                 hand,
                 primary,
                 fresh,
@@ -616,6 +628,8 @@ impl Renderer {
                 outside: Outside::default(),
                 upright: Upright::default(),
                 sky_seen: 0.0,
+                sky_brightest: None,
+                sun_in_sky: SkySun::default(),
                 makers,
                 cleaner,
                 eye: {
@@ -671,6 +685,7 @@ impl Renderer {
         self.before = None;
         self.cells.forget();
         self.caustics.forget();
+        self.sun_in_sky.forget();
         self.summed = (0, None);
         // What stays does so in its own place only
         self.lasting.retire(&mut self.leaving);
@@ -738,6 +753,11 @@ impl Renderer {
             let (meter, sky) = counts.split_at(METER as usize);
             bytemuck::cast_slice_mut(&mut read).copy_from_slice(meter);
             self.sky_seen = bytemuck::pod_read_unaligned(&sky[..4]);
+            let brightest: u32 = bytemuck::pod_read_unaligned(&sky[4..8]);
+            // (0 where it was not looked for)
+            if brightest != 0 {
+                self.sky_brightest = Some(brightest);
+            }
             if cut {
                 self.eye.open();
             }
@@ -906,6 +926,7 @@ impl Renderer {
     fn pipeline(&mut self, name: &str) -> Option<&mut vk::Pipeline> {
         Some(match name {
             "sky" => &mut self.sky.pipeline,
+            "sky_sun" => &mut self.sky_sun.pipeline,
             "hand" => &mut self.hand.pipeline,
             "primary" => &mut self.primary.pipeline,
             "fresh" => &mut self.fresh.pipeline,
@@ -1096,8 +1117,26 @@ impl Renderer {
                 Sun { towards, strength, radius: SUN_RADIUS, style: 0 }
             });
             let told = lights.and_then(|lights| lights.sun.as_ref());
-            let up = if told.is_some() { [0.0, 0.0, 1.0] } else { up };
-            let sun = told.or(found.as_ref());
+            // The sun the sky shows, where it is seen to be the sun: as strong as the scene's, or as the usual one
+            if let Some(brightest) = self.sky_brightest.take() {
+                let seconds = self.began.elapsed().as_secs_f64();
+                self.sun_in_sky.saw(brightest, self.sky_seen, told.map(|sun| sun.towards), seconds);
+            }
+            let in_sky = self.sun_in_sky.sun(self.began.elapsed().as_secs_f64()).map(|way| {
+                way.map(|towards| match told {
+                    Some(told) => Sun { towards, ..*told },
+                    None => {
+                        let height = (0..3).map(|i| towards[i] * up[i]).sum::<f32>();
+                        let strength = sunlight(height).map(|part| part * usual.sun);
+                        Sun { towards, strength, radius: SUN_RADIUS, style: 0 }
+                    }
+                })
+            });
+            let up = if told.is_some() && in_sky.is_none() { [0.0, 0.0, 1.0] } else { up };
+            let sun = match &in_sky {
+                Some(in_sky) => in_sky.as_ref(),
+                None => told.or(found.as_ref()),
+            };
             let bright = if sky.is_some() { self.sky_seen } else { 0.0 };
             let stated = lights.and_then(|lights| lights.sky);
             let outside = store.levels.outside(sun, stated, bright, &usual, up);
@@ -1249,6 +1288,7 @@ impl Renderer {
             // (how many patches were asked for in this frame: after `skyMean`)
             device.cmd_fill_buffer(commands, self.state.raw, 4 + 4 * u64::from(number & 1), 4, 0);
             device.cmd_fill_buffer(commands, self.state.raw, GLOWS, 4, 0);
+            device.cmd_fill_buffer(commands, self.state.raw, SKY_SUN, 4, 0);
             device.cmd_fill_buffer(commands, self.meter_counts.raw, 0, METER + SPOTTED, 0);
             if looking {
                 device.cmd_fill_buffer(commands, self.looked.raw, 0, LOOKED, 0);
@@ -1256,6 +1296,10 @@ impl Renderer {
             gpu::full_barrier(device, commands);
             if sky.is_some() {
                 run(&self.sky, [1, 1]);
+                if number.is_multiple_of(SKY_SUN_EVERY) {
+                    // (a look at every square of four by four texels of its six pictures, of 1024 by 1024 each)
+                    run(&self.sky_sun, [3 * 256, 2 * 256]);
+                }
             }
             // The lamps the viewer holds, which what follows reads, and what the eye is in, which only primary and those
             // after it read: without such lamps nothing waits for it here, and it runs beside what follows until a
@@ -1364,6 +1408,9 @@ impl Renderer {
                 device.cmd_copy_buffer(commands, self.meter_counts.raw, slot.metered.raw, &all);
                 let mean = [vk::BufferCopy::default().dst_offset(METER).size(4)];
                 device.cmd_copy_buffer(commands, self.state.raw, slot.metered.raw, &mean);
+                let brightest =
+                    [vk::BufferCopy::default().src_offset(SKY_SUN).dst_offset(METER + 4).size(4)];
+                device.cmd_copy_buffer(commands, self.state.raw, slot.metered.raw, &brightest);
                 ready(&self.spread);
                 device.cmd_dispatch(commands, SPOTS.div_ceil(64), 1, 1);
                 gpu::full_barrier(device, commands);
@@ -1593,6 +1640,7 @@ impl Drop for Renderer {
             let device = &gpu.device;
             let kernels = [
                 &self.sky,
+                &self.sky_sun,
                 &self.hand,
                 &self.primary,
                 &self.bounce,

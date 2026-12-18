@@ -22,6 +22,8 @@ pub fn key(draw: &Drawn) -> Key {
 
 /// At most so many things are asked about in one frame,
 const ASKED: usize = 4;
+/// Of so many draws at most the log says why they are no solid.
+const TOLD: usize = 32;
 /// with no more corners than these and no more triangles than these, all of them together. A thing that has more is
 /// taken to close round nothing.
 const CORNERS: u64 = 1 << 16;
@@ -50,6 +52,8 @@ pub struct Closed {
     known: HashMap<Key, Option<f32>>,
     /// What is on its way.
     asking: HashSet<Key>,
+    /// Those see-through draws of the world that were said in the log not to be solids of clear matter, and why.
+    told: HashSet<Key>,
     slots: Vec<(Vec<Asked>, Option<Buffer>)>,
 }
 
@@ -102,7 +106,25 @@ impl Closed {
                 &bytes[one.vertices as usize..][..(u64::from(one.count) * VERTEX) as usize];
             let triangles = &bytes[one.indices as usize..][..one.triangles as usize * 12];
             self.asking.remove(&one.key);
-            self.known.insert(one.key, chord_of(corners, triangles, one.first, one.every));
+            let found = found_in(corners, triangles, one.first, one.every);
+            let chord = chord_of(&found);
+            match chord {
+                Some(chord) => say!(
+                    "a draw of clear matter of {} corners closes round a solid, {chord:.1} units through",
+                    one.count
+                ),
+                None => say!(
+                    "a draw of clear matter of {} corners and {} triangles closes round no solid: {:?}, {} edges open, \
+                     holding {:.1} in {:.1} of faces",
+                    one.count,
+                    one.triangles / one.every.max(1),
+                    found.shape,
+                    found.open_edges,
+                    found.volume,
+                    found.area
+                ),
+            }
+            self.known.insert(one.key, chord);
         }
         Ok(())
     }
@@ -130,6 +152,25 @@ impl Closed {
         for &(draw, at, first, indices_at) in draws {
             let key = key(draw);
             let new = !self.known.contains_key(&key) && !self.asking.contains(&key);
+            if !Self::may_be(draw)
+                && draw.blend == Blend::Alpha
+                && draw.layer == Layer::World
+                && self.told.len() < TOLD
+                && self.told.insert(key)
+            {
+                let finish = &draw.finish;
+                say!(
+                    "a see-through draw of {} corners is no solid of clear matter: as much all over {}, mirrors {}, \
+                     gives back {:.3}, metal {:.2}, a medium's face {}, shines {}",
+                    draw.captured.vertices,
+                    finish.even,
+                    finish.mirror,
+                    finish.gloss.reflects,
+                    finish.gloss.metal,
+                    draw.medium().is_some(),
+                    draw.shines()
+                );
+            }
             if wanted.len() >= room || !Self::may_be(draw) || !new {
                 continue;
             }
@@ -198,7 +239,7 @@ impl Closed {
 /// The mean length of a line through the solid that triangles close round, from their `corners` as `GpuVertex`es and
 /// their `triangles` as three numbers each, the first corner being number `first`; with every so many of them (`every`)
 /// its own, and the others its turned copies. `None`: they close round none.
-fn chord_of(corners: &[u8], triangles: &[u8], first: u32, every: u32) -> Option<f32> {
+fn found_in(corners: &[u8], triangles: &[u8], first: u32, every: u32) -> solid::Found {
     let number = |four: &[u8]| u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
     let positions: Vec<[f32; 3]> = corners
         .chunks_exact(VERTEX as usize)
@@ -208,7 +249,11 @@ fn chord_of(corners: &[u8], triangles: &[u8], first: u32, every: u32) -> Option<
         .flat_map(|triangle| triangle.chunks_exact(4))
         .map(|index| number(index).wrapping_sub(first))
         .collect();
-    let found = solid::of(&positions, &indices);
+    solid::of(&positions, &indices)
+}
+
+/// How far a line goes through the solid what was found closes round, on average: `None` where it closes round none.
+fn chord_of(found: &solid::Found) -> Option<f32> {
     let chord = found.chord();
     (found.shape == solid::Shape::Solid && chord > 0.0 && chord.is_finite()).then_some(chord)
 }
@@ -264,17 +309,17 @@ mod tests {
         let (corners, triangles) = cube(2.0, true);
         for (first, twice) in [(0, false), (1000, false), (37, true)] {
             let bytes = written(&triangles, first, twice);
-            let chord = chord_of(&corners, &bytes, first, if twice { 2 } else { 1 });
+            let chord = chord_of(&found_in(&corners, &bytes, first, if twice { 2 } else { 1 }));
             // (4 V / A: 4 · 8 / 24)
             assert!(chord.is_some_and(|chord| (chord - 4.0 / 3.0).abs() < 1e-4), "{chord:?}");
         }
         // Read with its copies as its own, it would be two sheets facing away
-        assert_eq!(chord_of(&corners, &written(&triangles, 0, true), 0, 1), None);
+        assert_eq!(chord_of(&found_in(&corners, &written(&triangles, 0, true), 0, 1)), None);
     }
 
     #[test]
     fn an_open_box_is_no_solid() {
         let (corners, triangles) = cube(2.0, false);
-        assert_eq!(chord_of(&corners, &written(&triangles, 5, true), 5, 2), None);
+        assert_eq!(chord_of(&found_in(&corners, &written(&triangles, 5, true), 5, 2)), None);
     }
 }

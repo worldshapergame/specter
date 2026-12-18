@@ -47,6 +47,9 @@ groupshared uint nearestFace;
 // How far the eye may go in a frame and still be followed through the faces it goes through, in meters. Further, what
 // it is in is looked for anew
 static const float JUMP = 2;
+// In so many frames in a row the nearest face seen says, from away from it, that the eye is not in what it is taken to be
+// in, before it is not
+static const uint DOUBT = 4;
 
 // How far off a face a ray that leaves it begins: as outOf has it
 float leave(float3 place)
@@ -120,10 +123,13 @@ Crossing crossing(float3 was, float3 eye)
 // frame ago, by the side it goes through that face on. Where nothing is known of that (the first frame of a scene, or
 // the eye went further than JUMP), the faces of media that the eye sees first in any of so many ways evenly round it
 // say it: the nearest, by the side it is met on. Faces seen elsewhere, which may show a medium on the side it is not
-// on, do not make it change in a moment. The face it is decided by, or the one seen nearest, moves the eye's rays off
-// itself to the eye's side, so they cannot meet it as if from the other side, wherever on the face the eye is. (Not
-// yet: a face that moves through an eye that stays, as water rising; and an eye in water that is looked for anew and
-// sees no face of it, as in a flooded tunnel under rock, is taken to be in air. Must be made universal)
+// on, do not make it change in a moment; but where the eye went by a way no face was on (through a wall, as a ghost
+// does), the nearest face, seen from away from it for DOUBT frames in a row, says it: from inside a medium, the eye is in
+// that; from outside the very medium the eye is taken to be in, it is not in that. The face it is decided by, or the
+// one seen nearest, moves the eye's rays off itself to the eye's side, so they cannot meet it as if from the other side,
+// wherever on the face the eye is. (Not yet: a face that moves through an eye that stays, as water rising; and an eye
+// in water that is looked for anew and sees no face of it, as in a flooded tunnel under rock, is taken to be in air.
+// Must be made universal)
 void findEyeIn(uint lane)
 {
     if (lane == 0)
@@ -171,6 +177,7 @@ void findEyeIn(uint lane)
     if (follows)
         crossed = crossing(state->eyeWas, eye);
     float3 from = eye;
+    bool doubts = false;
     if (crossed.any)
     {
         state->eyeIn = crossed.into;
@@ -192,7 +199,21 @@ void findEyeIn(uint lane)
             from = offFace(eye, at, -away);
         }
         else if (seen)
-            from = offFace(eye, at, away);
+        {
+            // (a face of something else, seen from outside, says nothing of what the eye is in)
+            bool says = found != 0 || material + 1 == before;
+            doubts = says && hit.distance > 4 * leave(at);
+            if (doubts && state->eyeDoubt + 1 >= DOUBT)
+            {
+                state->eyeIn = found;
+                state->eyeAt = at;
+                state->eyeOut = packDirection(away);
+                from = offFace(eye, at, -away);
+                doubts = false;
+            }
+            else
+                from = offFace(eye, at, away);
+        }
     }
     else
     {
@@ -202,6 +223,7 @@ void findEyeIn(uint lane)
         if (seen)
             from = offFace(eye, at, -away);
     }
+    state->eyeDoubt = doubts ? state->eyeDoubt + 1 : 0;
     // (where the eye is taken to be, so a way back from there goes through what it was taken through)
     state->eyeWas = from;
     state->eyeKnown = 1;

@@ -20,6 +20,10 @@ What stands where (the sun is up 45 degrees in the south-south-west, its light g
 - Before the garden, a bench of Specter glass (tools/gmod/specter_glass): prisms of glass that bend ever more, balls, a
   lens, cubes, to pick up and change.
 - West, a burning glass: a lens 96 across, facing the sun, bringing it to a point on a stone plate; and a glass ball.
+  East of it, the same of Specter glass, smooth and held still (the physics gun frees it).
+- Beside the way in, four buttons for the time of day: dawn, noon, dusk and night (Specter glass's day and night); above
+  them four for how fast it goes: still, a day in 2 hours, in 24 minutes and in 2 minutes.
+- North-east, a pitch dark room, in by a black passage that turns three times: glass on a table, for the flashlight.
 - North-east, an aquarium in the sun: water in a glass tank, stones on its floor.
 - South-east, two mirrors facing each other with a glass gem between; and a room lit through a window of coloured glass.
 - South-west, a dark room with two lamps: one over a glass ball, one shining through a prism onto the wall.
@@ -195,6 +199,18 @@ def textures():
     check = ((x // 64) + (y // 64)) % 2 == 0
     out["checker"] = (np.where(check[:, :, None], np.array([0.78, 0.78, 0.76]), np.array([0.06, 0.06, 0.06])), None)
 
+    # Black paint, as dark as paint gets
+    out["black"] = (paint[:, :, None] * np.array([0.025, 0.025, 0.025]), None)
+
+    # Buttons for the time of day, in its colours: dawn, noon, dusk, night
+    for name, color in [("dawn", [0.80, 0.42, 0.14]), ("noon", [0.86, 0.80, 0.52]), ("dusk", [0.50, 0.10, 0.20]),
+                        ("night", [0.04, 0.06, 0.22])]:
+        out["button_" + name] = (paint[:, :, None] * np.array(color), None)
+    # And for how fast it goes, from grey (still) to bright (fast)
+    for name, color in [("still", [0.10, 0.10, 0.10]), ("slow", [0.20, 0.36, 0.26]), ("usual", [0.62, 0.64, 0.66]),
+                        ("fast", [0.90, 0.88, 0.30])]:
+        out["button_" + name] = (paint[:, :, None] * np.array(color), None)
+
     # A silvered mirror: what is not mirrored is dark
     out["mirror"] = (np.full((64, 64, 3), 0.03), None)
 
@@ -227,6 +243,9 @@ def materials():
         "green": brush("green", "plaster"),
         "pooltile": brush("pooltile", "tile"),
         "checker": brush("checker", "plaster"),
+        **{f"button_{name}": brush(f"button_{name}", "metal")
+           for name in ("dawn", "noon", "dusk", "night", "still", "slow", "usual", "fast")},
+        "black": brush("black", "plaster"),
         # (silvered glass as the game makes it, as HL2's reflective glass: a picture of what a mirrored camera sees,
         # nothing let through)
         "mirror": f'"LightmappedReflective"\n{{\n\t"%tooltexture" "{OWN}/mirror"\n\t"$normalmap" "dev/flat_normal"\n'
@@ -328,8 +347,11 @@ class Vmf:
             )
         return f'solid\n{{\n\t"id" "{self.id()}"\n' + "".join(sides) + "}\n"
 
-    def entity(self, keys, solids=()):
+    def entity(self, keys, solids=(), outputs=()):
+        """`outputs`: (output, "target,input,value,delay,times") each."""
         body = "".join(f'\t"{k}" "{v}"\n' for k, v in keys.items())
+        if outputs:
+            body += "\tconnections\n\t{\n" + "".join(f'\t\t"{k}" "{v}"\n' for k, v in outputs) + "\t}\n"
         inner = "".join("\t" + s.replace("\n", "\n\t").rstrip("\t") for s in solids)
         self.entities.append(f'entity\n{{\n\t"id" "{self.id()}"\n{body}{inner}}}\n')
 
@@ -701,7 +723,8 @@ def build():
               "_cone": "9", "_exponent": "1", "_quadratic_attn": "1"})
 
     # Before the garden, a bench of Specter glass (the add-on's shapes): prisms of glass that bend more and more,
-    # balls, a lens, cubes; to pick up and change (hold C, right-click one, Edit Properties)
+    # balls, a lens, cubes; to pick up and change (hold C, right-click one, Edit Properties). They stand still where
+    # they are (a lens on its edge would roll away) until the physics gun takes one
     W(m.solid(box(-460, -330, 0, 460, -290, 32), plaster))
     bench = [("prism", "crown"), ("prism", "flint"), ("prism", "denseflint"), ("prism", "diamond"), ("ball", "crown"),
              ("ball", "diamond"), ("lens", "crown"), ("cube", "sapphire"), ("rightprism", "crown"), ("rod", "acrylic"),
@@ -713,7 +736,67 @@ def build():
     for i, (shape, kind) in enumerate(bench):
         m.entity({"classname": "specter_glass", "origin": f"{-418 + 76 * i} -310 {32 + rest[shape] + 2}",
                   "angles": f"0 {SUN_YAW if shape == 'lens' else SUN_YAW + 90} 0", "kind": str(kinds.index(kind) + 1),
-                  "shape": str(shapes.index(shape) + 1)})
+                  "shape": str(shapes.index(shape) + 1), "frozen": "1"})
+
+    # East of the burning glass, another of Specter glass: smooth, as no brush can be, held still where it stands (the
+    # physics gun frees it). Crown glass, 96 across: its focus is 134.6 units from its middle, on a stone plate
+    sun_s3 = (sun_s[0], sun_s[1], 0.0)
+    gx, gy, g_focus = -800.0, 520.0, 134.6
+    gz = plate - g_focus * sun_way[2]
+    m.entity({"classname": "specter_glass", "origin": f"{gx:g} {gy:g} {gz:.1f}", "angles": f"{SUN_UP} {SUN_YAW} 0",
+              "kind": "1", "shape": "6", "size": "3", "frozen": "1"})
+    for s in (-1, 1):
+        px, py = gx + s * 57 * -sun_s3[1], gy + s * 57 * sun_s3[0]
+        W(m.solid(box(round(px) - 4, round(py) - 4, 0, round(px) + 4, round(py) + 4, round(gz) + 2), plaster))
+    fx, fy = round(gx + g_focus * sun_way[0]), round(gy + g_focus * sun_way[1])
+    W(m.solid(box(fx - 48, fy - 48, 0, fx + 48, fy + 48, plate), faced(up=stone, other=plaster)))
+
+    # Beside the way in, the time of day: buttons for dawn, noon, dusk and night, and above them for how fast it goes
+    # (Specter glass's day goes round; they tell its specter_daytime the hour, or the real minutes a day takes)
+    m.entity({"classname": "specter_daytime", "targetname": "daytime", "origin": "128 -820 120"})
+    W(m.solid(box(120, -884, 0, 136, -756, 104), plaster))
+    keys = {"classname": "func_button", "spawnflags": "1025", "speed": "5", "wait": "1", "lip": "0",
+            "movedir": "0 0 0", "sounds": "0", "rendercolor": "255 255 255", "renderamt": "255"}
+    for i, (name, hour) in enumerate([("night", 0), ("dusk", 18), ("noon", 12), ("dawn", 6)]):
+        y0 = -876 + 30 * i
+        m.entity(dict(keys), [m.solid(box(116, y0, 32, 120, y0 + 24, 56), own("button_" + name))],
+                 [("OnPressed", f"daytime,SetTime,{hour},0,-1")])
+    for i, (name, said) in enumerate([("still", "Stop,"), ("slow", "SetMinutes,120"), ("usual", "SetMinutes,24"),
+                                      ("fast", "SetMinutes,2")]):
+        y0 = -876 + 30 * i
+        go = [] if name == "still" else [("OnPressed", "daytime,Go,,0,-1")]
+        m.entity(dict(keys), [m.solid(box(116, y0, 68, 120, y0 + 24, 92), own("button_" + name))],
+                 [("OnPressed", f"daytime,{said},0,-1"), *go])
+
+    # North-east, a pitch dark room: no lamp, no window, white inside; in by a passage painted black that turns three
+    # times, so no light from outside gets in (what does is under a hundred-thousandth of it). Glass on a table in the
+    # middle, to light with the flashlight
+    black = own("black")
+    DX0, DX1, DY0, DY1, DH = 816, 1232, 1024, 1392, 192
+    W(m.solid(box(DX0 + 16, DY0 + 16, 0, DX1 - 16, DY1 - 16, 2), plaster))
+    W(m.solid(box(DX0, DY0, 0, DX0 + 16, DY1, DH), plaster))
+    W(m.solid(box(DX1 - 16, DY0, 0, DX1, DY1, DH), plaster))
+    W(m.solid(box(DX0 + 16, DY1 - 16, 0, DX1 - 16, DY1, DH), plaster))
+    W(m.solid(box(DX0, DY0, DH, DX1, DY1, DH + 16), plaster))
+    # (its south wall, with the door at the west end of the passage)
+    W(m.solid(box(DX0 + 16, DY0, 0, 1016, DY0 + 16, DH), faced(south=black, other=plaster)))
+    W(m.solid(box(1080, DY0, 0, DX1 - 16, DY0 + 16, DH), faced(south=black, other=plaster)))
+    W(m.solid(box(1016, DY0, 112, 1080, DY0 + 16, DH), faced(south=black, other=plaster)))
+    # The passage: in at its south-west, east along the south, north at the east end, west along the north, to the door
+    PY0, PH = 864, 128
+    W(m.solid(box(1000, PY0 + 16, 0, DX1 - 16, DY0, 2), black))
+    W(m.solid(box(1000, PY0, 0, 1016, DY0, PH), faced(east=black, other=plaster)))
+    W(m.solid(box(DX1 - 16, PY0, 0, DX1, DY0, PH), faced(west=black, other=plaster)))
+    W(m.solid(box(1080, PY0, 0, DX1 - 16, PY0 + 16, PH), faced(north=black, other=plaster)))
+    W(m.solid(box(1016, 944, 0, 1152, 960, PH), black))
+    W(m.solid(box(1000, PY0, PH, DX1, DY0, PH + 16), faced(down=black, other=plaster)))
+    # The table, and on it a prism, a ball of diamond, a lens and a slab of dense flint
+    W(m.solid(box(984, 1168, 2, 1064, 1248, 36), plaster))
+    for (x, y, shape, kind, yaw) in [(1000, 1190, 1, 1, 0), (1026, 1226, 5, 7, 0), (1048, 1186, 6, 1, 90),
+                                     (1010, 1232, 3, 3, 30)]:
+        rest = {1: 6, 3: 16, 5: 8, 6: 16}[shape]
+        m.entity({"classname": "specter_glass", "origin": f"{x} {y} {36 + rest + 2}", "angles": f"0 {yaw} 0",
+                  "kind": str(kind), "shape": str(shape), "frozen": "1"})
 
     # Light: the sun and the sky, told the same way to every part of the engine
     m.entity({"classname": "light_environment", "origin": "0 0 640", "angles": f"0 {SUN_YAW} 0",
@@ -727,7 +810,7 @@ def build():
     m.entity({"classname": "shadow_control", "origin": "0 0 680", "angles": f"{SUN_UP} {SUN_YAW} 0",
               "color": "110 110 110", "distance": "120", "disableallshadows": "0"})
     for where in ["0 -700 64", "0 330 64", "1024 0 48", "1024 448 48", "-1088 64 128", "-256 -1304 96",
-                  "500 400 80", "-200 1200 128"]:
+                  "500 400 80", "-200 1200 128", "1024 1300 96"]:
         m.entity({"classname": "env_cubemap", "origin": where, "cubemapsize": "0"})
     m.entity({"classname": "info_player_start", "origin": "0 -820 8", "angles": f"0 90 0"})
 

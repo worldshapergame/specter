@@ -586,7 +586,9 @@ impl Moving {
                     vertices: self.vertices.address,
                     indices: self.indices.address + u64::from(first_triangle) * 12,
                     first_vertex,
-                    nearer: if draw.on_top { lift(number) } else { 0.0 },
+                    // (not the faces of what may be a solid of clear matter: they hide nothing they lie on, and moved
+                    // out each along its own way they would part where they meet at an edge, and the solid be open)
+                    nearer: if draw.on_top && !Closed::may_be(draw) { lift(number) } else { 0.0 },
                     size: self.sizes.address + number as u64 * 4,
                 },
             ));

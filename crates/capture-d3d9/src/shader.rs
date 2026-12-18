@@ -2023,6 +2023,16 @@ pub fn vertex_dye(code: &Code, constants: &[[f32; 4]], meaning: Meaning) -> Opti
     (!plain).then_some(corners)
 }
 
+/// The alpha a vertex shader gives out as `meaning` where it is the same for every vertex: made from its constants
+/// alone, as a material's own see-through is that the engine hands the vertex shader. `None`: it is made from what each
+/// vertex has, or cannot be told.
+pub fn vertex_alpha(code: &Code, constants: &[[f32; 4]], meaning: Meaning) -> Option<f32> {
+    let to = code.output_of(meaning).filter(|_| !code.pixel)?;
+    let ran = run_to(code, Given::new(code, constants, &[], &[]), Followed::Nothing, to)?;
+    let alpha = &ran.out[3];
+    alpha.known.filter(|_| alpha.part.is_none())
+}
+
 /// What a clear surface's shader makes of how deep what is seen through it lies there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fade {
@@ -3377,6 +3387,40 @@ pub(crate) mod tests {
             &[colour, step(op::MOV, &[to(COLOR_OUT, 1, ALL), from(INPUT, 0, PLAIN)])],
         );
         assert_eq!(vertex_dye(&plain, &constants, (COLOR, 1)), None);
+    }
+
+    /// A vertex shader whose colour's alpha is a constant gives every vertex the same; one that hands on the vertices'
+    /// own alpha does not.
+    #[test]
+    fn an_alpha_a_vertex_shader_gives_all_its_vertices() {
+        use register::*;
+        let colour = step(op::DCL, &[1 << 31 | 10, to(INPUT, 0, ALL)]);
+        let constants = [[0.0; 4], [0.2, 0.3, 0.4, 0.35]];
+        let even = shader(
+            VERTEX,
+            &[
+                colour.clone(),
+                step(
+                    op::MUL,
+                    &[to(TEMPORARY, 0, ALL), from(INPUT, 0, PLAIN), from(CONSTANT, 1, PLAIN)],
+                ),
+                step(op::MOV, &[to(COLOR_OUT, 0, 0b0111), from(TEMPORARY, 0, PLAIN)]),
+                step(op::MOV, &[to(COLOR_OUT, 0, 0b1000), from(CONSTANT, 1, PLAIN)]),
+            ],
+        );
+        let (sliced, _) = even.slice_to((COLOR, 0)).expect("a slice");
+        assert_eq!(vertex_alpha(&sliced, &constants, (COLOR, 0)), Some(0.35));
+        let own = shader(
+            VERTEX,
+            &[
+                colour,
+                step(
+                    op::MUL,
+                    &[to(COLOR_OUT, 0, ALL), from(INPUT, 0, PLAIN), from(CONSTANT, 1, PLAIN)],
+                ),
+            ],
+        );
+        assert_eq!(vertex_alpha(&own, &constants, (COLOR, 0)), None);
     }
 
     /// Water drawn over what is behind it: it reads how far that is from the game's picture of it, and the deeper it is

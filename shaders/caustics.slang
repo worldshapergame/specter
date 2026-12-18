@@ -187,11 +187,12 @@ bool layAt(float3 at, float3 flat, float3 along, Bands flux, float3 du, float3 d
         return causticLay(at, flat, flux, level, false, box, moving, dense, origin, random);
     }
     bool seen = false;
-    bool sparse = any(2 * half > widest);
     Bands each = flux * (1 / float(count.x * count.y));
     for (uint k = 0; k < count.x * count.y; k++)
     {
-        float2 part = (float2(k % count.x, k / count.x) + (sparse ? random.both() : 0.5)) / float2(count) * 2 - 1;
+        // (each anywhere in its own part, anew each time: in the middles of them, the parts of all paths would lie in
+        // grids that the grid of patches beats against, and show as a grid)
+        float2 part = (float2(k % count.x, k / count.x) + random.both()) / float2(count) * 2 - 1;
         float2 off = (most * (part.x * half.x) + least * (part.y * half.y)) * width;
         float3 place = at;
         place[u] += off.x;

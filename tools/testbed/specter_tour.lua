@@ -171,9 +171,9 @@ if SERVER then
             end
         end
         if ply:FlashlightIsOn() ~= (s.flashlight or false) then ply:Flashlight(s.flashlight or false) end
-        -- Switches of the map's own, such as { "ColourRoomLights", "TurnOn" }
+        -- Switches of the map's own, such as { "ColourRoomLights", "TurnOn" }, or with a value: { "daytime", "SetTime", "18" }
         for _, switch in ipairs(s.switches or {}) do
-            for _, ent in ipairs(ents.FindByName(switch[1])) do ent:Fire(switch[2]) end
+            for _, ent in ipairs(ents.FindByName(switch[1])) do ent:Fire(switch[2], switch[3] or "") end
         end
     end)
     return

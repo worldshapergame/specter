@@ -219,6 +219,7 @@ struct Sight
         float nearest = 0;
         Plane plane = {};
         Hit hit = {};
+        uint faces = 0;
         while (true)
         {
             StopsAtAll passing = {};
@@ -346,6 +347,13 @@ struct Sight
                 nearest = 0;
                 plane = {};
                 since = 0;
+                // (caught: what it is in takes the rest, as rays.slang's MOST_FACES says)
+                if (++faces >= MOST_FACES)
+                {
+                    if (medium != 0)
+                        fade(1e9);
+                    return false;
+                }
                 if (hidden())
                     return false;
                 continue;

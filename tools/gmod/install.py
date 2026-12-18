@@ -1,6 +1,7 @@
-"""Puts Specter's Garry's Mod add-ons into a game: Specter glass (shapes of glass to spawn and change in the game).
+"""Puts Specter's Garry's Mod add-ons into a game: Specter glass (shapes of glass to spawn and change in the game, and
+the time of day) and Specter together (friends join quickly and play without lag).
 
-    python tools/gmod/install.py testbed/GarrysMod          # DIR/garrysmod/addons/specter_glass
+    python tools/gmod/install.py testbed/GarrysMod   # DIR/garrysmod/addons/specter_glass and specter_together
 
 Its spawn menu pictures are drawn here, from the kinds and shapes the add-on itself lists.
 """
@@ -15,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parent
 ADDON = HERE / "specter_glass"
+TOGETHER = HERE / "specter_together"
 SOURCE = ADDON / "lua/entities/specter_glass.lua"
 
 
@@ -94,6 +96,13 @@ def main():
         for kind, n, tint in kinds:
             picture(shape, n, tint).save(icons / f"specter_glass_{shape}_{kind}.png")
     print(f"specter_glass: {len(shapes)} shapes of {len(kinds)} kinds into {target}")
+    together = addons / "specter_together"
+    # (only ever this one folder, made here)
+    assert together.name == "specter_together" and together.parent == addons
+    if together.exists():
+        shutil.rmtree(together)
+    shutil.copytree(TOGETHER, together)
+    print(f"specter_together into {together}")
 
 
 if __name__ == "__main__":

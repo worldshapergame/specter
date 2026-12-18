@@ -370,8 +370,25 @@ impl GpuMaterial {
             true => finish.tint[i].clamp(0.0, 1.0),
             false => (1.0 - finish.alpha + finish.alpha * finish.tint[i]).clamp(0.0, 1.0),
         });
+        told_solid(chord, finish.alpha, finish.tint, through);
         made.solid(optics::solid_takes(through, chord, units_per_meter))
     }
+}
+
+/// Says in the log what a solid of clear matter lets through, once for each size and look, of the first few.
+fn told_solid(chord: f32, alpha: f32, tint: [f32; 3], through: [f32; 3]) {
+    static TOLD: std::sync::Mutex<Vec<[u32; 4]>> = std::sync::Mutex::new(Vec::new());
+    const MOST: usize = 24;
+    let Ok(mut told) = TOLD.lock() else { return };
+    let this = [chord, alpha, tint[0], tint[2]].map(f32::to_bits);
+    if told.len() >= MOST || told.contains(&this) {
+        return;
+    }
+    told.push(this);
+    say!(
+        "a solid of clear matter {chord:.1} units through, its alpha {alpha:.3} and tint {tint:?}, lets through \
+         {through:?} over that"
+    );
 }
 
 impl GpuMaterial {

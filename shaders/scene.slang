@@ -433,6 +433,7 @@ struct State
     uint2 used;    // how many patches were asked for, in frames of even and of odd number
     float held[HANDS]; // how far from the eye the lamps are that the viewer holds
     uint glows;    // how many of them there are now
+    uint skySun;   // the brightest of the picture of the sky, and its way: shaders/sky_sun.slang
     // What the eye is in, as shaders/hand.slang follows it each frame before anything looks from there: 0 air, else
     // the material of the medium, 1 more; where a face of it is, and its packed normal on the side away from the medium
     uint eyeIn;
@@ -443,6 +444,8 @@ struct State
     uint eyeKnown;
     // Where rays from the eye begin: the eye, but off a face of a medium that it is on, on the side it is found on
     float3 eyeFrom;
+    // In how many frames in a row the nearest face seen said the eye is in other than it is taken to be in
+    uint eyeDoubt;
 };
 
 static const uint HANDS = 8;

@@ -237,7 +237,7 @@ impl Builder<'_> {
             rough: Gloss::solid(0.0).rough,
             powers: None,
         });
-        (Gloss::GLASS, [dull, None])
+        (Gloss::clear(shown), [dull, None])
     }
 
     /// The same of something solid. What shows surroundings and what shows lamps are one thing here: the smoother counts.

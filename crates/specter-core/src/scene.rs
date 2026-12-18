@@ -127,6 +127,17 @@ impl Gloss {
         (gloss, polished)
     }
 
+    /// Clear matter that the game shows `shown` of its surroundings in, where looked at straight. Where that is as much as
+    /// a smooth face of any clear thing gives back (from ice to beyond rutile), it is what this one gives back: and so
+    /// how much it bends light (shaders/optics.slang's `indexOf`). Else, as glass: the game's own choice says nothing.
+    pub fn clear(shown: f32) -> Gloss {
+        // (ice, of index 1.30; and of index 3, beyond rutile's 2.9)
+        const LEAST: f32 = 0.017;
+        const MOST: f32 = 0.25;
+        let reflects = if (LEAST..=MOST).contains(&shown) { shown } else { Self::PLAIN };
+        Gloss { reflects, ..Self::GLASS }
+    }
+
     /// Something that mirrors nothing.
     pub const MATT: Gloss = Gloss { reflects: 0.0, rough: 0.0, metal: 0.0 };
     pub const GLASS: Gloss = Gloss { reflects: Self::PLAIN, rough: 0.02, ..Self::MATT };
@@ -387,4 +398,23 @@ pub struct Camera {
     pub up: [f32; 3],
     /// Tangents of half the picture's width and height.
     pub tangent: [f32; 2],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gloss;
+    use crate::optics::index_of;
+
+    #[test]
+    fn clear_matter_bends_light_as_much_as_it_mirrors_says() {
+        for n in [1.3098_f32, 1.5168, 1.7847, 2.4175, 3.0] {
+            let straight = ((n - 1.0) / (n + 1.0)).powi(2);
+            let gloss = Gloss::clear(straight);
+            assert!((index_of(gloss.reflects) - n).abs() < 1e-3, "{n}");
+            assert_eq!(gloss.metal, 0.0);
+        }
+        // (what no clear thing gives back says nothing)
+        assert_eq!(Gloss::clear(0.4).reflects, Gloss::GLASS.reflects);
+        assert_eq!(Gloss::clear(0.001).reflects, Gloss::GLASS.reflects);
+    }
 }

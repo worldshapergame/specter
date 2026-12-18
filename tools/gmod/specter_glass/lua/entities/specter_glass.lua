@@ -1,11 +1,13 @@
 -- Specter glass: shapes of glass, crystal and ice to pick up and carry into the light.
 --
--- Each has its kind (how much it bends light, how much it parts the colours, the colour it takes on, how rough its
--- faces are), its shape and its size. All of them can be changed in the game: hold C, right-click it, Edit Properties.
--- Every shape and kind is in the spawn menu (Q), under Entities, "Specter glass: ...".
+-- Each has its kind (how much it bends light, the colour it takes on and over how much of it), its shape and its size.
+-- All of them can be changed in the game: hold C, right-click it, Edit Properties. Every shape and kind is in the spawn
+-- menu (Q), under Entities, "Specter glass: ...". The physics gun and the gravity gun carry them; they weigh what glass
+-- of their size weighs.
 --
 -- What it does with light is told the usual way, so any renderer can read it: how much its faces mirror at a straight
--- look ($envmaptint, the Fresnel reflectance of glass of that index), its colour, and its shape as a closed mesh.
+-- look ($envmaptint, the Fresnel reflectance of glass of that index), how much of each colour gets through it ($alpha
+-- and $color2), and its shape as a closed, smooth mesh. How much it parts the colours follows from its index.
 AddCSLuaFile()
 
 ENT.Type = "anim"
@@ -17,22 +19,21 @@ ENT.Editable = true
 ENT.RenderGroup = RENDERGROUP_TRANSLUCENT
 
 -- ---------------------------------------------------------------------------------------------------------------------
--- Kinds: index at 589 nm (the sodium d line), Abbe number (the higher, the less it parts colours), density (g/cm3),
--- and the colour light takes on over `depth` units of it
+-- Kinds: index at 589 nm (the sodium d line), density (g/cm3), and the colour light takes on over `depth` units of it
 
 local KINDS = {
-    { id = "crown", name = "Crown glass", n = 1.5168, abbe = 64.2, density = 2.51, tint = { 0.96, 0.99, 0.97 }, depth = 400 },
-    { id = "flint", name = "Flint glass", n = 1.6200, abbe = 36.4, density = 3.61, tint = { 0.98, 0.98, 0.95 }, depth = 400 },
-    { id = "denseflint", name = "Dense flint glass", n = 1.7847, abbe = 25.7, density = 4.74, tint = { 0.98, 0.97, 0.90 }, depth = 300 },
-    { id = "acrylic", name = "Acrylic", n = 1.4914, abbe = 57.4, density = 1.18, tint = { 0.99, 0.99, 0.99 }, depth = 800 },
-    { id = "quartz", name = "Fused quartz", n = 1.4585, abbe = 67.8, density = 2.20, tint = { 1, 1, 1 }, depth = 2000 },
-    { id = "sapphire", name = "Sapphire", n = 1.7682, abbe = 72.2, density = 3.98, tint = { 1, 1, 1 }, depth = 2000 },
-    { id = "diamond", name = "Diamond", n = 2.4175, abbe = 55.3, density = 3.52, tint = { 1, 1, 1 }, depth = 2000 },
-    { id = "ice", name = "Ice", n = 1.3098, abbe = 56.0, density = 0.92, tint = { 0.93, 0.98, 1.0 }, depth = 600 },
-    { id = "blue", name = "Cobalt blue glass", n = 1.5168, abbe = 60.0, density = 2.60, tint = { 0.10, 0.25, 0.90 }, depth = 6 },
-    { id = "amber", name = "Amber glass", n = 1.5168, abbe = 60.0, density = 2.60, tint = { 0.90, 0.50, 0.10 }, depth = 6 },
-    { id = "ruby", name = "Ruby glass", n = 1.5168, abbe = 60.0, density = 2.60, tint = { 0.90, 0.06, 0.08 }, depth = 6 },
-    { id = "green", name = "Green glass", n = 1.5168, abbe = 60.0, density = 2.60, tint = { 0.20, 0.75, 0.25 }, depth = 6 },
+    { id = "crown", name = "Crown glass", n = 1.5168, density = 2.51, tint = { 0.96, 0.99, 0.97 }, depth = 400 },
+    { id = "flint", name = "Flint glass", n = 1.6200, density = 3.61, tint = { 0.98, 0.98, 0.95 }, depth = 400 },
+    { id = "denseflint", name = "Dense flint glass", n = 1.7847, density = 4.74, tint = { 0.98, 0.97, 0.90 }, depth = 300 },
+    { id = "acrylic", name = "Acrylic", n = 1.4914, density = 1.18, tint = { 0.99, 0.99, 0.99 }, depth = 800 },
+    { id = "quartz", name = "Fused quartz", n = 1.4585, density = 2.20, tint = { 1, 1, 1 }, depth = 2000 },
+    { id = "sapphire", name = "Sapphire", n = 1.7682, density = 3.98, tint = { 1, 1, 1 }, depth = 2000 },
+    { id = "diamond", name = "Diamond", n = 2.4175, density = 3.52, tint = { 1, 1, 1 }, depth = 2000 },
+    { id = "ice", name = "Ice", n = 1.3098, density = 0.92, tint = { 0.93, 0.98, 1.0 }, depth = 600 },
+    { id = "blue", name = "Cobalt blue glass", n = 1.5168, density = 2.60, tint = { 0.10, 0.25, 0.90 }, depth = 6 },
+    { id = "amber", name = "Amber glass", n = 1.5168, density = 2.60, tint = { 0.90, 0.50, 0.10 }, depth = 6 },
+    { id = "ruby", name = "Ruby glass", n = 1.5168, density = 2.60, tint = { 0.90, 0.06, 0.08 }, depth = 6 },
+    { id = "green", name = "Green glass", n = 1.5168, density = 2.60, tint = { 0.20, 0.75, 0.25 }, depth = 6 },
 }
 
 -- ---------------------------------------------------------------------------------------------------------------------
@@ -158,7 +159,8 @@ local function lens(out, radius, sag, rim, rings, count)
     end
 end
 
--- `make(out, fine)`: fine for drawing, coarse for the body physics sees. `rest`: how far it reaches out of the ground
+-- `make(out, fine)`: fine for drawing (curves in pieces too small to see, and smooth between, as the light goes), coarse
+-- for the body physics sees. `rest`: how far it reaches out of the ground
 local SHAPES = {
     {
         id = "prism", noun = "prism", plural = "prisms", rest = 8,
@@ -184,15 +186,15 @@ local SHAPES = {
     },
     {
         id = "ball", noun = "ball", plural = "balls", rest = 8,
-        make = function(out, fine) ball(out, 8, fine and 3 or 2) end,
+        make = function(out, fine) ball(out, 8, fine and 4 or 2) end,
     },
     {
         id = "lens", noun = "lens", plural = "lenses", rest = 16,
-        make = function(out, fine) lens(out, 16, 3, 0.5, fine and 10 or 3, fine and 48 or 20) end,
+        make = function(out, fine) lens(out, 16, 3, 0.5, fine and 24 or 4, fine and 96 or 24) end,
     },
     {
         id = "rod", noun = "rod", plural = "rods", rest = 3,
-        make = function(out, fine) drawn(out, circle(3, fine and 32 or 16), 16, true) end,
+        make = function(out, fine) drawn(out, circle(3, fine and 96 or 16), 16, true) end,
     },
 }
 
@@ -242,13 +244,11 @@ for i, shape in ipairs(SHAPES) do SHAPE_VALUES[shape.noun:sub(1, 1):upper() .. s
 function ENT:SetupDataTables()
     self:NetworkVar("Int", 0, "Kind", { KeyName = "kind", Edit = { type = "Combo", order = 1, category = "Glass", title = "Kind (sets all below)", values = KIND_VALUES } })
     self:NetworkVar("Float", 0, "IOR", { KeyName = "ior", Edit = { type = "Float", order = 2, category = "Glass", title = "Index of refraction (589 nm)", min = 1, max = 3 } })
-    self:NetworkVar("Float", 1, "Abbe", { KeyName = "abbe", Edit = { type = "Float", order = 3, category = "Glass", title = "Abbe number (lower: more rainbow)", min = 5, max = 100 } })
-    self:NetworkVar("Vector", 0, "Tint", { KeyName = "tint", Edit = { type = "VectorColor", order = 4, category = "Glass", title = "Colour it takes on" } })
-    self:NetworkVar("Float", 2, "Depth", { KeyName = "depth", Edit = { type = "Float", order = 5, category = "Glass", title = "... over this many units of it", min = 1, max = 2000 } })
-    self:NetworkVar("Float", 3, "Frost", { KeyName = "frost", Edit = { type = "Float", order = 6, category = "Glass", title = "Frost (roughness of its faces)", min = 0, max = 1 } })
+    self:NetworkVar("Vector", 0, "Tint", { KeyName = "tint", Edit = { type = "VectorColor", order = 3, category = "Glass", title = "Colour it takes on" } })
+    self:NetworkVar("Float", 1, "Depth", { KeyName = "depth", Edit = { type = "Float", order = 4, category = "Glass", title = "... over this many units of it", min = 1, max = 2000 } })
     self:NetworkVar("Int", 1, "Shape", { KeyName = "shape", Edit = { type = "Combo", order = 10, category = "Shape", title = "Shape", values = SHAPE_VALUES } })
-    self:NetworkVar("Float", 4, "Size", { KeyName = "size", Edit = { type = "Float", order = 11, category = "Shape", title = "Size", min = 0.25, max = 4 } })
-    self:NetworkVar("Float", 5, "Density")
+    self:NetworkVar("Float", 2, "Size", { KeyName = "size", Edit = { type = "Float", order = 11, category = "Shape", title = "Size", min = 0.25, max = 4 } })
+    self:NetworkVar("Float", 3, "Density")
     if SERVER then
         self:NetworkVarNotify("Kind", self.KindChosen)
         self:NetworkVarNotify("Shape", self.Reshaped)
@@ -258,16 +258,19 @@ function ENT:SetupDataTables()
 end
 
 function ENT:KeyValue(key, value)
+    -- (a map may have one held still where it stands, until the physics gun frees it)
+    if key == "frozen" then
+        self.frozen = tobool(value)
+        return
+    end
     self:SetNetworkKeyValue(key, value)
 end
 
 function ENT:Takes(which)
     local kind = KINDS[which] or KINDS[1]
     self:SetIOR(kind.n)
-    self:SetAbbe(kind.abbe)
     self:SetTint(Vector(kind.tint[1], kind.tint[2], kind.tint[3]))
     self:SetDepth(kind.depth)
-    self:SetFrost(0)
     self:SetDensity(kind.density)
 end
 
@@ -284,6 +287,8 @@ if SERVER then
         self:SetModel("models/hunter/blocks/cube025x025x025.mdl")
         self:DrawShadow(false)
         self:Build()
+        local body = self:GetPhysicsObject()
+        if self.frozen and IsValid(body) then body:EnableMotion(false) end
         self.ready = true
     end
 
@@ -328,6 +333,41 @@ if CLIENT then
     local DIRECTIONS = { Vector(1, 0, 0), Vector(-1, 0, 0), Vector(0, 1, 0), Vector(0, -1, 0), Vector(0, 0, 1), Vector(0, 0, -1) }
     local made_count = 0
 
+    -- One mesh for all of one shape and size, and how many use it
+    local meshes = {}
+
+    local function took(key, it, material)
+        local had = meshes[key]
+        if had then
+            had.users = had.users + 1
+            return had.mesh
+        end
+        local verts = {}
+        for _, t in ipairs(it.tris) do
+            -- (the engine shows a triangle whose corners go clockwise to the eye)
+            for _, i in ipairs({ 1, 3, 2 }) do
+                local p = t[i]
+                verts[#verts + 1] = { pos = p, normal = t[i + 3], u = (p.x + p.z) / 32, v = (p.y - p.z) / 32,
+                    color = color_white }
+            end
+        end
+        -- (made for a material of the kind all of them have, so that it has what that needs of each corner)
+        local mesh = Mesh(material)
+        mesh:BuildFromTriangles(verts)
+        meshes[key] = { mesh = mesh, users = 1 }
+        return mesh
+    end
+
+    local function gave(key)
+        local had = meshes[key]
+        if not had then return end
+        had.users = had.users - 1
+        if had.users <= 0 then
+            had.mesh:Destroy()
+            meshes[key] = nil
+        end
+    end
+
     function ENT:Initialize()
         self:Refresh()
     end
@@ -349,40 +389,41 @@ if CLIENT then
         local key = shape .. ":" .. size
         if key ~= self.built or not self.mesh then
             local it = shaped(shape, size)
-            local verts = {}
-            for _, t in ipairs(it.tris) do
-                -- (the engine shows a triangle whose corners go clockwise to the eye)
-                for _, i in ipairs({ 1, 3, 2 }) do
-                    local p = t[i]
-                    verts[#verts + 1] = { pos = p, normal = t[i + 3], u = (p.x + p.z) / 32, v = (p.y - p.z) / 32,
-                        color = color_white }
-                end
-            end
-            if self.mesh then self.mesh:Destroy() end
-            -- (made for the material, so that it has what that needs of each corner)
-            self.mesh = Mesh(self.material)
-            self.mesh:BuildFromTriangles(verts)
+            self:GiveBack()
+            self.mesh = took(key, it, self.material)
             self.it, self.built = it, key
             self:SetRenderBounds(it.mins, it.maxs)
             -- (what the eye points at, for the context menu and the tools)
             self:PhysicsInitConvex(it.hull)
             self:EnableCustomCollisions(true)
         end
-        local n, tint, depth, frost = self:GetIOR(), self:GetTint(), math.max(self:GetDepth(), 1), self:GetFrost()
-        local looks = string.format("%s %.4f %.3f %.3f %.3f %.1f %.3f", key, n, tint.x, tint.y, tint.z, depth, frost)
+        local n, tint, depth = self:GetIOR(), self:GetTint(), math.max(self:GetDepth(), 1)
+        local looks = string.format("%s %.4f %.3f %.3f %.3f %.1f", key, n, tint.x, tint.y, tint.z, depth)
         if looks ~= self.looks then
             self.looks = looks
+            -- (the engine takes both colours below as on the screen's curve, and makes them light before it draws: so
+            -- they are given on that curve, and are what is said here once drawn)
+            local on = function(x) return math.max(x, 0) ^ (1 / 2.2) end
+            local curve = function(v) return Vector(on(v.x), on(v.y), on(v.z)) end
             -- How much its faces mirror at a straight look, as the Fresnel equations give it for this index
             local f0 = ((n - 1) / (n + 1)) ^ 2
-            self.material:SetVector("$envmaptint", Vector(f0, f0, f0))
+            self.material:SetVector("$envmaptint", curve(Vector(f0, f0, f0)))
             -- What light keeps of each colour through it, on its average way through
             local through = self.it.chord / depth
             local kept = Vector(tint.x ^ through, tint.y ^ through, tint.z ^ through)
-            self.material:SetVector("$color2", kept)
-            local dark = 1 - (kept.x + kept.y + kept.z) / 3
-            self.material:SetFloat("$alpha", math.Clamp(0.12 + 0.6 * dark + 0.5 * frost, 0, 1))
+            -- Drawn over what is behind as `alpha` of `color`, that keeps 1 - alpha + alpha * color of each colour of
+            -- it: as much as gets through. (at least a little of it, so it can be seen where nothing else shows it)
+            local alpha = math.Clamp(1 - math.min(kept.x, kept.y, kept.z), 0.12, 1)
+            local color = Vector(1 - (1 - kept.x) / alpha, 1 - (1 - kept.y) / alpha, 1 - (1 - kept.z) / alpha)
+            self.material:SetVector("$color2", curve(color))
+            self.material:SetFloat("$alpha", alpha)
         end
         return true
+    end
+
+    function ENT:GiveBack()
+        if self.built then gave(self.built) end
+        self.mesh, self.built = nil, nil
     end
 
     function ENT:Think()
@@ -420,8 +461,7 @@ if CLIENT then
     end
 
     function ENT:OnRemove()
-        if self.mesh then self.mesh:Destroy() end
-        self.mesh, self.built = nil, nil
+        self:GiveBack()
     end
 end
 

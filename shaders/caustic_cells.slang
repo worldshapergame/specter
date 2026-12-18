@@ -17,9 +17,10 @@ import scene;
 import spectral;
 import random;
 
-// Where the light is kept: in rows of so many places, a patch in one of them.
+// Where the light is kept: in rows of so many places, a patch in one of them. (Where two sizes of patch meet, both are
+// made and read; rows of 8 then filled up now and then where many patches are)
 static const uint CAUSTIC_SLOTS = 1 << 20;
-static const uint CAUSTIC_ROW = 8;
+static const uint CAUSTIC_ROW = 16;
 
 // So many tiles across each level, the tiles of each level twice as wide as the one before; the first ones so many
 // metres wide.
@@ -75,9 +76,10 @@ static const uint SQUARE_PATHS_MOST_SLOW = 256;
 // the slow way half that.
 static const float CELL_PIXELS = 2;
 static const float CELL_LEAST = 0.005;
-// Near where they get twice as wide, light is laid down in both sizes: so near, as a share of the way from one to the
-// next.
-static const float CELL_BOTH = 0.08;
+// Near where they get twice as wide, light is laid down in both sizes, and read from both, the more from the one it is
+// nearer: so near, as a share of the way from one to the next. (Read from one, the eye would see a ring round itself
+// where the size changes, as it moves.)
+static const float CELL_BOTH = 0.15;
 // A lamp's light that falls wider than FOOTPRINT_MOST patches is laid down on patches so many levels wider, and
 // those are read too: so wide, it lies smooth over them, where over the narrow ones it would come in specks.
 static const uint LAMP_BROAD = 3;
@@ -535,10 +537,23 @@ Bands causticAt(float3 place, float3 flat, bool makes, uint from, bool landing, 
         lit = frame->caustics.lampsLit[lampsLitSlot(place)];
     if (lit == 0 || frame->number - lit > CAUSTIC_KEPT)
         return Bands(0);
-    uint size = uint(cellLevel(place));
+    float level = cellLevel(place);
+    uint size = uint(level);
+    float rest = level - size;
     float shares;
     Bands all = causticOfLevel(place, flat, size, makes, from, shares);
     known = shares > 0;
+    // (as much of the other size as makes them meet halfway where the size changes)
+    float twice = rest > 1 - CELL_BOTH ? 0.5 * (rest - (1 - CELL_BOTH)) / CELL_BOTH
+        : rest < CELL_BOTH && size > 0 ? 0.5 * (CELL_BOTH - rest) / CELL_BOTH : 0;
+    if (twice > 0)
+    {
+        float others;
+        Bands other = causticOfLevel(place, flat, rest > 0.5 ? size + 1 : size - 1, makes, from, others);
+        if (others > 0)
+            all = known ? all * (1 - twice) + other * twice : other;
+        known = known || others > 0;
+    }
     // (and of a lamp's light that fell wide, what is on the wider patches)
     if (from == FROM_LAMPS && frame->caustics.truth == 0)
     {

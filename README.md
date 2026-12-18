@@ -81,6 +81,26 @@ Garry's Mod can draw on a thread of its own, which is up to a third faster with 
 It is off in the game as it comes: start it with
 `+gmod_mcore_test 1 +mat_queue_mode 2 +cl_threaded_bone_setup 1`, or put that after `--` for `tour.py`.
 
+## Garry's Mod add-ons
+
+`python tools/gmod/install.py <game folder>` puts two add-ons into a Garry's Mod. Neither needs Specter, and Specter
+needs neither.
+
+- **Specter glass:** prisms, lenses, balls, slabs and rods of real kinds of glass and gems, smooth, to spawn, carry with
+  the physics gun and change (hold C, right-click one). With it comes a time of day that goes round; it and how fast
+  it goes are set in the Q menu (Utilities, Specter, Time of day), from the console (`specter_daytime_set 18:30`,
+  `specter_daytime_minutes 4`, `specter_daytime_speed 60`, `specter_daytime_faster`, `specter_daytime_slower`) or by a
+  map's buttons, through a `specter_daytime` entity (inputs `SetTime`, `SetMinutes`, `SetSpeed`, `Faster`, `Slower`,
+  `Stop`, `Go`).
+- **Specter together:** for playing with friends in your game. The server sends a friend the world every tick and shows
+  it to them two ticks late instead of 100 ms; the map and the Lua go over at 256 KB a second or more; of your Workshop
+  add-ons a friend gets only those whose models or materials are in the world: before they come in, and the rest as
+  they are spawned. Q menu, Utilities, Specter, Together.
+
+`tools/friend/Get Specter.bat` is for a friend: it gets the newest release's `specter-gmod.zip` (made by
+`tools/friend/package.py`) and puts Specter, the showcase map and both add-ons into their Garry's Mod, keeping any
+Specter that was there aside.
+
 ## Layout
 
 | Path | Holds |
