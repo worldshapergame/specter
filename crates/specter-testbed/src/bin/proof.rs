@@ -35,12 +35,16 @@
 //! - Colours that part, the slow way: looked through aslant, glass that closes round a box shows the same to the bit with
 //!   its colours parting as with none, since faces that lie the same way part none. A 60 degree prism of window glass
 //!   shows a line of white light beyond it where each wavelength's own index bends it, and as much light of it.
+//! - What the eye and a camera's lens do (`proof sight` for that alone): the eye's spread keeps all the light it spreads
+//!   but what leaves the picture, a sealed room stays black to an eye, and a lens blurs a point out of focus over the
+//!   circle the thin lens says.
 
 use specter_core::levels::{GAME_WHITE, Levels};
 use specter_core::scene::*;
-use specter_core::{appearance, gloss, metals, optics, spectral};
+use specter_core::{appearance, gloss, metals, optics, sight, spectral};
 use specter_render::screen::{self, Tables, Viewing};
-use specter_render::{Game, Gpu, Light, Options, Renderer, Shot, View};
+use specter_render::{Game, Gpu, Light, Options, Renderer, Shot, View, Viewer};
+use std::f64::consts::PI;
 use std::sync::Arc;
 
 const WIDTH: u32 = 480;
@@ -2573,6 +2577,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.levels = Levels::Game;
     // (relief as deep as the heights say, as what it is held against is built: not as deep as players like it)
     options.depth = 1.0;
+    // (the light as it is: what the eye or a lens does to it is proved apart, by `sighted`)
+    options.glare = false;
+    options.viewer = Viewer::Eye;
     let mut renderer = Renderer::new(Gpu::new(specter_testbed::device()?)?, options)?;
     let mut slow = Renderer::new(
         Gpu::new(specter_testbed::device()?)?,
@@ -2595,6 +2602,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{} {what}: {found:.4?}, to be {right:.4?}", if good { "ok   " } else { "WRONG" });
     };
 
+    // (or only what the eye and a camera's lens do)
+    if std::env::args().nth(1).is_some_and(|only| only == "sight") {
+        sighted(options, &mut say)?;
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
+    }
     if std::env::args().nth(1).is_some_and(|only| only == "depth") {
         return depths(&mut renderer, &mut slow, &mut say);
     }
@@ -3017,6 +3029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0.0,
     );
     charted(&mut renderer, &mut say)?;
+    sighted(options, &mut say)?;
 
     let squares = renderer.store().load(&flush())?;
     renderer.show(Some(squares));
@@ -3094,4 +3107,143 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "a lamp goes out, what is left after 0, 1, 2, 3, 5, 9, 17, 33, 65 and 100 pictures: {left:.4?}"
     );
     if wrong > 0 { Err(format!("{wrong} of them are wrong").into()) } else { Ok(()) }
+}
+
+/// Where the eye of [`sighted`] is, and a small square that glows white so far (m) ahead of it, in a black room.
+const SIGHT_FROM: f32 = -90.0;
+
+fn glowing(half: f32, far: f32) -> Scene {
+    let mut scene = room([0; 3], 0, 6);
+    let lean = [[0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]];
+    square(&mut scene, half, [255; 3], 0.0, (lean, [SIGHT_FROM + far * 40.0, 0.0, 0.0]));
+    if let Some(material) = scene.materials.last_mut() {
+        material.glow = Glow::Whole;
+    }
+    scene
+}
+
+/// As `narrow` in shaders/scene.slang the other way round: the picture's colours as the card holds them.
+fn widened([r, g, b]: [f32; 3]) -> [f64; 3] {
+    let [r, g, b] = [r, g, b].map(f64::from);
+    [
+        0.627404 * r + 0.329283 * g + 0.043313 * b,
+        0.069097 * r + 0.919540 * g + 0.011362 * b,
+        0.016391 * r + 0.088013 * g + 0.895595 * b,
+    ]
+}
+
+/// What the eye and a camera's lens do to light (`specter_core::sight`). The eye spreads what is too bright for a
+/// screen around it, and keeps all of it but what it spreads past the picture's edges, as much as its spread says; a
+/// sealed room stays black to it; a camera's lens blurs a point that is not where it is focused over as wide a circle
+/// as the thin lens says.
+fn sighted(options: Options, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let tangent = [0.25, 0.25 * HEIGHT as f32 / WIDTH as f32];
+    let camera = Camera {
+        position: [SIGHT_FROM, 0.0, 0.0],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, -1.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        tangent,
+    };
+    // (white a thousandth of what the square shines)
+    let exposure = 1.0;
+    let plain = Options { glare: false, viewer: Viewer::Eye, exposure: Some(exposure), ..options };
+    let mut without = Renderer::new(Gpu::new(specter_testbed::device()?)?, plain)?;
+    let mut with =
+        Renderer::new(Gpu::new(specter_testbed::device()?)?, Options { glare: true, ..plain })?;
+    let scene = glowing(0.5, 4.0);
+    let off = light_over(&mut without, &scene, camera, 8)?;
+    let on = light_over(&mut with, &scene, camera, 8)?;
+    let white = 1.0 / (f64::from(exposure) * f64::from(GAME_WHITE));
+    let (mut before, mut after, mut spread_in) = ([0.0f64; 3], [0.0f64; 3], [0.0f64; 3]);
+    for (off, on) in off.iter().zip(&on) {
+        let (off, on) = (widened(*off), widened(*on));
+        for i in 0..3 {
+            before[i] += off[i];
+            after[i] += on[i];
+            spread_in[i] += (off[i] - white).max(0.0);
+        }
+    }
+    // What of it the spread keeps in the picture, as the card lays it out (each pixel as wide as at the middle)
+    let pixel = 2.0 * f64::from(tangent[0]) / f64::from(WIDTH);
+    let eye = sight::Eye { pupil: f64::from(with.pupil()), age: 25.0, pigment: 0.5 };
+    let spread = sight::Spread::eye(&eye, pixel);
+    let near = 20.0;
+    let mut kept = spread.within(near * pixel);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let r = (f64::from(x) + 0.5 - f64::from(WIDTH) / 2.0)
+                .hypot(f64::from(y) + 0.5 - f64::from(HEIGHT) / 2.0);
+            if r >= near {
+                let at = spread.at(r * pixel);
+                for i in 0..3 {
+                    kept[i] += at[i] * pixel * pixel;
+                }
+            }
+        }
+    }
+    println!(
+        "      {:.3} mm pupil, as much light spread as {:.0} white pixels, {kept:.4?} of it kept in the picture",
+        with.pupil() * 1000.0,
+        spread_in[1] / white
+    );
+    let found: [f32; 3] =
+        std::array::from_fn(|i| (after[i] / (before[i] - (1.0 - kept[i]) * spread_in[i])) as f32);
+    say("light kept by the eye's spread, but for what leaves the picture", found, [1.0; 3], 0.01);
+    let spread_share: [f32; 3] = std::array::from_fn(|i| (1.0 - after[i] / before[i]) as f32);
+    println!("      (left the picture: {spread_share:.4?})");
+
+    let mut sealed = room([255; 3], 0, 6);
+    sealed.sun =
+        Some(Sun { towards: [0.1, 0.2, 0.97], strength: [10.0; 3], radius: SUN_RADIUS, style: 0 });
+    sealed.sky = Some([1.0; 3]);
+    let mut eye =
+        Renderer::new(Gpu::new(specter_testbed::device()?)?, Options { glare: true, ..options })?;
+    let dark = light(&mut eye, &sealed, camera)?;
+    let lit = dark.iter().filter(|pixel| pixel.iter().any(|value| *value != 0.0)).count();
+    say(&format!("sealed room to an eye, pixels not black: {lit}"), [lit as f32; 3], [0.0; 3], 0.0);
+
+    // A camera focused 2 m away, and a small square 1.5 m away: the circle it is blurred over, as wide as where it is
+    // at least half as bright as in its middle
+    let tangent = [0.1, 0.1 * HEIGHT as f32 / WIDTH as f32];
+    let lens_options = Options {
+        viewer: Viewer::Camera,
+        glare: false,
+        grain: false,
+        dof: true,
+        focus: Some(2.0),
+        sensor: 0,
+        exposure: Some(exposure),
+        ..options
+    };
+    let mut lensed = Renderer::new(Gpu::new(specter_testbed::device()?)?, lens_options)?;
+    // A small glowing square half a meter before where the lens is focused
+    let far = 1.5;
+    let blurred =
+        light_over(&mut lensed, &glowing(0.02, far as f32), Camera { tangent, ..camera }, 8)?;
+    let (_, sensor, pixels) = sight::SENSORS[0];
+    let lens =
+        sight::Camera { sensor: sensor / 1000.0, pixels, f_number: sight::WIDEST, blades: 9 };
+    let pixel = 2.0 * f64::from(tangent[0]) / f64::from(WIDTH);
+    let opening = lens.opening(f64::from(tangent[0]), 2.0);
+    let wide = sight::blur_angle(opening, 2.0, far) / pixel;
+    let middle = |x: u32, y: u32| {
+        (f64::from(x) + 0.5 - f64::from(WIDTH) / 2.0)
+            .hypot(f64::from(y) + 0.5 - f64::from(HEIGHT) / 2.0)
+    };
+    let (mut inner, mut count) = (0.0, 0.0);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            if middle(x, y) < wide / 4.0 {
+                inner += f64::from(blurred[(y * WIDTH + x) as usize][1]);
+                count += 1.0;
+            }
+        }
+    }
+    let plateau = inner / count;
+    let half = blurred.iter().filter(|pixel| f64::from(pixel[1]) > plateau / 2.0).count();
+    let found = 2.0 * (half as f64 / PI).sqrt();
+    println!("      blurred {found:.2} pixels wide, the thin lens says {wide:.2}");
+    say("a camera's blur circle, by the thin lens", [(found / wide) as f32; 3], [1.0; 3], 0.05);
+    Ok(())
 }

@@ -15,6 +15,7 @@ pub mod log;
 pub mod metals;
 pub mod optics;
 pub mod scene;
+pub mod sight;
 pub mod solid;
 pub mod spectral;
 pub mod view;

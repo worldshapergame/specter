@@ -13,6 +13,7 @@ use crate::kernel::Kernel;
 use crate::light::{GpuLamp, Lamps};
 use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
 use crate::screen::{self, Tables, Viewing};
+use crate::sight::{self, Sight};
 use crate::sky_sun::SkySun;
 use crate::spare::Spare;
 use crate::store::{Shown, Still, Store};
@@ -146,6 +147,8 @@ struct Frame {
     paths: u64,
     blur_tiles: u64,
     blurred: u64,
+    /// What the eye or the camera does to the picture: `Optics` in shaders/scene.slang, in `Slot::numbers` after this.
+    optics: u64,
     /// How light looks, in the scene and then on the screen.
     seeing: Seeing,
 }
@@ -234,12 +237,15 @@ const DENTS: u64 = 3 * 16;
 /// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
 const METER: u64 = 4 * eye::METERED as u64;
 const METERED: u32 = 4;
-/// The brightness of the sky's picture, the first thing in `State`, is read back after that, and then its brightest.
-const METERED_SIZE: u64 = METER + 8;
+/// The brightness of the sky's picture, the first thing in `State`, is read back after that, then its brightest, and
+/// then how near what is in the middle of the picture is (`Sight::middle`).
+const METERED_SIZE: u64 = METER + 12;
 /// Where `State.skySun` is.
 const SKY_SUN: u64 = GLOWS + 4;
 /// In every so many frames the brightest of the sky's picture is looked for.
 const SKY_SUN_EVERY: u32 = 4;
+/// Where in `Slot::numbers` the optics' numbers are, after the frame's.
+const OPTICS_AT: usize = size_of::<Frame>().next_multiple_of(64);
 /// `SPOT_COUNT` in shaders/spots.slang: they come after that, twice two numbers for each.
 const SPOTS: u32 = 32 * 18 * 16;
 const SPOTTED: u64 = 8 * SPOTS as u64;
@@ -434,7 +440,7 @@ macro_rules! built_in {
         [$(($name, include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")) as &[u8])),*]
     };
 }
-const KERNELS: [(&str, &[u8]); 29] = built_in![
+const KERNELS: [(&str, &[u8]); 40] = built_in![
     "sky",
     "sky_sun",
     "hand",
@@ -464,6 +470,17 @@ const KERNELS: [(&str, &[u8]); 29] = built_in![
     "caustics_list",
     "caustics",
     "caustics_keep",
+    "sight_state",
+    "psf",
+    "psf_rows",
+    "psf_columns",
+    "glare_in",
+    "fft_rows",
+    "fft_columns",
+    "fft_back",
+    "sight_apply",
+    "dof_tiles",
+    "dof",
 ];
 
 /// The code built in for the kernel NAME, which is one of `KERNELS`.
@@ -509,6 +526,7 @@ pub struct Renderer {
     finish: Kernel,
     cells: Cells,
     caustics: Caustics,
+    sight: Sight,
     glows: Glows,
     /// How bright the lamps that follow each flicker were lately.
     flickers: Vec<f32>,
@@ -669,6 +687,14 @@ impl Renderer {
                     Kernel::new(device, layout, built("caustics_keep"))?,
                 ],
             )?;
+            let mut sights = Vec::new();
+            for name in sight::SHADERS {
+                sights.push(Kernel::new(device, layout, built(name))?);
+            }
+            let sight = Sight::new(
+                gpu,
+                sights.try_into().map_err(|_| Error("the optics' kernels".into()))?,
+            )?;
             let makers = Makers {
                 layout,
                 vertices: Kernel::new(device, layout, built("moving_vertices"))?.pipeline,
@@ -746,6 +772,7 @@ impl Renderer {
                 finish,
                 cells: Cells::new(gpu)?,
                 caustics,
+                sight,
                 glows: Glows::new(gpu)?,
                 flickers: Vec::new(),
                 state,
@@ -892,6 +919,7 @@ impl Renderer {
             bytemuck::cast_slice_mut(&mut read).copy_from_slice(meter);
             self.sky_seen = bytemuck::pod_read_unaligned(&sky[..4]);
             let brightest: u32 = bytemuck::pod_read_unaligned(&sky[4..8]);
+            self.sight.middle = bytemuck::pod_read_unaligned(&sky[8..12]);
             // (0 where it was not looked for)
             if brightest != 0 {
                 self.sky_brightest = Some(brightest);
@@ -906,6 +934,11 @@ impl Renderer {
     /// Each part of the last frame the card is done with, in milliseconds; asking takes nothing from `card_times`.
     pub fn last_times(&self) -> &[(&'static str, f32)] {
         &self.last
+    }
+
+    /// How wide the eye's pupil is open now, in meters.
+    pub fn pupil(&self) -> f32 {
+        self.eye.pupil()
     }
 
     pub fn options(&self) -> &Options {
@@ -1113,7 +1146,10 @@ impl Renderer {
             "finish" => &mut self.finish.pipeline,
             "moving_vertices" => &mut self.makers.vertices,
             "moving_triangles" => &mut self.makers.triangles,
-            _ => return self.caustics.pipeline(name),
+            _ => match self.sight.pipeline(name) {
+                Some(pipeline) => pipeline,
+                None => return self.caustics.pipeline(name),
+            },
         })
     }
 
@@ -1428,6 +1464,7 @@ impl Renderer {
                 paths: images.paths.address,
                 blur_tiles: self.blurs.as_ref().map_or(0, |blurs| blurs.tiles.address),
                 blurred: self.blurs.as_ref().map_or(0, |blurs| blurs.blurred.address),
+                optics: 0,
                 seeing,
             };
             let general = vk::ImageLayout::GENERAL;
@@ -1542,13 +1579,15 @@ impl Renderer {
                 }
                 slot.clock.part(gpu, commands, "glow");
             }
-            if glare_count > 0 {
+            // (the game's glare is its painted picture of what the eye's or a lens's spread does: not while that is)
+            let game_glare = !self.options.glare || shot.view != View::Color;
+            if glare_count > 0 && game_glare {
                 ready(&self.dazzle);
                 device.cmd_dispatch(commands, glare_count.div_ceil(8), 1, 1);
                 gpu::full_barrier(device, commands);
                 slot.clock.part(gpu, commands, "dazzle");
             }
-            if !carried && shiners.ember_count == 0 && glare_count == 0 {
+            if !carried && shiners.ember_count == 0 && (glare_count == 0 || !game_glare) {
                 gpu::full_barrier(device, commands);
             }
             if caustic {
@@ -1624,10 +1663,38 @@ impl Renderer {
                 run(&self.blur_back, shown);
                 slot.clock.part(gpu, commands, "blur");
             }
+            let passed = self.before.as_ref().map_or(now, |before| before.when);
+            let picture_size = if frame.cleaned != 0 { shown } else { traced };
+            let optics = if shot.view == View::Color {
+                let seen = sight::Seen {
+                    options: &self.options,
+                    camera,
+                    size: picture_size,
+                    pupil: self.eye.pupil(),
+                    exposure,
+                    held: self.held,
+                    sun_radius: frame.sun_radius,
+                    sun: sun.is_some(),
+                    number,
+                    seconds: (now - passed).as_secs_f32(),
+                };
+                self.sight.numbers(gpu, &seen, &mut slot.held)?
+            } else {
+                self.sight.off();
+                None
+            };
+            if optics.is_some() {
+                frame.optics = slot.numbers.address + OPTICS_AT as u64;
+            }
             let bytes = slot.numbers.bytes();
             let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
             bytes[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
-            let passed = self.before.as_ref().map_or(now, |before| before.when);
+            if let Some(optics) = &optics {
+                bytes[OPTICS_AT..OPTICS_AT + optics.len()].copy_from_slice(optics);
+                self.sight.record(device, commands, picture_size, ready, |name| {
+                    slot.clock.part(gpu, commands, name)
+                });
+            }
             slot.look = (shot.view == View::Color).then(|| ((now - passed).as_secs_f32(), cut));
             if slot.look.is_some() {
                 let size = if frame.cleaned != 0 { shown } else { traced };
@@ -1639,11 +1706,15 @@ impl Renderer {
                 let brightest =
                     [vk::BufferCopy::default().src_offset(SKY_SUN).dst_offset(METER + 4).size(4)];
                 device.cmd_copy_buffer(commands, self.state.raw, slot.metered.raw, &brightest);
+                let (middle, from) = self.sight.middle_at();
+                let middle_copy =
+                    [vk::BufferCopy::default().src_offset(from).dst_offset(METER + 8).size(4)];
+                device.cmd_copy_buffer(commands, middle, slot.metered.raw, &middle_copy);
                 ready(&self.spread);
                 device.cmd_dispatch(commands, SPOTS.div_ceil(64), 1, 1);
                 gpu::full_barrier(device, commands);
             }
-            if glare_count > 0 && shot.view == View::Color {
+            if glare_count > 0 && shot.view == View::Color && game_glare {
                 run(&self.glare, if frame.cleaned != 0 { shown } else { traced });
                 slot.clock.part(gpu, commands, "glare");
             }
@@ -1814,7 +1885,7 @@ impl Slot {
                 vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1);
             let commands = device.allocate_command_buffers(&commands)?[0];
             let clock = Clock::new(gpu)?;
-            let size = size_of::<Frame>() as u64;
+            let size = (OPTICS_AT + sight::SIZE) as u64;
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
             let numbers = gpu.buffer("frame", size, usage, MemoryLocation::CpuToGpu)?;
             let usage = vk::BufferUsageFlags::TRANSFER_DST;
@@ -1888,7 +1959,8 @@ impl Drop for Renderer {
         gpu.free(std::mem::take(&mut self.state));
         gpu.free(std::mem::take(&mut self.meter_counts));
         gpu.free(std::mem::take(&mut self.looked));
-        for buffer in self.cells.retire().into_iter().chain(self.caustics.retire()) {
+        let retired = self.cells.retire().into_iter().chain(self.caustics.retire());
+        for buffer in retired.chain(self.sight.retire()) {
             gpu.free(buffer);
         }
         // SAFETY: as above; nothing made here is used after this.
@@ -1918,7 +1990,8 @@ impl Drop for Renderer {
             ];
             let kernels = kernels.map(|kernel| kernel.pipeline);
             let others = [self.makers.vertices, self.makers.triangles];
-            for pipeline in kernels.into_iter().chain(others).chain(self.caustics.pipelines()) {
+            let all = kernels.into_iter().chain(others).chain(self.caustics.pipelines());
+            for pipeline in all.chain(self.sight.pipelines()) {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_pipeline_layout(self.layout, None);

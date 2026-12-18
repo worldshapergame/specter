@@ -350,6 +350,43 @@ struct CausticWork
     float lampLight; // what the brightest lamp paths are sent from brings one metre away, on each unit of a surface
 };
 
+// What the optics of the eye or of a camera do to the picture (shaders/sight.slang, crates/specter-core/src/sight.rs).
+struct Optics
+{
+    float2* near;       // two planes of complex numbers (red and green, blue), NEAR_WIDE by NEAR_HIGH each
+    float2* far;        // and FAR_WIDE by FAR_HIGH
+    float4* nearKernel; // what the spread is on each, as waves: (red + green) / 2, (red - green) / 2, blue
+    float4* farKernel;
+    float* state;       // how much of the sun is seen; how near the middle of the picture is (1 over meters)
+    float4* blurred;    // depth of field: the picture as the lens draws it, near and far things blurred
+    float4* before;     // the picture as it was before the camera's lens: for what reads beside each pixel
+    float4* tiles;      // depth of field: the most any pixel in each 16 by 16 square is spread (.x)
+    uint flags;         // OPTICS_*
+    uint cell;          // pixels a near texel is wide; a far one is 4 times as wide
+    uint2 nearUsed;     // texels of each grid that the picture covers
+    uint2 farUsed;
+    float cellAngle;    // radians a near texel is wide
+    float white;        // the light the screen shows as white (in what the picture holds)
+    float sunWithin;    // the cosine of how far from the sun's middle its disc ends, and a little more
+    uint blades;        // of a camera's iris: 0 round
+    float faces;        // half the range of ways each blade's edge faces
+    float focus;        // 1 over the meters the camera is focused at
+    float blurAt;       // pixels a point is spread over, as wide as it is out of focus in 1 over meters
+    float frontApart;   // how far the lens's front opening is from its iris, as seen from where a pixel is: per its tangent
+    float front;        // and how wide it is, both as shares of the widest iris
+    float iris;         // how wide the iris is open, as a share of its widest (the radius of a disc as large)
+    float bladesIn;     // how far in its blades reach: the largest circle in the opening, as a share of its widest
+    float reach;        // the most pixels a point is blurred over (radius)
+    float awayPupil;    // the tangent of where a pixel is, over that of the light that reaches the sensor there
+    uint seed;
+    float4 own;         // the share of light that stays in a pixel's own near texel
+    float4 electrons;   // sensor: electrons for each unit of light the picture holds, of each channel
+    float4 readNoise;   // and the variance that reading adds, in electrons squared
+    float4 leftColour;  // how much larger each channel is drawn than green, as a share
+    float4 table[704];  // light per steradian at angles FIRST times 2 to the power of each over 32; .a: share an iris spreads
+    float4 inner[16];   // share of light in the near texels next to a point's (sight.rs: inner_index)
+};
+
 struct Caustics
 {
     uint* keys;    // for each place: 0, or what the patch kept there is known by
@@ -555,6 +592,7 @@ struct Frame
     // For each tile of the shown picture, the longest of those in it, in shown pixels
     float4* blurTiles;
     float4* blurred; // what the blur makes of each shown pixel
+    Optics* optics;    // what the eye or the camera does to the picture; read where FRAME_OPTICS says so
     Seeing seeing;     // how light looks, in the scene and then on the screen (appearance.slang)
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper

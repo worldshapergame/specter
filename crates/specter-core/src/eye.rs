@@ -354,6 +354,11 @@ impl Eye {
         }
     }
 
+    /// How wide its pupil is open now, in meters.
+    pub fn pupil(&self) -> f32 {
+        (self.pupil.at / 2.0).exp2() / 1000.0
+    }
+
     /// What brightness is multiplied by for the screen, where 1 is its white: white is shown as that, but in the dark.
     pub fn exposure(&self) -> f32 {
         let times = (self.nerves.at + self.pupil.at).exp2();

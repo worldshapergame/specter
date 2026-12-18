@@ -3,6 +3,7 @@
 use specter_core::appearance::Room;
 use specter_core::eye::{Speeds, Viewer};
 use specter_core::levels::Levels;
+use specter_core::sight;
 use specter_vendor::reconstruction::Model;
 
 /// How the light is found.
@@ -45,6 +46,21 @@ pub struct Options {
     pub viewer: Viewer,
     /// Whether what moves while light is gathered streaks along the way it went.
     pub blur: bool,
+    /// Whether light is spread as the eye or the lens spreads it (glare, bloom); off: the game's glare is drawn.
+    pub glare: bool,
+    /// The eye's age in years, and how dark its iris is (as `sight::cie_spread` has it).
+    pub eye_age: f32,
+    pub pigment: f32,
+    /// The camera's sensor: one of `sight::SENSORS`.
+    pub sensor: usize,
+    /// Whether what is nearer or further than the lens is focused on is out of focus.
+    pub dof: bool,
+    /// How far the lens is focused, in meters; `None`: on what is in the middle of the picture.
+    pub focus: Option<f32>,
+    /// The blades of the lens's iris.
+    pub blades: u32,
+    /// Whether the sensor counts light as it comes, with its noise.
+    pub grain: bool,
 }
 
 /// That of a usual screen for an office or at home (sRGB has 80, and screens today are made for 250 to 350).
@@ -80,6 +96,14 @@ impl Default for Options {
             eye: Speeds::default(),
             viewer: Viewer::Eye,
             blur: true,
+            glare: true,
+            eye_age: 25.0,
+            pigment: 0.5,
+            sensor: 0,
+            dof: true,
+            focus: None,
+            blades: 9,
+            grain: true,
         }
     }
 }
@@ -159,6 +183,25 @@ impl Options {
                 _ => usual.viewer,
             },
             blur: find("SPECTER_BLUR").map_or(usual.blur, |blur| blur != "off"),
+            glare: find("SPECTER_GLARE").map_or(usual.glare, |glare| glare != "off"),
+            eye_age: number("SPECTER_EYE_AGE").unwrap_or(usual.eye_age),
+            pigment: find("SPECTER_EYE_COLOUR")
+                .and_then(|colour| {
+                    let named = |known: &str| known.replace(' ', "-") == colour;
+                    sight::PIGMENTS.iter().find(|(known, _)| named(known)).map(|(_, p)| *p as f32)
+                })
+                .unwrap_or(usual.pigment),
+            sensor: find("SPECTER_SENSOR")
+                .and_then(|sensor| {
+                    sight::SENSORS
+                        .iter()
+                        .position(|(name, _, _)| name.eq_ignore_ascii_case(&sensor))
+                })
+                .unwrap_or(usual.sensor),
+            dof: find("SPECTER_DOF").map_or(usual.dof, |dof| dof != "off"),
+            focus: number("SPECTER_FOCUS"),
+            blades: number("SPECTER_BLADES").map_or(usual.blades, |blades| blades.round() as u32),
+            grain: find("SPECTER_NOISE").map_or(usual.grain, |grain| grain != "off"),
         }
     }
 
@@ -216,6 +259,8 @@ mod tests {
         assert_eq!(viewer, Options { viewer: Viewer::Camera, ..usual });
         let still = Options::read(|name| (name == "SPECTER_BLUR").then(|| "off".into()));
         assert_eq!(still, Options { blur: false, ..usual });
+        assert_eq!(shown("SPECTER_EYE_AGE"), Some(usual.eye_age));
+        assert_eq!(shown("SPECTER_BLADES"), Some(usual.blades as f32));
         // And what it lets be typed is what is taken here, and past that the nearest that is
         // (the frames section is read by the presenter, specter-present, not here)
         for knob in specter_settings::KNOBS.iter().filter(|knob| knob.section != "Frames") {
