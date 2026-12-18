@@ -139,9 +139,8 @@ bool movedAt(Hit hit)
 
 // Lays a path's light down where it came `along` to a surface, on patches of one size: over as much of the surface as
 // its share of it there is, between its neighbours `du` and `dv` from it, and as far aside as light from all over the
-// sun came (`spread`). That is laid over a box as wide each way as all of that spreads, along the two ways it spreads
-// most and least, on a grid of one place a patch; a box less than a patch wide on the four patches around it. Of a
-// lamp's, whether some of it fell on a patch the eye looked at of late.
+// sun came (`spread`). That is laid in parts over the share, about one a patch; one less than a patch wide on the four
+// patches around it. Of a lamp's, whether some of it fell on a patch the eye looked at of late.
 bool layAt(float3 at, float3 flat, float3 along, Bands flux, float3 du, float3 dv, float3 su, float3 sv, float spread,
     uint size, bool moving, bool dense, uint origin, inout Random random)
 {
@@ -164,9 +163,6 @@ bool layAt(float3 at, float3 flat, float3 along, Bands flux, float3 du, float3 d
         + float3(g.x * g.x + h.x * h.x, g.x * g.y + h.x * h.y, g.y * g.y + h.y * h.y) / 4) / (width * width);
     float middle = (spreads.x + spreads.z) / 2;
     float apart = sqrt(max((spreads.x - spreads.z) * (spreads.x - spreads.z) / 4 + spreads.y * spreads.y, 0));
-    float2 most = abs(spreads.y) > 1e-12 ? normalize(float2(spreads.y, middle + apart - spreads.x))
-        : spreads.x >= spreads.z ? float2(1, 0) : float2(0, 1);
-    float2 least = float2(-most.y, most.x);
     float2 half = sqrt(3 * float2(middle + apart, max(middle - apart, 0)));
     uint widest = FOOTPRINT_MOST;
     // (a lamp's that falls wider than that, on the wider patches read too, where it lies smooth; not for the slow way,
@@ -177,9 +173,17 @@ bool layAt(float3 at, float3 flat, float3 along, Bands flux, float3 du, float3 d
         level += LAMP_BROAD;
         width *= by;
         spreads *= 1 / (by * by);
-        half *= 1 / by;
     }
-    uint2 count = uint2(clamp(ceil(2 * half), 1, widest));
+    // Over the share itself: the four-sided piece of the surface between its neighbours, `a` and `b` across, which the
+    // shares of all paths fill without a gap or one laid over another, however slanted it lies to the patches; and from
+    // each place in it as far aside as the sun's disc (`c`, `d`) and the source (`g`, `h`) spread it, each a disc. (Over a
+    // box as wide as the share each way, along the ways it spreads most and least, shares slanted to each other would
+    // leave gaps between them and lie over each other along their sides: a grid of dark specks and bright seams as wide
+    // apart as the paths, where many are needed for a few.) In parts about a patch apart over all that: as many across
+    // as it is wide, the discs' widths taken as their spreads add, as those of things that fall by chance.
+    float2 sides = float2(dot(a, a), dot(b, b));
+    float blurs = max(dot(c, c), dot(d, d)) + max(dot(g, g), dot(h, h));
+    uint2 count = uint2(clamp(ceil(sqrt((sides + 3 * blurs) / (width * width))), 1, widest));
     // (one smaller than a patch, over the patches it falls on: no wider than it is, as far as patches go)
     if (all(count == 1))
     {
@@ -192,8 +196,9 @@ bool layAt(float3 at, float3 flat, float3 along, Bands flux, float3 du, float3 d
     {
         // (each anywhere in its own part, anew each time: in the middles of them, the parts of all paths would lie in
         // grids that the grid of patches beats against, and show as a grid)
-        float2 part = (float2(k % count.x, k / count.x) + random.both()) / float2(count) * 2 - 1;
-        float2 off = (most * (part.x * half.x) + least * (part.y * half.y)) * width;
+        float2 part = (float2(k % count.x, k / count.x) + random.both()) / float2(count) - 0.5;
+        float2 sun = onDisc(random.both()), source = onDisc(random.both());
+        float2 off = a * part.x + b * part.y + c * sun.x + d * sun.y + g * source.x + h * source.y;
         float3 place = at;
         place[u] += off.x;
         place[v] += off.y;

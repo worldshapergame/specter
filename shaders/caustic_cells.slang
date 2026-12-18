@@ -411,13 +411,20 @@ struct CausticCorners
     }
 };
 
-// Where a patch is kept, or NONE.
+// Where a patch is kept, or NONE. (Four places at a time: a row is one line of the card's cache, and four reads of it
+// wait less than sixteen, as each waits for the one before)
 uint causticFind(int3 at, uint side, uint level, uint from)
 {
     uint2 name = causticName(at, side, level, from);
-    for (uint i = 0; i < CAUSTIC_ROW; i++)
-        if (frame->caustics.keys[name.x + i] == name.y)
-            return name.x + i;
+    uint4* row = (uint4*)(frame->caustics.keys + name.x);
+    for (uint i = 0; i < CAUSTIC_ROW / 4; i++)
+    {
+        uint4 keys = row[i];
+        uint same = (keys.x == name.y ? 1 : 0) | (keys.y == name.y ? 2 : 0) | (keys.z == name.y ? 4 : 0)
+            | (keys.w == name.y ? 8 : 0);
+        if (same != 0)
+            return name.x + 4 * i + firstbitlow(same);
+    }
     return NONE;
 }
 
