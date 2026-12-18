@@ -891,6 +891,16 @@ impl Live {
             say!("on the card: {all:.3} ms over {frames} frames: {}", parts.join(", "));
             self.parts = shown;
             say!("things in the last picture: {moving} drawn anew, {kept} kept");
+            // (for tests: how the paths from the sun went in the last frame; reading it back waits for the card)
+            if std::env::var_os("SPECTER_CAUSTIC_COUNTS").is_some()
+                && let Some(Ok([sent, laid, cells, lost, squares, explored])) =
+                    self.shared.with(|renderer| renderer.caustic_counts())
+            {
+                say!(
+                    "caustics: {sent} tiles sent paths ({squares} squares many, {explored} one), {laid} laid \
+                     light down, {cells} patches, {lost} found no room"
+                );
+            }
         }
         self.frame += 1;
     }

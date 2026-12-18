@@ -197,8 +197,8 @@ void main(uint3 id : SV_DispatchThreadID)
         known.sun += (through - known.sun) / known.suns;
         Bands light = frame->sun * wet.kept(1e7) * upright;
         // (where water or a clear solid on the way bends it, it is one or the other, as rays.slang's sunOn has it: what
-        // shaders/caustics.slang's paths brought, below, once they cover the place and that is known, else this alone.
-        // Paths are sent where the eye looks, not for patches)
+        // shaders/caustics.slang's paths brought, below, once they cover the place and that is known, else this alone
+        // where it still comes from the sun. Paths are sent where the eye looks, not for patches)
         if (caustic && wet.medium != 0)
         {
             Material m = frame->materials[wet.medium - 1];
@@ -206,8 +206,10 @@ void main(uint3 id : SV_DispatchThreadID)
             bool solid = (m.flags & MATERIAL_SOLID) != 0;
             if (causticsCover(lit.place, far, causticAside(mediumEta(m), solid), false) && kept)
                 light = Bands(0);
-            else
+            else if (wet.straight(frame->sunTowards, frame->sunTowards, frame->sunRadius, mediumEta(m)))
                 straightOnly = true;
+            else
+                light = Bands(0);
         }
         direct = direct + light * known.sun;
         float bright = light.brightness() * known.sun;

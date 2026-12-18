@@ -92,6 +92,73 @@ pub fn of(positions: &[[f32; 3]], indices: &[u32]) -> Found {
     Found { shape, volume: volume as f32, area: area as f32, open_edges }
 }
 
+/// The triangles `indices` between `positions` (as in [`of`]), in pieces that hang together: those that share a corner,
+/// once corners in one place are one, are of one piece. For each triangle, the number of its piece; and what each piece
+/// is. (A game may draw one thing in many parts, and several things in one: each piece is a thing)
+pub fn pieces(positions: &[[f32; 3]], indices: &[u32]) -> (Vec<usize>, Vec<Found>) {
+    let mut used: Vec<u32> =
+        indices.iter().copied().filter(|&index| (index as usize) < positions.len()).collect();
+    used.sort_unstable();
+    used.dedup();
+    // (corners as near as the smallest of the triangles' sizes says are one: no larger than `of` takes them to be one)
+    let near = indices
+        .chunks_exact(3)
+        .filter(|triangle| triangle.iter().all(|&index| (index as usize) < positions.len()))
+        .map(|triangle| {
+            let [a, b, c] = [0, 1, 2].map(|i| positions[triangle[i] as usize]);
+            let far = |p: [f32; 3], q: [f32; 3]| {
+                (0..3).map(|i| (p[i] as f64 - q[i] as f64).powi(2)).sum::<f64>().sqrt()
+            };
+            far(a, b).max(far(b, c)).max(far(c, a))
+        })
+        .fold(f64::MAX, f64::min);
+    let near = if near == f64::MAX { 1e-9 } else { (near * 1e-4).max(1e-9) };
+    let welded = weld(positions, &used, near);
+    let one = |index: u32| used.binary_search(&index).map_or(index, |at| welded[at]);
+    let mut parent: HashMap<u32, u32> = HashMap::new();
+    fn root(parent: &mut HashMap<u32, u32>, mut at: u32) -> u32 {
+        while let Some(&up) = parent.get(&at).filter(|&&up| up != at) {
+            let above = parent.get(&up).copied().unwrap_or(up);
+            parent.insert(at, above);
+            at = up;
+        }
+        at
+    }
+    let whole = |triangle: &[u32]| triangle.iter().all(|&index| (index as usize) < positions.len());
+    for triangle in indices.chunks_exact(3).filter(|triangle| whole(triangle)) {
+        let [a, b, c] = [0, 1, 2].map(|i| one(triangle[i]));
+        for corner in [a, b, c] {
+            parent.entry(corner).or_insert(corner);
+        }
+        let ra = root(&mut parent, a);
+        for other in [b, c] {
+            let ro = root(&mut parent, other);
+            if ro != ra {
+                parent.insert(ro, ra);
+            }
+        }
+    }
+    let mut numbers: HashMap<u32, usize> = HashMap::new();
+    let mut of_piece: Vec<Vec<u32>> = Vec::new();
+    let mut piece_of = Vec::with_capacity(indices.len() / 3);
+    for triangle in indices.chunks_exact(3) {
+        let number = if whole(triangle) {
+            let top = root(&mut parent, one(triangle[0]));
+            let next = numbers.len();
+            let number = *numbers.entry(top).or_insert(next);
+            if number == of_piece.len() {
+                of_piece.push(Vec::new());
+            }
+            of_piece[number].extend_from_slice(triangle);
+            number
+        } else {
+            usize::MAX
+        };
+        piece_of.push(number);
+    }
+    (piece_of, of_piece.iter().map(|own| of(positions, own)).collect())
+}
+
 /// For each of the corners `used`, the first of them no further than `near` from it.
 fn weld(positions: &[[f32; 3]], used: &[u32], near: f64) -> Vec<u32> {
     let cell =
@@ -245,6 +312,24 @@ mod tests {
         assert_eq!(found.shape, Shape::Solid);
         let chord = 4.0 * 0.004 / (2.0 + 4.0 * 0.004);
         assert!((found.chord() - chord).abs() < 1e-6, "{}", found.chord());
+    }
+
+    #[test]
+    fn pieces_hang_together_by_their_corners() {
+        // A cube drawn in six parts, side by side with a box without a lid
+        let (mut positions, mut indices) = cuboid([0.0; 3], [1.0; 3], true);
+        let (open, mut lidless) = cuboid([3.0, 0.0, 0.0], [4.0, 1.0, 1.0], false);
+        lidless.truncate(lidless.len() - 6);
+        let first = positions.len() as u32;
+        positions.extend(open);
+        indices.extend(lidless.iter().map(|index| index + first));
+        let (piece_of, found) = pieces(&positions, &indices);
+        assert_eq!(found.len(), 2);
+        assert!(piece_of[..12].iter().all(|piece| *piece == piece_of[0]));
+        assert!(piece_of[12..].iter().all(|piece| *piece == piece_of[12]));
+        assert_eq!(found[piece_of[0]].shape, Shape::Solid);
+        assert!((found[piece_of[0]].chord() - 2.0 / 3.0).abs() < 1e-4);
+        assert_eq!(found[piece_of[12]].shape, Shape::Sheet);
     }
 
     #[test]

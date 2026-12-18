@@ -748,11 +748,52 @@ struct Wet
     float leaves;
     float enters;
     uint medium;
+    // The faces it leaves and enters by there, as they face, each as one number (`Wet.way`): every shadow ray carries
+    // these, so they take as little room as can be
+    uint leavesBy;
+    uint entersBy;
 
     static Wet dry()
     {
-        Wet wet = { 1e30, -1, 0 };
+        Wet wet = { 1e30, -1, 0, 0, 0 };
         return wet;
+    }
+
+    // A way as one number, where it lies on an eight-sided shape folded out flat, to 1/65535 of that across: well
+    // within a hundredth of a degree
+    static uint way(float3 n)
+    {
+        n /= abs(n.x) + abs(n.y) + abs(n.z);
+        float2 sides = float2(n.x >= 0 ? 1 : -1, n.y >= 0 ? 1 : -1);
+        float2 flat = n.z >= 0 ? n.xy : (1 - abs(n.yx)) * sides;
+        uint2 at = uint2(round(saturate(flat * 0.5 + 0.5) * 65535));
+        return at.x | at.y << 16;
+    }
+
+    static float3 wayOf(uint packed)
+    {
+        float2 flat = float2(packed & 0xffff, packed >> 16) / 65535 * 2 - 1;
+        float3 n = float3(flat, 1 - abs(flat.x) - abs(flat.y));
+        float folded = saturate(-n.z);
+        n.x += n.x >= 0 ? -folded : folded;
+        n.y += n.y >= 0 ? -folded : folded;
+        return normalize(n);
+    }
+
+    // Whether light that came through it along the ray (`along`, from its far end) came from `towards` as straight as
+    // so wide a source (`radius`, as an angle) is, where light is `eta` times slower in it: where it was in by one face
+    // and out by another, bent at both, only where those lie as good as the same way. (Where it was in by one face only,
+    // as into water, or not known, taken so: little is known there of where else it went)
+    bool straight(float3 along, float3 towards, float radius, float eta)
+    {
+        bool goesOut = leaves < 1e30, goesIn = enters >= 0;
+        if (!(goesIn && goesOut && enters < leaves))
+            return true;
+        float3 inside, out, inBy = wayOf(entersBy), outBy = wayOf(leavesBy);
+        if (!bent(along, dot(along, inBy) < 0 ? inBy : -inBy, eta, inside)
+            || !bent(inside, dot(inside, outBy) < 0 ? outBy : -outBy, 1 / eta, out))
+            return false;
+        return dot(out, towards) >= 1 - 0.5 * radius * radius;
     }
 
     // What gets through of it, to a place so far along the ray
@@ -807,9 +848,17 @@ float lets(uint instance, uint part, uint triangle, bool front, float2 corner, f
     if (medium)
     {
         if (leavesMedium(flags, m.tintByAlpha, triangle, s.flat, along))
+        {
+            if (distance < wet.leaves)
+                wet.leavesBy = Wet.way(s.flat);
             wet.leaves = min(wet.leaves, distance);
+        }
         else
+        {
+            if (distance > wet.enters)
+                wet.entersBy = Wet.way(s.flat);
             wet.enters = max(wet.enters, distance);
+        }
         wet.medium = material + 1;
     }
     else if (laid(along, distance, s.flat))
@@ -957,9 +1006,17 @@ Wet waterOn(float3 from, float3 along, float distance, uint layers)
             query.CandidateObjectToWorld3x4());
         float at = query.CandidateTriangleRayT();
         if (leavesMedium(m.flags, m.tintByAlpha, triangle, s.flat, along))
+        {
+            if (at < wet.leaves)
+                wet.leavesBy = Wet.way(s.flat);
             wet.leaves = min(wet.leaves, at);
+        }
         else
+        {
+            if (at > wet.enters)
+                wet.entersBy = Wet.way(s.flat);
             wet.enters = max(wet.enters, at);
+        }
         wet.medium = material + 1;
     }
     return wet;
@@ -1075,18 +1132,20 @@ Bands sunOn(Lit lit, Skin skin, inout Random random, out float mirrored, bool lo
     // And what water and clear solids bent to it, or mirrors turned, as shaders/caustics.slang's paths from the sun
     // found. Where the way to the sun goes through such a face, it is one or the other: once paths were sent from all
     // places the sun's light may come from to it by way of the face of it nearest the sun (`far`), and what they
-    // brought is known, that, else the way straight through alone, so that nothing is counted twice. Bent light is
-    // taken as matt: only what came straight is mirrored
-    bool covers = false;
+    // brought is known, that, else the way straight through alone, so that nothing is counted twice: where that way
+    // still comes from the sun (`Wet.straight`), else what paths brought so far. Bent light is taken as matt: only what
+    // came straight is mirrored
+    bool covers = false, straight = true;
     if (wet.medium != 0)
     {
         Material m = frame->materials[wet.medium - 1];
         float far = max(wet.leaves < 1e30 ? wet.leaves : 0, wet.enters);
         covers = causticsCover(lit.place, far, causticAside(mediumEta(m), (m.flags & MATERIAL_SOLID) != 0), looked);
+        straight = wet.straight(along, frame->sunTowards, frame->sunRadius, mediumEta(m));
     }
     bool known;
     Bands bent = causticAt(lit.place, lit.flat, looked, FROM_SUN, wet.medium == 0, known);
-    if (wet.medium != 0 && !(covers && known))
+    if (wet.medium != 0 && !(covers && known) && straight)
         return falls;
     if (wet.medium != 0)
         falls = Bands(0);

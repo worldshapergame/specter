@@ -706,31 +706,61 @@ impl Store {
     }
 
     /// Which parts of a scene's meshes are solids of glass, each by its mesh's number and its own: those of glass that is
-    /// the same all over (`made` has each material of the scene as sent), that close round what they hold. Found once
-    /// for each mesh, as it is first sent, and kept with it as the material of those parts.
+    /// the same all over (`made` has each material of the scene as sent), that close round what they hold. A mesh's parts
+    /// of such glass are looked at together, in the pieces they make (a game may keep one thing in many parts, of more
+    /// than one material, and many things in one): a part is of a solid where every piece it has a share in closes round
+    /// one. Found once for each mesh, as it is first sent, and kept with it as the material of those parts.
     fn solids(&self, scene: &Scene, made: &[GpuMaterial]) -> Result<HashMap<(usize, usize), u32>> {
         let started = std::time::Instant::now();
         let clear: Vec<_> =
             scene.materials.iter().map(|material| clear_all_over(scene, material)).collect();
         let (mut solids, mut asked) = (HashMap::new(), 0);
         for (number, mesh) in scene.meshes.iter().enumerate() {
-            let mut positions = None;
-            for (at, part) in mesh.parts.iter().enumerate() {
-                let Some(Some(through)) = clear.get(part.material as usize) else { continue };
+            let parts: Vec<usize> = (mesh.parts.iter().enumerate())
+                .filter(|(_, part)| matches!(clear.get(part.material as usize), Some(Some(_))))
+                .map(|(at, _)| at)
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let positions: Vec<[f32; 3]> =
+                mesh.vertices.iter().map(|vertex| vertex.position).collect();
+            // Their triangles one after another, and where each part's begin and end among them
+            let (mut indices, mut spans) = (Vec::new(), Vec::new());
+            for &at in &parts {
+                let part = &mesh.parts[at];
                 let range = part.first_index as usize
                     ..part.first_index.saturating_add(part.indices) as usize;
                 let Some(own) = mesh.indices.get(range) else { continue };
-                let positions = positions.get_or_insert_with(|| {
-                    mesh.vertices.iter().map(|vertex| vertex.position).collect::<Vec<_>>()
-                });
-                asked += 1;
-                let found = solid::of(positions, own);
-                let chord = found.chord();
-                if found.shape != solid::Shape::Solid || !(chord > 0.0 && chord.is_finite()) {
+                let begins = indices.len() / 3;
+                indices.extend(own.chunks_exact(3).flatten().copied());
+                spans.push((at, begins..indices.len() / 3));
+            }
+            asked += spans.len();
+            let (piece_of, found) = solid::pieces(&positions, &indices);
+            for (at, span) in spans {
+                let mut shares: Vec<usize> = piece_of[span].to_vec();
+                shares.sort_unstable();
+                shares.dedup();
+                let closed = !shares.is_empty()
+                    && shares.iter().all(|&piece| {
+                        found.get(piece).is_some_and(|found| found.shape == solid::Shape::Solid)
+                    });
+                if !closed {
                     continue;
                 }
+                // (over all it has a share in: a line through any of them, on the whole)
+                let (volume, area) = shares.iter().fold((0.0, 0.0), |(volume, area), &piece| {
+                    (volume + found[piece].volume.abs(), area + found[piece].area)
+                });
+                let chord = if area > 0.0 { 4.0 * volume / area } else { 0.0 };
+                if !(chord > 0.0 && chord.is_finite()) {
+                    continue;
+                }
+                let material = mesh.parts[at].material as usize;
+                let Some(Some(through)) = clear.get(material) else { continue };
                 let takes = optics::solid_takes(*through, chord, scene.units_per_meter);
-                let material = made[part.material as usize].solid(takes);
+                let material = made[material].solid(takes);
                 solids.insert((number, at), self.name_material(material)?);
             }
         }

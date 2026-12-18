@@ -1385,6 +1385,160 @@ fn throws(
     Ok(())
 }
 
+/// How far before the wall of [`beamed`] the eye is, and how high it sees on it, half of that; how far below the
+/// prism's top a floor lies, and how high a black canopy over the wall is that keeps the sun's own light off it.
+const BEAM_EYE: f32 = 400.0;
+const BEAM_SEES: f32 = 150.0;
+const BEAM_FLOOR: f32 = 300.0;
+const BEAM_CANOPY: f32 = 790.0;
+
+/// [`prism`] turned over, its edge down, under the sun so low on one side that the glass's middle wavelength goes
+/// through it bent the least, up onto a wall beyond: so a band of light lies on the wall, where nothing the eye sees has
+/// the glass on its way to the sun. A grey floor below takes what the glass gives back. `prism` and `canopy`: whether
+/// the glass is there, and a black canopy that keeps the sun's own light off where the band falls.
+fn beamed_scene(prism_there: bool, canopy: bool) -> (Scene, f64) {
+    let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
+    let rise = (f64::from(optics::dispersed(n)[4]) * 0.5).asin() - 30f64.to_radians();
+    let mut scene = Scene { units_per_meter: PRISM_UNITS, ..Scene::default() };
+    let towards = [-rise.cos() as f32, 0.0, rise.sin() as f32];
+    scene.sun = Some(Sun { towards, strength: [10.0; 3], radius: SUN_RADIUS, style: 0 });
+    if prism_there {
+        prism(&mut scene);
+        if let Some(mesh) = scene.meshes.last_mut() {
+            for vertex in &mut mesh.vertices {
+                vertex.position[2] *= -1.0;
+                vertex.normal[2] *= -1.0;
+            }
+            for corners in mesh.indices.chunks_exact_mut(3) {
+                corners.swap(1, 2);
+            }
+        }
+    }
+    let x = PRISM / 2.0 + PRISM_WALL;
+    let wall = [
+        [x, -800.0, -BEAM_FLOOR],
+        [x, 800.0, -BEAM_FLOOR],
+        [x, 800.0, 1600.0],
+        [x, -800.0, 1600.0],
+    ];
+    faces(&mut scene, &[(wall, [-1.0, 0.0, 0.0])], [180; 3]);
+    let floor = level([-3000.0, -800.0], [x, 800.0], -BEAM_FLOOR);
+    faces(&mut scene, &[(floor, [0.0, 0.0, 1.0])], [128; 3]);
+    if canopy {
+        let over = level([x - 1000.0, -800.0], [x, 800.0], BEAM_CANOPY);
+        faces(&mut scene, &[(over, [0.0, 0.0, -1.0])], [0; 3]);
+    }
+    (scene, rise)
+}
+
+/// The band of light a prism throws onto a wall that nothing the eye sees asks paths for (see [`beamed_scene`]): over
+/// the height of the wall, it adds as much light to it, for each of the sun's own there, as the glass lets through of
+/// all the sun's light on its face, by exact Fresnel at both faces and what the glass takes; with the sun's own light on
+/// the wall and with none. Red, green and blue of it lie as high as the mean of where each wavelength falls.
+fn beamed(renderer: &mut Renderer, say: Say) -> Result<(), Box<dyn std::error::Error>> {
+    let (_, level) = beamed_scene(false, false);
+    let n = optics::index_of((Gloss::GLASS.reflects * 255.0).round() / 255.0);
+    let bands = optics::dispersed(n).map(f64::from);
+    let takes = |band: usize| f64::from(optics::WINDOW.takes[band] / PRISM_UNITS);
+    // (as [`through_prism`] has it: the prism edge up and the light going up into it; here all is upside down)
+    let [left, _, top] = prism_corners();
+    let middle = [(left[0] + top[0]) / 2.0, (left[1] + top[1]) / 2.0];
+    let eye = [middle[0] - 100.0 * level.cos(), middle[1] - 100.0 * level.sin()];
+    let Some((line, _)) = through_prism(eye, level, bands[4], takes(4)) else {
+        return Err("the prism's middle wavelength does not get through it".into());
+    };
+    let band_middle = -line as f32;
+    let x = PRISM / 2.0 + PRISM_WALL;
+    let tangent = [BEAM_SEES / BEAM_EYE * 16.0 / 9.0, BEAM_SEES / BEAM_EYE];
+    let camera =
+        facing([x - BEAM_EYE, 0.0, band_middle], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], tangent);
+    let row_high = 2.0 * BEAM_SEES / HEIGHT as f32;
+    let high_of =
+        |row: u32| band_middle + BEAM_SEES * (1.0 - (row as f32 + 0.5) / HEIGHT as f32 * 2.0);
+    // (the middle columns only: away from the prism's ends)
+    let columns = WIDTH / 2 - WIDTH / 6..WIDTH / 2 + WIDTH / 6;
+    let rows = |pixels: &[[f32; 3]]| -> Vec<[f32; 3]> {
+        (0..HEIGHT)
+            .map(|row| {
+                let kept = columns.clone().map(|column| pixels[(row * WIDTH + column) as usize]);
+                mean(kept)
+            })
+            .collect()
+    };
+
+    // What should be: of each wavelength, all that falls on the face it comes in by, of the sun's own on the wall, and
+    // where it falls; red, green and blue as the picture holds each wavelength
+    let entering = (level + 30f64.to_radians()).cos();
+    let face = f64::from(PRISM) * entering / level.cos();
+    let glows = spectral::light([1.0; 3]);
+    let (mut right, mut all) = ([[0.0f64; 2]; 3], [0.0f64; 3]);
+    for band in 0..8 {
+        let Some((at, kept)) = through_prism(eye, level, bands[band], takes(band)) else {
+            return Err("a wavelength does not get through the prism".into());
+        };
+        let mut alone = [0.0; 8];
+        alone[band] = 1.0;
+        for (channel, held) in held(spectral::color(&alone)).into_iter().enumerate() {
+            let weight = f64::from(held * glows[band]);
+            right[channel] =
+                [right[channel][0] + weight * kept * -at, right[channel][1] + weight * kept];
+            all[channel] += weight;
+        }
+    }
+    let right_light: [f32; 3] = std::array::from_fn(|i| (right[i][1] / all[i] * face) as f32);
+    let right_high: [f32; 3] =
+        std::array::from_fn(|i| (right[i][0] / right[i][1].max(1e-30)) as f32 - band_middle);
+
+    let (open, _) = beamed_scene(false, false);
+    let sunlit = rows(&light(renderer, &open, camera)?);
+    let sun = mean(sunlit.iter().copied());
+    for canopy in [false, true] {
+        let way = if canopy { "with none of the sun's own light on it" } else { "in the sun" };
+        let (without, _) = beamed_scene(false, canopy);
+        let (with, _) = beamed_scene(true, canopy);
+        let without = rows(&light(renderer, &without, camera)?);
+        let seen = light(renderer, &with, camera)?;
+        counted(renderer, &format!("a prism before a wall {way}"), say)?;
+        if let Some(folder) = std::env::var_os("SPECTER_PICTURES") {
+            let name = if canopy { "beam_shaded.png" } else { "beam_sunlit.png" };
+            save(&std::path::Path::new(&folder).join(name), &seen)?;
+        }
+        let seen = rows(&seen);
+        let (mut found, mut moment) = ([0.0f64; 3], [0.0f64; 3]);
+        for (row, (with, without)) in seen.iter().zip(&without).enumerate() {
+            // (under the canopy only, if there is one)
+            let high = high_of(row as u32);
+            if canopy && high > BEAM_CANOPY - 10.0 {
+                continue;
+            }
+            for i in 0..3 {
+                let more = f64::from((with[i] - without[i]) / sun[i].max(1e-12) * row_high);
+                found[i] += more;
+                moment[i] += more * f64::from(high - band_middle);
+            }
+        }
+        let found_light = found.map(|sum| sum as f32);
+        let what = format!(
+            "light a prism throws onto a wall {way}, all up it, in units of the sun's own there"
+        );
+        say(&what, found_light, right_light, 0.05);
+        let found_high: [f32; 3] =
+            std::array::from_fn(|i| (moment[i] / found[i].max(1e-30)) as f32);
+        println!(
+            "      red, green and blue of it lie {found_high:.2?} units over its middle, to be {right_high:.2?}"
+        );
+        // (within as far as the sun's disc blurs it either way: wavelengths that part less than it is wide go on
+        // together, at the index of the middle one of them, rays.slang's Parting)
+        let blur = SUN_RADIUS * PRISM_WALL;
+        let off = std::array::from_fn(|i| (found_high[i] - right_high[i]) / blur * 0.05);
+        let what = format!(
+            "how far off red, green and blue of it lie {way}, in 20ths of what the sun's disc blurs"
+        );
+        say(&what, off, [0.0; 3], 1.0);
+    }
+    Ok(())
+}
+
 /// How wide a ball of glass is, half of it, and how far from its middle the spot it gathers the sun into lies on the
 /// floor, in its halves (a ball of index 1.5 gathers what passes near its middle 1.5 of them away, and what passes
 /// farther out nearer: so the spot is a little nearer than that).
@@ -2061,11 +2215,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         piped(&mut renderer, &mut say)?;
         return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
     }
+    // (or only the band a prism throws onto a wall)
+    if std::env::args().nth(1).is_some_and(|only| only == "beam") {
+        beamed(&mut renderer, &mut say)?;
+        return if wrong == 0 { Ok(()) } else { Err(format!("{wrong} of them are wrong").into()) };
+    }
     if std::env::args().nth(1).is_some_and(|only| only == "caustics") {
         calm(&mut renderer, "the fast way", &mut say)?;
         calm(&mut slow, "the slow way", &mut say)?;
         unbent(options, &mut say)?;
         throws(&mut renderer, &mut slow, &mut say)?;
+        beamed(&mut renderer, &mut say)?;
         gathered(&mut renderer, &mut slow, lens(), "in the sun", &mut say)?;
         gathered(&mut renderer, &mut slow, lenses(), "behind another", &mut say)?;
         piped(&mut renderer, &mut say)?;
@@ -2308,6 +2468,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     calm(&mut slow, "the slow way", &mut say)?;
     unbent(options, &mut say)?;
     throws(&mut renderer, &mut slow, &mut say)?;
+    beamed(&mut renderer, &mut say)?;
     gathered(&mut renderer, &mut slow, lens(), "in the sun", &mut say)?;
     // What a ball of glass gathers that another gathered, and the sun down a pipe of mirrors, however many it takes
     gathered(&mut renderer, &mut slow, lenses(), "behind another", &mut say)?;

@@ -203,7 +203,7 @@ bool layAt(float3 at, float3 flat, float3 along, Bands flux, float3 du, float3 d
 }
 
 // The same, in the size of patches there is for where it came to, and near where they get twice as wide, in both. Where
-// it was mirrored, the tile it came from goes on being sent paths.
+// it was mirrored, or bent onto what the eye looked at of late, the tile it came from goes on being sent paths.
 void lay(float3 at, float3 flat, Path path, inout Random random)
 {
     // (where a lamp's paths come, patches of its light are made, even while what they bring is not laid down yet)
@@ -246,7 +246,9 @@ void lay(float3 at, float3 flat, Path path, inout Random random)
             frame->caustics.tiles[slot].lit = frame->number;
         causticsLanded(slot, square);
     }
-    if (path.mirrored)
+    // (nothing asks for the light a face bent where it falls, unless its way to the sun goes through that face: what a
+    // prism or a lens throws aside, as what a mirror does)
+    if (path.mirrored || (origin == FROM_SUN && path.turned && seen))
         causticsMirror(path.slot);
 }
 
@@ -780,7 +782,9 @@ void cast(uint entry, uint k, uint across, float2 shift, float2 eye, float3x3 ax
 }
 
 // One of the few paths that only look whether there is something under a tile that mirrors the sun's light onto
-// something else. They go on past what lets light by, and end at anything else.
+// something else, or bends it where nothing asks for it: onto a place whose own way to the sun goes through nothing that
+// bends (shaders/rays.slang's sunOn asks only through such a face), as a prism throws its colours aside. They go on past
+// what lets light by, and through what bends it, and end at anything else.
 void look(uint slot, uint k, float2 eye, float3x3 axes)
 {
     Random random = Random(uint2(k, slot), frame->number, 22);
@@ -793,6 +797,7 @@ void look(uint slot, uint k, float2 eye, float3x3 axes)
     uint2 place = min(uint2(max(within, 0) * SQUARES_ACROSS), SQUARES_ACROSS - 1);
     uint square = place.y * SQUARES_ACROSS + place.x;
     Path path = begin(slot, square, on, step, axes);
+    bool bentOn = false;
     for (uint event = 0; event < EVENTS; event++)
     {
         StopsByChance passing = { random };
@@ -808,23 +813,45 @@ void look(uint slot, uint k, float2 eye, float3x3 axes)
         bool through = !medium && !mirror && passes(m, s);
         Gloss gloss = glossAt(m, s, step * s.texelSpread);
         bool mirrors = medium || mirror || ((!through || (m.flags & MATERIAL_ALPHA) != 0) && polished(gloss));
-        if (mirrors)
+        // Where the sun first comes to what mirrors, whether what it gives back meets something; where what a clear
+        // thing bent comes to something that takes it, whether the way to the sun from there goes through nothing that
+        // bends
+        bool mirroring = mirrors && !bentOn;
+        bool landing = bentOn && !medium && !through;
+        if (!mirroring && !landing && !medium)
         {
-            float3 back = reflect(path.along, mirror ? s.flat : s.normal);
-            if (dot(back, s.flat) <= 0 || !sees(path, at))
+            if (!through)
                 return;
-            StopsByChance onward = { random };
-            if (trace(outOf(at, s.flat), back, 0, LAYER_WORLD | LAYER_OWN, 0, onward).any)
+            path.from = outOf(at, -s.flat);
+            continue;
+        }
+        if (mirroring || landing)
+        {
+            float3 onward = landing ? frame->sunTowards : reflect(path.along, mirror ? s.flat : s.normal);
+            if (mirroring && (dot(onward, s.flat) <= 0 || !sees(path, at)))
+                return;
+            StopsByChance next = { random };
+            Hit met = trace(outOf(at, s.flat), onward, 0, LAYER_WORLD | LAYER_OWN, 0, next);
+            random = next.random;
+            bool found = landing ? !met.any || (frame->materials[met.surface.material].flags & MATERIAL_MEDIUM) == 0
+                : met.any;
+            if (found)
             {
                 causticsMirror(slot);
-                if (medium || mirror || gloss.rough < SHARP_POLISH)
+                if (landing || medium || mirror || gloss.rough < SHARP_POLISH)
                     causticsMark(slot, square);
+                return;
             }
-            return;
+            if (!medium)
+                return;
         }
-        if (!through)
-            return;
-        path.from = outOf(at, -s.flat);
+        // Through a clear thing's face, bent; or given back within it, where none gets out
+        bool leaves = leavesMedium(m.flags, m.tintByAlpha, hit.triangle, s.flat, path.along);
+        float by = leaves ? 1 / mediumEta(m) : mediumEta(m);
+        float3 was = path.along;
+        bool goes = bent(was, faceNormal(was, s.normal, s.flat, s.flat, by), by, path.along);
+        path.from = outOf(at, goes ? -s.flat : s.flat);
+        bentOn = true;
     }
 }
 

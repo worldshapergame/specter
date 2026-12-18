@@ -102,10 +102,10 @@ index ce621835..3a49657a 100644
        if (m_d3dCompatibility.test(D3DCompatibility::D3D9Ex))
          return true;
 diff --git a/src/d3d9/d3d9_interop.cpp b/src/d3d9/d3d9_interop.cpp
-index 7594eb15..26bb085c 100644
+index 7594eb15..52f251df 100644
 --- a/src/d3d9/d3d9_interop.cpp
 +++ b/src/d3d9/d3d9_interop.cpp
-@@ -253,6 +253,526 @@ namespace dxvk {
+@@ -253,6 +253,527 @@ namespace dxvk {
      m_lock = D3D9DeviceLock();
    }
  
@@ -346,10 +346,11 @@ index 7594eb15..26bb085c 100644
 +    if (vbo.vertexBuffer == nullptr)
 +      return 0u;
 +
-+    // Memory the CPU reads slowly is only ever given to what changes all the time
++    // (memory the CPU reads slowly, as what changes all the time is given, will do for so few corners: games draw some
++    // of what stands still from there too, as the faces of see-through things sorted by how far away they are)
 +    const auto* vertices = vbo.vertexBuffer->GetCommonBuffer();
 +
-+    if ((vertices->Desc()->Usage & D3DUSAGE_DYNAMIC) || vertices->NeedsReadback() || vertices->GetMappedSlice() == nullptr)
++    if (vertices->NeedsReadback() || vertices->GetMappedSlice() == nullptr)
 +      return 0u;
 +
 +    const auto* vertexData = static_cast<const char*>(vertices->GetMappedSlice()->mapPtr());
@@ -632,7 +633,7 @@ index 7594eb15..26bb085c 100644
    static Rc<DxvkPagedResource> GetDxvkResource(IDirect3DResource9 *pResource) {
      switch (pResource->GetType()) {
        case D3DRTYPE_SURFACE:       return static_cast<D3D9Surface*>     (pResource)->GetCommonTexture()->GetImage();
-@@ -398,3 +918,80 @@ namespace dxvk {
+@@ -398,3 +919,80 @@ namespace dxvk {
    }
  
  }

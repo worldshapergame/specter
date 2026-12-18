@@ -462,7 +462,7 @@ bool causticLay(float3 place, float3 flat, Bands flux, uint level, bool one, boo
 }
 
 // The same, of light that falls over a box `half` of a patch wide each way from the place, at most half: on the four
-// patches around it as much of it as falls on each. Of a lamp's, whether one of those the eye looked at of late.
+// patches around it as much of it as falls on each; whether one of those the eye looked at of late.
 bool causticLay(float3 place, float3 flat, Bands flux, uint level, bool one, float2 half, bool moving, bool dense,
     uint from, inout Random random)
 {
@@ -486,7 +486,7 @@ bool causticLay(float3 place, float3 flat, Bands flux, uint level, bool one, flo
             slot = causticFind(corners.at[k] + int3(0, 0, corners.beside[k]), corners.side, level, from);
         if (slot == NONE)
             continue;
-        if (from == FROM_LAMPS && frame->number - frame->caustics.reached[slot] <= CAUSTIC_SEEN_LATELY)
+        if (frame->number - frame->caustics.reached[slot] <= CAUSTIC_SEEN_LATELY)
             seen = true;
         // (by chance one more or not, so that light of less than a step is not lost)
         Bands these = steps * share;
