@@ -7,6 +7,7 @@
 //! `SPECTER_PRESENT=off` leaves presenting to DXVK, as before; the cap still holds then.
 
 mod chain;
+mod film;
 pub mod follow;
 mod generate;
 mod latency;

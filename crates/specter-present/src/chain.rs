@@ -7,6 +7,7 @@
 //! signalled later on the same queue, so after the copy. Anything the presenter does not know (a swapchain it did not
 //! make, a device it was not started on) goes to the driver as it came.
 
+use crate::film::Film;
 use crate::follow::{self, Anchor, Fit, Follow};
 use crate::generate::{Kind, Maker, Newest};
 use crate::latency::{AntiLag, Stage};
@@ -1432,6 +1433,8 @@ struct Screenful {
     vsync: bool,
     /// The driver said it no longer fits the window: made anew at the next frame.
     stale: bool,
+    /// Its images can be copied from, for `SPECTER_FILM_SHOWN`.
+    filmable: bool,
 }
 
 /// What the present thread uses for one frame at a time.
@@ -1500,6 +1503,8 @@ struct Shower {
     /// The last present id given, and the swapchain it was given on.
     presented: Option<(vk::SwapchainKHR, u64)>,
     warper: Option<Warper>,
+    /// What `SPECTER_FILM_SHOWN` asks: the frames shown saved, for tests.
+    film: Option<Film>,
     dlss: Maker,
     fsr: Maker,
     held: Option<Held>,
@@ -1621,6 +1626,7 @@ impl Shower {
             turn: 0,
             presented: None,
             warper,
+            film: Film::from_env(SLOTS),
             dlss: Maker::new(Kind::Dlss),
             fsr: Maker::new(Kind::Fsr),
             held: None,
@@ -1638,7 +1644,7 @@ impl Shower {
     /// Waits until the card is done with every slot's work.
     fn settle(&mut self) {
         let device = &self.presenter.device;
-        for slot in &mut self.slots {
+        for (at, slot) in self.slots.iter_mut().enumerate() {
             if slot.used {
                 // SAFETY: the fence is the slot's, handed in with its work.
                 unsafe {
@@ -1646,6 +1652,9 @@ impl Shower {
                     let _ = device.reset_fences(&[slot.fence]);
                 }
                 slot.used = false;
+                if let Some(film) = &mut self.film {
+                    film.write_out(at);
+                }
             }
         }
     }
@@ -1747,6 +1756,11 @@ impl Shower {
             if caps.supported_usage_flags.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
                 usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
             }
+            let filmable = self.film.is_some()
+                && caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+            if filmable {
+                usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
             // The one on the same window goes: the new one takes its place
             let old = self.screens.iter().position(|screen| screen.surface == chain.surface);
             let old_swapchain =
@@ -1814,6 +1828,7 @@ impl Shower {
                 mode,
                 vsync,
                 stale: false,
+                filmable,
             });
             Some(self.screens.len() - 1)
         }
@@ -1832,6 +1847,9 @@ impl Shower {
                 let _ = device.reset_fences(&[slot.fence]);
             }
             slot.used = false;
+            if let Some(film) = &mut self.film {
+                film.write_out(at);
+            }
         }
         at
     }
@@ -2220,6 +2238,13 @@ impl Shower {
         let device = &presenter.device;
         let mut read_value = None;
         let mut warper = self.warper.take();
+        let mut film = self.film.take();
+        let filmable = screen.filmable;
+        let film_kind = match (made, source) {
+            (None, _) => "game".to_string(),
+            (Some(made), Source::Made(_, part)) => format!("made{made}at{part:.2}"),
+            (Some(made), Source::Game) => format!("own{made}at{along:.2}"),
+        };
         let mut turned = false;
         // SAFETY: the buffer is the slot's, free (its fence waited for); the images are live.
         let handed = unsafe {
@@ -2255,6 +2280,20 @@ impl Shower {
                         presenter.graphics,
                     ),
                 }
+                if let Some(film) = film.as_mut()
+                    && filmable
+                    && film.wanted()
+                {
+                    let image = (target, extent, chain.format);
+                    film.record(
+                        device,
+                        &presenter.memory,
+                        slot.commands,
+                        slot_at,
+                        image,
+                        film_kind,
+                    )?;
+                }
                 device.end_command_buffer(slot.commands)?;
                 let waits = [presenter.made, slot.acquired];
                 let values = [frame.made, 0];
@@ -2276,6 +2315,7 @@ impl Shower {
             })()
         };
         self.warper = warper;
+        self.film = film;
         if let Err(error) = handed {
             say!("a frame was not shown ({error})");
             // (the slot's semaphore was waited for, or the next acquire would find it signalled: start it anew)
@@ -2377,6 +2417,9 @@ impl Shower {
         unsafe {
             if let Some(mut warper) = self.warper.take() {
                 warper.free(device);
+            }
+            if let Some(mut film) = self.film.take() {
+                film.free(device);
             }
             self.dlss.free(device);
             self.fsr.free(device);
