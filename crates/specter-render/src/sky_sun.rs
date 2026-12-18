@@ -30,9 +30,35 @@ const GONE: u32 = 30;
 const FOLLOWED: f64 = 4.0;
 /// And no further on that line than so many seconds after it was seen last.
 const AHEAD: f64 = 1.0;
+/// How far it must have gone round in one course, in radians (two degrees), for the course to say how fast it goes and
+/// round what.
+const ROUND: f64 = 0.035;
+/// Of the course, a place at least so many seconds after the one kept before is kept, and no more than so many places.
+const APART: f64 = 0.5;
+const PLACES: usize = 256;
+/// And how far on round it is followed once it is gone: past the night to the next morning and no further.
+const NIGHT_ROUND: f32 = 4.0;
+/// A sun is seen above the horizon, by more than this sine of its height (a degree): what is brightest lower down is the
+/// glow of one that has set, which a sky's dusk keeps where it went down while the sun goes on under.
+const RISEN: f32 = 0.017_45;
+/// How far from the brightest the middle of what is about as bright may be, to be taken for that sun's: the cosine of
+/// 30 degrees, as far as shaders/sky_sun.slang looks.
+const MIDDLE_NEAR: f32 = 0.866;
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| a[i] * b[i]).sum()
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|i| a[i] * b[i]).sum()
+}
+
+fn cross64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// The way and the brightness that shaders/sky_sun.slang keeps in one number; none in 0.
@@ -69,6 +95,21 @@ pub struct SkySun {
     missing: u32,
     /// When it was seen where, as it went on from where it was the look before, for as long as [`FOLLOWED`] says.
     seen: std::collections::VecDeque<(f64, [f32; 3])>,
+    /// When it was where, on the course it is on: since it went on from where it was the look before each time.
+    path: Vec<(f64, [f32; 3])>,
+    /// The course it was last seen on, where that went far enough round to say how fast it goes.
+    course: Option<Course>,
+    /// Which way is up, where that is known.
+    up: Option<[f32; 3]>,
+}
+
+/// A sun going round the sky: last seen `way` at `when`, turning about `axis` by `rate` radians a second.
+#[derive(Clone, Copy)]
+struct Course {
+    when: f64,
+    way: [f32; 3],
+    axis: [f32; 3],
+    rate: f32,
 }
 
 impl SkySun {
@@ -77,12 +118,27 @@ impl SkySun {
         *self = Self::default();
     }
 
-    /// A look at the picture of the sky found `key` (shaders/sky_sun.slang) brightest, where the mean of the sky is
-    /// `mean`, so many `seconds` after some moment; the scene says its sun is `told`.
-    pub fn saw(&mut self, key: u32, mean: f32, told: Option<[f32; 3]>, seconds: f64) {
-        let Some((way, light)) = unfold(key) else { return };
-        let bright =
-            mean > 0.0 && light > OVER * mean && light >= LEAST && light >= DIMMER * self.brightest;
+    /// A look at the picture of the sky found `key` (shaders/sky_sun.slang) brightest, and the `middle` of all near it
+    /// that is about as bright, where that was looked for; the mean of the sky is `mean`, so many `seconds` after some
+    /// moment; the scene says its sun is `told`. (Where the sun is painted as a wide disc, as bright all over, its
+    /// brightest is anywhere on it from one look to the next: its middle is where it is)
+    pub fn saw(
+        &mut self,
+        key: u32,
+        middle: Option<[f32; 3]>,
+        mean: f32,
+        told: Option<[f32; 3]>,
+        seconds: f64,
+    ) {
+        let Some((brightest, light)) = unfold(key) else { return };
+        let way =
+            middle.filter(|middle| dot(*middle, brightest) >= MIDDLE_NEAR).unwrap_or(brightest);
+        let risen = self.up.is_none_or(|up| dot(way, up) > RISEN);
+        let bright = risen
+            && mean > 0.0
+            && light > OVER * mean
+            && light >= LEAST
+            && light >= DIMMER * self.brightest;
         let went_on = self.last.is_none_or(|(last, _)| dot(last, way) >= NEAR);
         // (what jumps across the sky is not the sun, but where none was seen for long, it is anywhere)
         if !bright || (!went_on && self.missing < GONE) {
@@ -96,8 +152,10 @@ impl SkySun {
         // (where it went somewhere else, it is followed from there)
         if !went_on || self.last.is_none() {
             self.seen.clear();
+            self.path.clear();
         }
         self.seen.push_back((seconds, way));
+        self.follow(seconds, way);
         while self.seen.front().is_some_and(|(when, _)| *when < seconds - FOLLOWED) {
             self.seen.pop_front();
         }
@@ -122,11 +180,85 @@ impl SkySun {
         }
     }
 
+    /// Which way is up in the picture of the sky, as it is learned.
+    pub fn upright(&mut self, up: [f32; 3]) {
+        self.up = Some(up);
+    }
+
     /// Where the sun is, so many `seconds` after the moment [`SkySun::saw`] counts from: `None` while the sky says nothing
     /// of it; `Some(None)` while it shows there is none.
     pub fn sun(&self, seconds: f64) -> Option<Option<[f32; 3]>> {
         let seen = self.last.filter(|(_, steady)| *steady >= STEADY).map(|(way, _)| way);
         self.believed.then(|| seen.map(|way| self.followed(seconds).unwrap_or(way)))
+    }
+
+    /// How the sky turns, where the sun was seen going round: the axis it goes round by the right hand, and how fast, in
+    /// radians a second.
+    pub fn turning(&self) -> Option<([f32; 3], f32)> {
+        self.course.map(|course| (course.axis, course.rate))
+    }
+
+    /// Where a sun the sky showed going round is now, so many `seconds` after the moment [`SkySun::saw`] counts from, while
+    /// the sky shows none: on round as it went, as the sun goes under the horizon and on through the night; with where it
+    /// was seen last. (A game whose sun jumps leaves where it went for the caller to judge)
+    pub fn went(&self, seconds: f64) -> Option<([f32; 3], [f32; 3])> {
+        if self.sun(seconds) != Some(None) {
+            return None;
+        }
+        let course = self.course?;
+        let angle = course.rate * (seconds - course.when).max(0.0) as f32;
+        if angle > NIGHT_ROUND {
+            return None;
+        }
+        let (k, v) = (course.axis, course.way);
+        let (sin, cos) = angle.sin_cos();
+        let (kv, kxv) = (dot(k, v), cross(k, v));
+        Some((std::array::from_fn(|i| v[i] * cos + kxv[i] * sin + k[i] * kv * (1.0 - cos)), v))
+    }
+
+    /// Keeps where it is on its course, and how it goes round, where it went far enough: about the axis across the way
+    /// from the first place to the middle one and on to the last, which a sun going round a pole on a small circle turns
+    /// about as one on a great one does.
+    fn follow(&mut self, seconds: f64, way: [f32; 3]) {
+        if self.path.last().is_some_and(|(when, _)| seconds - when < APART) {
+            return;
+        }
+        if self.path.len() >= PLACES {
+            let mut every_other = 0;
+            self.path.retain(|_| {
+                every_other += 1;
+                every_other % 2 == 1
+            });
+        }
+        self.path.push((seconds, way));
+        let wide = |way: [f32; 3]| way.map(f64::from);
+        let (first, middle, last) = match self.path.as_slice() {
+            [first, .., last] if self.path.len() >= 3 => {
+                (*first, self.path[self.path.len() / 2], *last)
+            }
+            _ => return,
+        };
+        let [a, b, c] = [first.1, middle.1, last.1].map(wide);
+        let across =
+            cross64(std::array::from_fn(|i| b[i] - a[i]), std::array::from_fn(|i| c[i] - b[i]));
+        let long = dot64(across, across).sqrt();
+        if long <= 1e-12 {
+            return;
+        }
+        let k = across.map(|part| part / long);
+        // (how far round it went, in the plane across the axis)
+        let flat = |v: [f64; 3]| {
+            let along = dot64(k, v);
+            std::array::from_fn::<f64, 3, _>(|i| v[i] - k[i] * along)
+        };
+        let (from, to) = (flat(a), flat(c));
+        let round = dot64(k, cross64(from, to)).atan2(dot64(from, to));
+        if round < ROUND || last.0 <= first.0 {
+            return;
+        }
+        let rate = (round / (last.0 - first.0)) as f32;
+        self.course =
+            Some(Course { when: last.0, way: last.1, axis: k.map(|part| part as f32), rate });
     }
 
     /// Where the line that runs nearest to where it was seen of late is, then.
@@ -221,7 +353,7 @@ mod tests {
         let mut sky = SkySun::default();
         let mut clock = Clock::default();
         for _ in 0..2 * STEADY {
-            sky.saw(key(told, 10.0), 0.5, Some(told), clock.tick());
+            sky.saw(key(told, 10.0), None, 0.5, Some(told), clock.tick());
         }
         assert!(near(sky.sun(clock.now).unwrap().unwrap(), told));
     }
@@ -233,6 +365,7 @@ mod tests {
         for _ in 0..100 {
             sky.saw(
                 key(normal([-0.4, 0.2, 0.8]), 10.0),
+                None,
                 0.5,
                 Some(normal([0.4, 0.2, 0.8])),
                 clock.tick(),
@@ -250,20 +383,67 @@ mod tests {
         let mut t = 1.2_f32;
         while t > -0.1 {
             let light = if t > 0.0 { 10.0 } else { 0.01 };
-            sky.saw(key(at(t), light), 0.5, None, clock.tick());
+            sky.saw(key(at(t), light), None, 0.5, None, clock.tick());
             t -= 0.1_f32.to_radians();
         }
         assert_eq!(sky.sun(clock.now), Some(None), "set");
+        // and is followed on round under the horizon, as fast as it went, on its small circle: here now, and a minute on
+        let (way, _) = sky.went(clock.now).expect("followed");
+        assert!(apart(way, at(t)) < 0.5, "{way:?} {:?}", at(t));
+        let later = t - (60.0 / (4.0 / 60.0) * 0.1_f32).to_radians();
+        let (way, _) = sky.went(clock.now + 60.0).expect("followed on");
+        assert!(apart(way, at(later)) < 2.0, "{way:?} {:?}", at(later));
         // A star at night is no sun
         for _ in 0..100 {
-            sky.saw(key(normal([0.0, -0.6, 0.8]), 0.2), 0.01, None, clock.tick());
+            sky.saw(key(normal([0.0, -0.6, 0.8]), 0.2), None, 0.01, None, clock.tick());
         }
         assert_eq!(sky.sun(clock.now), Some(None), "star");
         // It rises on the other side
         for _ in 0..2 * STEADY {
-            sky.saw(key(normal([-1.0, 0.3, 0.05]), 8.0), 0.3, None, clock.tick());
+            sky.saw(key(normal([-1.0, 0.3, 0.05]), 8.0), None, 0.3, None, clock.tick());
         }
         assert!(near(sky.sun(clock.now).unwrap().unwrap(), normal([-1.0, 0.3, 0.05])), "rose");
+    }
+
+    #[test]
+    fn the_glow_where_a_sun_set_is_no_sun() {
+        let mut sky = SkySun::default();
+        sky.upright([0.0, 0.0, 1.0]);
+        let mut clock = Clock::default();
+        let at = |t: f32| normal([t.cos(), 0.3, t.sin()]);
+        let mut t = 0.4_f32;
+        // (a dusk as bright as a fifth of the sun was, brightest where it went down: on the horizon below where it was)
+        let glow = normal([1.0, 0.3, 0.0]);
+        while t > -0.2 {
+            let (way, light) = if t > 0.0 { (at(t), 10.0) } else { (glow, 2.0) };
+            sky.saw(key(way, light), None, 0.3, None, clock.tick());
+            t -= 0.1_f32.to_radians();
+        }
+        assert_eq!(sky.sun(clock.now), Some(None), "set");
+        let (way, _) = sky.went(clock.now).expect("followed");
+        assert!(apart(way, at(t)) < 0.5 && way[2] < -0.1, "{way:?} {:?}", at(t));
+    }
+
+    #[test]
+    fn a_wide_painted_sun_stands_where_its_middle_is() {
+        let mut sky = SkySun::default();
+        sky.upright([0.0, 0.0, 1.0]);
+        let mut clock = Clock::default();
+        let middle = normal([0.5, 0.2, 0.85]);
+        // (its brightest anywhere on a disc 13 degrees wide around it, from one look to the next)
+        let aside = |n: u32| {
+            let a = n as f32 * 2.4;
+            let r = 0.22 * ((n * 7919) % 101) as f32 / 101.0;
+            normal([
+                middle[0] + r * a.cos(),
+                middle[1] + r * a.sin(),
+                middle[2] - r * 0.3 * a.cos(),
+            ])
+        };
+        for n in 0..400 {
+            sky.saw(key(aside(n), 10.0), Some(middle), 0.5, Some(middle), clock.tick());
+        }
+        assert!(near(sky.sun(clock.now).unwrap().unwrap(), middle));
     }
 
     #[test]
@@ -272,7 +452,7 @@ mod tests {
         let mut clock = Clock::default();
         let mut t = 0.3_f32;
         for _ in 0..200 {
-            sky.saw(key(normal([t.cos(), t.sin(), 0.6]), 0.05), 0.004, None, clock.tick());
+            sky.saw(key(normal([t.cos(), t.sin(), 0.6]), 0.05), None, 0.004, None, clock.tick());
             t += 0.5_f32.to_radians();
         }
         assert_eq!(sky.sun(clock.now), None);
@@ -285,7 +465,7 @@ mod tests {
         let at = |t: f32| normal([t.cos(), 0.0, t.sin()]);
         let mut t = 1.0_f32;
         while t > 0.5 {
-            sky.saw(key(at(t), 10.0), 0.5, None, clock.tick());
+            sky.saw(key(at(t), 10.0), None, 0.5, None, clock.tick());
             t -= 0.2_f32.to_radians();
         }
         assert!(near(sky.sun(clock.now).unwrap().unwrap(), at(t + 0.2_f32.to_radians())));
@@ -304,7 +484,7 @@ mod tests {
         for _ in 0..400 {
             let now = clock.tick();
             let shown = (true_at(now) / square).round() * square;
-            sky.saw(key(at(shown), 10.0), 0.5, None, now);
+            sky.saw(key(at(shown), 10.0), None, 0.5, None, now);
         }
         // Then, in each frame, it goes on by about as much as the sun does (a 240th of a degree); where a look sees it in
         // the next square, on or back by less than a twentieth of a degree (a step of the square's third of one,
@@ -316,7 +496,7 @@ mod tests {
             seconds += 1.0 / 60.0;
             if frame % 4 == 0 {
                 let shown = (true_at(seconds) / square).round() * square;
-                sky.saw(key(at(shown), 10.0), 0.5, None, seconds);
+                sky.saw(key(at(shown), 10.0), None, 0.5, None, seconds);
             }
             let way = sky.sun(seconds).unwrap().unwrap();
             let step = apart(way, before);

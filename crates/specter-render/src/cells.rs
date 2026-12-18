@@ -12,7 +12,7 @@ const LAMPS: u64 = 16;
 pub const GROUPS: u32 = CELLS as u32 / 64;
 
 /// How many bytes each of the lists in `Cells` in shaders/scene.slang has for one patch.
-const EACH: [u64; 10] = [4, 4, 4, 24, 96, 64, 4 * LAMPS, 4 * LAMPS, 8 * LAMPS, 4];
+const EACH: [u64; 10] = [4, 4, 4, 24, 100, 64, 4 * LAMPS, 4 * LAMPS, 8 * LAMPS, 4];
 
 /// `Cells` there: where those lists are.
 pub type Lists = [u64; EACH.len()];

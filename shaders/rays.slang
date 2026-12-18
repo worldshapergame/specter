@@ -1364,10 +1364,124 @@ Bands lampsStraight(Lit lit, Skin skin, bool glows, inout Random random, out flo
 
 Bands skyBands(float3 along)
 {
-    if (frame.sky < 0)
-        return frame->skyPlain;
-    float fit = frame->skyStrength / max(frame->state->skyMean, 1e-6);
-    return lightBands(skyAt(along) * fit);
+    float plain = airPlain();
+    Bands air = plain > 0 ? airAt(along) : Bands(0);
+    if (plain >= 1)
+        return air;
+    Bands picture = frame->skyPlain;
+    if (frame.sky >= 0)
+        picture = lightBands(skyAt(along) * (frame->skyStrength / max(frame->state->skyMean, 1e-6)));
+    return plain > 0 ? picture * (1 - plain) + air * plain : picture;
+}
+
+// How much of the sky is the air's own light: where there is a table of it and the game's picture of the sky is plain.
+// (Where there is no picture, the sky is as even as it is told to be: made scenes keep what they say)
+float airPlain()
+{
+    if (frame->airFit <= 0 || frame.sky < 0)
+        return 0;
+    return saturate(frame->state->skyPlain);
+}
+
+static const uint AIR_ROWS = 48;
+static const uint AIR_COLUMNS = 24;
+static const float AIR_NIGHT = 2e-4 / 134640.0; // specter_core::air::NIGHT_GLOW
+static const float HAZE_G = 0.70;
+
+// The light of the air from way `along`, as specter_core::air::look reads its table: the rows by the sine of the way's
+// height, their square root; the columns by its angle around from the sun's, theirs.
+Bands airAt(float3 along)
+{
+    float3 up = frame->airUp, sun = frame->airSun;
+    float high = dot(along, up);
+    float3 flat = along - high * up, sunFlat = sun - dot(sun, up) * up;
+    float sizes = dot(flat, flat) * dot(sunFlat, sunFlat);
+    float around = sizes > 1e-12 ? acos(clamp(dot(flat, sunFlat) * rsqrt(sizes), -1, 1)) : 0;
+    float x = sqrt(saturate(high)) * (AIR_ROWS - 1), y = sqrt(around / PI) * (AIR_COLUMNS - 1);
+    uint i = min(uint(x), AIR_ROWS - 2), j = min(uint(y), AIR_COLUMNS - 2);
+    float fx = x - i, fy = y - j;
+    float4* at = frame->air + (i * AIR_COLUMNS + j) * 4;
+    float4* above = at + AIR_COLUMNS * 4;
+    float w00 = (1 - fx) * (1 - fy), w01 = (1 - fx) * fy, w10 = fx * (1 - fy), w11 = fx * fy;
+    Bands rest = Bands(at[0] * w00 + at[4] * w01 + above[0] * w10 + above[4] * w11,
+        at[1] * w00 + at[5] * w01 + above[1] * w10 + above[5] * w11);
+    Bands haze = Bands(at[2] * w00 + at[6] * w01 + above[2] * w10 + above[6] * w11,
+        at[3] * w00 + at[7] * w01 + above[3] * w10 + above[7] * w11);
+    // (the haze's phase: Cornette and Shanks', as specter_core::air::haze_phase)
+    float c = dot(along, sun), g2 = HAZE_G * HAZE_G, q = 1 + g2 - 2 * HAZE_G * c;
+    float phase = 3 / (8 * PI) * (1 - g2) / (2 + g2) * (1 + c * c) / (q * sqrt(q));
+    return (rest + haze * phase + Bands(AIR_NIGHT * (1 + milkyWay(along)))) * frame->airFit;
+}
+
+// The galaxy's north pole and its middle, among the stars (J2000: 192.86, +27.13 and 266.40, -28.94 degrees)
+static const float3 GALAXY_POLE = float3(-0.8676, -0.1981, 0.4560);
+static const float3 GALAXY_MIDDLE = float3(-0.0549, -0.8734, -0.4838);
+
+// The Milky Way, over the night's own light where the stars show: the light of the stars too many and too faint to tell
+// apart along the galaxy's plane. Roughly: about as bright again as the night's own light in its band, twice toward its
+// middle in Sagittarius, seven degrees wide each way; smooth, without its dark lanes.
+float milkyWay(float3 along)
+{
+    if (frame->starsOn <= 0)
+        return 0;
+    float3 way = float3(dot(along, frame->starsX), dot(along, frame->starsY), dot(along, frame->starsZ));
+    float across = dot(way, GALAXY_POLE);
+    float3 flat = way - across * GALAXY_POLE;
+    float middle = dot(flat, GALAXY_MIDDLE) * rsqrt(max(dot(flat, flat), 1e-12));
+    return exp(-abs(asin(clamp(across, -1, 1))) / 0.12) * (0.7 + 1.3 * pow(saturate(0.5 + 0.5 * middle), 4));
+}
+
+static const uint STAR_CELLS = 16; // specter_core::stars::CELLS
+
+// The cell of the sky a way among the stars lies in, as specter_core::stars::cell.
+uint starCell(float3 way)
+{
+    float3 size = abs(way);
+    uint axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+    uint face = axis * 2 + (way[axis] < 0 ? 1 : 0);
+    float u = way[(axis + 1) % 3] / size[axis], v = way[(axis + 2) % 3] / size[axis];
+    uint x = min(uint((u + 1) * 0.5 * STAR_CELLS), STAR_CELLS - 1);
+    uint y = min(uint((v + 1) * 0.5 * STAR_CELLS), STAR_CELLS - 1);
+    return (face * STAR_CELLS + y) * STAR_CELLS + x;
+}
+
+// The stars where the eye looks, as much as the sky is the air's (in a painted sky's stead): each a small blur as wide
+// as the eye sees it, with all its light, through the air there (Kasten and Young's air mass, 1989).
+Bands starsSeen(float3 along)
+{
+    float plain = airPlain();
+    float high = dot(along, frame->airUp);
+    if (frame->starsOn <= 0 || plain <= 0 || high < 0)
+        return Bands(0);
+    float3 way = float3(dot(along, frame->starsX), dot(along, frame->starsY), dot(along, frame->starsZ));
+    uint cell = frame->starCells[starCell(way)];
+    uint* list = frame->starCells + 6 * STAR_CELLS * STAR_CELLS + (cell & 0xFFFF);
+    float wide = frame->starsWide;
+    float spread = 1 / (2 * wide * wide);
+    Bands sum = Bands(0);
+    for (uint i = 0; i < cell >> 16; i++)
+    {
+        Star star = frame->stars[list[i]];
+        float3 apart = way - star.way;
+        float far = dot(apart, apart) * spread;
+        if (far < 12)
+            sum = sum + star.light * exp(-far);
+    }
+    float degrees = asin(saturate(high)) * (180 / PI);
+    float mass = 1 / (high + 0.50572 * pow(degrees + 6.07995, -1.6364));
+    Bands through = Bands(exp(-frame->starsDepth.low * mass), exp(-frame->starsDepth.high * mass));
+    return sum * through * (plain * frame->starsOn * spread / PI);
+}
+
+// The sun's disc where the eye looks at it, as much as the sky is the air's (whose table has no sun in it): the light
+// that falls on a surface facing it, over the disc's solid angle.
+Bands sunSeen(float3 along)
+{
+    float plain = airPlain();
+    float radius = frame->sunRadius;
+    if (plain <= 0 || radius <= 0 || dot(along, frame->sunTowards) < cos(radius))
+        return Bands(0);
+    return frame->sun * (plain / (PI * radius * radius));
 }
 
 // The sun and lamps as they show in what mirrors by itself, where a ray comes by.

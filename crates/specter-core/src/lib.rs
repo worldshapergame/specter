@@ -1,5 +1,6 @@
 //! What every part of Specter shares.
 
+pub mod air;
 pub mod appearance;
 pub mod carried;
 pub mod clues;
@@ -18,6 +19,7 @@ pub mod scene;
 pub mod sight;
 pub mod solid;
 pub mod spectral;
+pub mod stars;
 pub mod view;
 #[cfg(windows)]
 pub mod vtable;

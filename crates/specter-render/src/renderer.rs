@@ -15,18 +15,21 @@ use crate::moving::{Around, Drawn, Makers, Moving, Trail, write_glares};
 use crate::screen::{self, Tables, Viewing};
 use crate::sight::{self, Sight};
 use crate::sky_sun::SkySun;
+use crate::skylight::Skylight;
 use crate::spare::Spare;
 use crate::store::{Shown, Still, Store};
 use crate::{Error, Light, Options, Result, learned, matter, reload};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::MemoryLocation;
+use specter_core::air;
 use specter_core::appearance;
 use specter_core::display::Display;
 use specter_core::eye::{self, Viewer};
 use specter_core::levels::{Outside, Upright, Usual, sunlight};
 use specter_core::scene::{Beam, Camera, Lamp, SUN_RADIUS, Sun};
 use specter_core::spectral::{self, Bands, brightness};
+use specter_core::stars;
 use specter_vendor::reconstruction::Inputs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -106,6 +109,14 @@ struct Frame {
     lamps_fixed: u32,
     /// By how much of itself the sun was another a few frames ago.
     sun_fading: f32,
+    /// How bright the light outside is, in lux: the sun's on what faces it, and the sky's on the ground.
+    outdoor: f32,
+    /// Where the brightest of the sky's picture was last seen, and half its brightness there: 0 where the middle of what
+    /// is as bright is not looked for (shaders/sky_sun.slang).
+    sky_sun_was: [f32; 3],
+    sky_sun_half: f32,
+    /// (so what follows stays on eight bytes)
+    sky_spare: u32,
     /// What light is multiplied by to be shown, where 1 is white.
     exposure: f32,
     /// And what it is multiplied by in the traced picture.
@@ -147,6 +158,25 @@ struct Frame {
     paths: u64,
     blur_tiles: u64,
     blurred: u64,
+    /// The sky's light from the air, for where the sun is (`Slot::air`), or 0; which way is up for it; what its light is
+    /// multiplied by to send down what the sky does, 0 where the sky's picture is kept; and the way to the sun it is for.
+    air: u64,
+    air_up: [f32; 3],
+    air_fit: f32,
+    air_sun: [f32; 3],
+    air_unused: u32,
+    /// The stars, and the cells of the sky they are listed in, then the lists (`Renderer::stars`), or 0; the ways in the
+    /// world toward the equinox, right ascension 6 hours and the north celestial pole; how much they show; how wide each
+    /// is seen, in radians; and what the air takes of starlight from straight up.
+    stars: u64,
+    star_cells: u64,
+    stars_x: [f32; 3],
+    stars_on: f32,
+    stars_y: [f32; 3],
+    stars_wide: f32,
+    stars_z: [f32; 3],
+    stars_unused: u32,
+    stars_depth: Bands,
     /// What the eye or the camera does to the picture: `Optics` in shaders/scene.slang, in `Slot::numbers` after this.
     optics: u64,
     /// How light looks, in the scene and then on the screen.
@@ -237,13 +267,19 @@ const DENTS: u64 = 3 * 16;
 /// What `meter` in shaders/eye.slang counts in, and how many pixels, across and down, it looks at one of.
 const METER: u64 = 4 * eye::METERED as u64;
 const METERED: u32 = 4;
-/// The brightness of the sky's picture, the first thing in `State`, is read back after that, then its brightest, and
-/// then how near what is in the middle of the picture is (`Sight::middle`).
-const METERED_SIZE: u64 = METER + 12;
+/// The brightness of the sky's picture, the first thing in `State`, is read back after that, then its brightest, then
+/// how near what is in the middle of the picture is (`Sight::middle`), and then the middle of the sky's sun.
+const METERED_SIZE: u64 = METER + 28;
 /// Where `State.skySun` is.
 const SKY_SUN: u64 = GLOWS + 4;
+/// Where `State.skyMiddle` is, and what one is in it.
+const SKY_MIDDLE: u64 = 316;
+const MIDDLE_ONE: f32 = 1024.0;
 /// In every so many frames the brightest of the sky's picture is looked for.
 const SKY_SUN_EVERY: u32 = 4;
+/// How low a sun the sky shows was last seen, at most, where it is taken to have set and is followed on under the
+/// horizon: the sine of 6 degrees. (One that is gone from higher up jumped: the game set another time of day)
+const SET: f32 = 0.1;
 /// Where in `Slot::numbers` the optics' numbers are, after the frame's.
 const OPTICS_AT: usize = size_of::<Frame>().next_multiple_of(64);
 /// `SPOT_COUNT` in shaders/spots.slang: they come after that, twice two numbers for each.
@@ -258,6 +294,17 @@ const BLURRED: u64 = 16;
 const BLUR_TILE: u32 = 16;
 /// The blur goes back no further than so many frames, where frames come far sooner than light is gathered.
 const BLUR_FRAMES: f32 = 32.0;
+/// Where the sky sends less on level ground than so many lux and nothing tells where the sun is, it is night: the sky is
+/// the air's own light at night, where its picture is plain.
+const DARK: f32 = 1.0;
+/// Where the sky's sun is higher than this sine (3 degrees), no star shows beside the sky's light, and none is looked for.
+const STARS_UNDER: f32 = 0.05;
+/// Where nothing tells how the sky turns: the pole so high (40 degrees), toward the world's second axis as far as that is
+/// level (a guess: games tell no north), the sky turning as fast as the Earth does, in radians a second.
+const STARS_POLE: f32 = 0.698;
+const STARS_TURN: f32 = 7.292e-5;
+/// How wide a star is seen, in traced pixels (the spread of its blur): as wide as the picture can show.
+const STAR_WIDE: f32 = 0.6;
 /// `State` there, with room to grow.
 const STATE: u64 = 512;
 
@@ -372,6 +419,9 @@ struct Slot {
     looking: bool,
     /// How many multiplications the network did in its frame.
     thought: u64,
+    /// The sky's light from the air, and which of `Skylight`'s tables it holds.
+    air: Buffer,
+    air_made: Option<u32>,
 }
 
 /// The images a picture is made in, all as large as the traced one: its light, and what is known of the surface seen.
@@ -542,8 +592,23 @@ pub struct Renderer {
     /// How bright the sky's picture was on average, in the last frame the card is done with.
     sky_seen: f32,
     /// Its brightest, as shaders/sky_sun.slang keeps it, where it was looked for in that frame; and the sun it shows.
-    sky_brightest: Option<u32>,
+    sky_brightest: Option<(u32, Option<[f32; 3]>)>,
+    /// Where the brightest of the sky's picture was last seen, and how bright it is there.
+    sky_aim: Option<([f32; 3], f32)>,
     sun_in_sky: SkySun,
+    /// The sky's light from the air.
+    skylight: Skylight,
+    /// The stars, then the cells they are listed in and the lists, from so far into it on; what the air takes of their
+    /// light from straight up; and where they were last known to be, as `stars::among` has it, with how the sky turns
+    /// and when that was.
+    stars: Buffer,
+    star_cells: u64,
+    stars_depth: Bands,
+    star_sky: Option<StarSky>,
+    /// What the sun was last told to be in the log: from where, and how high.
+    sun_said: (usize, i32),
+    /// Frames since the air's table was last told of in the log.
+    air_told: u32,
     makers: Makers,
     cleaner: Cleaner,
     eye: eye::Eye,
@@ -739,6 +804,7 @@ impl Renderer {
             let size = METER + 2 * SPOTTED;
             let meter_counts = gpu.buffer("meter", size, both, MemoryLocation::GpuOnly)?;
             let looked = gpu.buffer("looked", LOOKED, both, MemoryLocation::GpuOnly)?;
+            let (stars, star_cells) = star_table(gpu)?;
             gpu.once(|work| {
                 device.cmd_fill_buffer(work.commands, state.raw, 0, vk::WHOLE_SIZE, 0);
                 Ok(())
@@ -782,7 +848,15 @@ impl Renderer {
                 upright: Upright::default(),
                 sky_seen: 0.0,
                 sky_brightest: None,
+                sky_aim: None,
                 sun_in_sky: SkySun::default(),
+                skylight: Skylight::default(),
+                stars,
+                star_cells,
+                stars_depth: stars::zenith_depth(),
+                star_sky: None,
+                sun_said: (usize::MAX, 0),
+                air_told: 0,
                 makers,
                 cleaner,
                 eye: {
@@ -851,6 +925,7 @@ impl Renderer {
         self.cells.forget();
         self.caustics.forget();
         self.sun_in_sky.forget();
+        self.star_sky = None;
         self.summed = (0, None);
         // What stays does so in its own place only
         self.lasting.retire(&mut self.leaving);
@@ -920,9 +995,16 @@ impl Renderer {
             self.sky_seen = bytemuck::pod_read_unaligned(&sky[..4]);
             let brightest: u32 = bytemuck::pod_read_unaligned(&sky[4..8]);
             self.sight.middle = bytemuck::pod_read_unaligned(&sky[8..12]);
+            let middle: [i32; 4] = bytemuck::pod_read_unaligned(&sky[12..28]);
             // (0 where it was not looked for)
             if brightest != 0 {
-                self.sky_brightest = Some(brightest);
+                let way = (middle[3] > 0).then(|| {
+                    let sum = [0, 1, 2].map(|i| middle[i] as f32 / MIDDLE_ONE);
+                    let length = sum.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    sum.map(|x| x / length.max(1e-9))
+                });
+                self.sky_brightest = Some((brightest, way));
+                self.sky_aim = crate::sky_sun::unfold(brightest);
             }
             if cut {
                 self.eye.open();
@@ -1336,11 +1418,22 @@ impl Renderer {
             });
             let told = lights.and_then(|lights| lights.sun.as_ref());
             // The sun the sky shows, where it is seen to be the sun: as strong as the scene's, or as the usual one
-            if let Some(brightest) = self.sky_brightest.take() {
+            if let Some((brightest, middle)) = self.sky_brightest.take() {
                 let seconds = self.began.elapsed().as_secs_f64();
-                self.sun_in_sky.saw(brightest, self.sky_seen, told.map(|sun| sun.towards), seconds);
+                self.sun_in_sky.upright(up);
+                let told = told.map(|sun| sun.towards);
+                self.sun_in_sky.saw(brightest, middle, self.sky_seen, told, seconds);
             }
-            let in_sky = self.sun_in_sky.sun(self.began.elapsed().as_secs_f64()).map(|way| {
+            let seconds = self.began.elapsed().as_secs_f64();
+            // (a sun the sky showed going down, followed on under the horizon: where it was last seen low, so it set
+            // there, and did not jump)
+            let height = |way: [f32; 3]| (0..3).map(|i| way[i] * up[i]).sum::<f32>();
+            let under_way = self
+                .sun_in_sky
+                .went(seconds)
+                .and_then(|(way, last)| (height(last) < SET && height(way) < 0.0).then_some(way));
+            let under = under_way.map(height);
+            let in_sky = self.sun_in_sky.sun(seconds).map(|way| {
                 way.map(|towards| match told {
                     Some(told) => Sun { towards, ..*told },
                     None => {
@@ -1357,7 +1450,87 @@ impl Renderer {
             };
             let bright = if sky.is_some() { self.sky_seen } else { 0.0 };
             let stated = lights.and_then(|lights| lights.sky);
-            let outside = store.levels.outside(sun, stated, bright, &usual, up);
+            let outside = store.levels.outside(sun, under, stated, bright, &usual, up);
+            // (what the sun is taken to be, told as it changes: from where, and how high, in steps of five degrees)
+            let said = match (&in_sky, sun, under) {
+                (Some(Some(_)), _, _) => 1,
+                (_, Some(_), _) => 2,
+                (_, None, Some(_)) => 3,
+                _ => 0,
+            };
+            let degrees = sun.map(|sun| sun.towards).or(under_way).map_or(0, |way| {
+                (height(way).clamp(-1.0, 1.0).asin().to_degrees() / 5.0).round() as i32 * 5
+            });
+            if std::mem::replace(&mut self.sun_said, (said, degrees)) != (said, degrees) {
+                let from =
+                    ["none", "seen in the sky", "told or found", "followed under the horizon"];
+                specter_core::say!(
+                    "sun: {} at {degrees} degrees; its light {:.1} lux, the sky's {:.5} cd/m²",
+                    from[said],
+                    brightness(outside.sun),
+                    brightness(outside.sky)
+                );
+            }
+            // The sky's light from the air: for the sun where it is, also followed under the horizon; on a night that
+            // nothing tells the sun of, for one far under it, where only the night's own light is left
+            let strength = brightness(outside.sky);
+            let dark = strength * std::f32::consts::PI < DARK;
+            let air_sun =
+                sun.map(|sun| sun.towards).or(under_way).or_else(|| dark.then(|| up.map(|x| -x)));
+            let air_fit = air_sun.map_or(0.0, |towards| {
+                self.skylight.follow((0..3).map(|i| towards[i] * up[i]).sum());
+                self.skylight.sky.as_ref().map_or(0.0, |sky| strength / sky.mean.max(1e-12))
+            });
+            // (told now and then: for which sun the air's table is, and which it is asked for)
+            self.air_told = (self.air_told + 1) % 300;
+            if self.air_told == 0 {
+                let degrees = |sine: f32| sine.clamp(-1.0, 1.0).asin().to_degrees();
+                specter_core::say!(
+                    "air: for a sun at {:.1} degrees, its table made for {:.1}, fit {:.3e}",
+                    air_sun.map_or(f32::NAN, |way| degrees(height(way))),
+                    self.skylight.sky.as_ref().map_or(f32::NAN, |sky| degrees(sky.height)),
+                    air_fit
+                );
+            }
+            // Where the stars are: from how the sky turns and where the sun is on it, while that is known; then turned on
+            // as it turned; and where nothing ever told, as `STARS_TURN` guesses
+            let star_axes =
+                match (sun.map(|sun| sun.towards).or(under_way), self.sun_in_sky.turning()) {
+                    (Some(towards), Some((axis, rate))) => {
+                        let axes = stars::among(axis, towards);
+                        self.star_sky = Some((axes, axis, rate, seconds));
+                        axes
+                    }
+                    _ => {
+                        let (axes, axis, rate, when) = self.star_sky.unwrap_or_else(|| {
+                            let north: [f32; 3] = [0.0, 1.0, 0.0];
+                            let flat =
+                                normalized(std::array::from_fn(|i| north[i] - north[1] * up[i]));
+                            let (sin, cos) = STARS_POLE.sin_cos();
+                            let pole: [f32; 3] =
+                                std::array::from_fn(|i| up[i] * sin + flat[i] * cos);
+                            let axis = pole.map(|x| -x);
+                            let east = normalized(cross3(pole, up));
+                            (stars::among(axis, east), axis, STARS_TURN, 0.0)
+                        });
+                        let angle = rate * (seconds - when) as f32;
+                        axes.map(|way| turned(way, axis, angle))
+                    }
+                };
+            let star_height =
+                air_sun.map_or(-1.0, |towards| (0..3).map(|i| towards[i] * up[i]).sum::<f32>());
+            let stars_on =
+                if self.stars.address != 0 && star_height < STARS_UNDER { 1.0 } else { 0.0 };
+            if let Some(sky) = self.skylight.sky.as_ref().filter(|_| air_fit > 0.0)
+                && slot.air_made != Some(self.skylight.made)
+            {
+                let bytes: &[u8] = bytemuck::cast_slice(&sky.table);
+                match slot.air.bytes() {
+                    Some(to) => to[..bytes.len()].copy_from_slice(bytes),
+                    None => return Err(Error("memory the CPU cannot reach".into())),
+                }
+                slot.air_made = Some(self.skylight.made);
+            }
             if std::mem::replace(&mut self.outside, outside) != outside {
                 self.summed.0 = 1;
             }
@@ -1436,6 +1609,10 @@ impl Renderer {
                 sun_fading: sun.map_or(0.0, |sun| {
                     (lately(sun.style) - flicker(sun.style)).abs() / flicker(sun.style).max(0.01)
                 }),
+                outdoor: brightness(outside.sun) + std::f32::consts::PI * brightness(outside.sky),
+                sky_sun_was: self.sky_aim.map_or([0.0; 3], |(way, _)| way),
+                sky_sun_half: self.sky_aim.map_or(0.0, |(_, light)| light * 0.5),
+                sky_spare: 0,
                 exposure,
                 held: self.held,
                 glare_count,
@@ -1464,6 +1641,20 @@ impl Renderer {
                 paths: images.paths.address,
                 blur_tiles: self.blurs.as_ref().map_or(0, |blurs| blurs.tiles.address),
                 blurred: self.blurs.as_ref().map_or(0, |blurs| blurs.blurred.address),
+                air: if air_fit > 0.0 { slot.air.address } else { 0 },
+                air_up: up,
+                air_fit,
+                air_sun: air_sun.unwrap_or(up),
+                air_unused: 0,
+                stars: self.stars.address,
+                star_cells: self.star_cells,
+                stars_x: star_axes[0],
+                stars_on,
+                stars_y: star_axes[1],
+                stars_wide: STAR_WIDE * 2.0 * camera.tangent[1] / traced[1] as f32,
+                stars_z: star_axes[2],
+                stars_unused: 0,
+                stars_depth: self.stars_depth,
                 optics: 0,
                 seeing,
             };
@@ -1548,6 +1739,7 @@ impl Renderer {
             device.cmd_fill_buffer(commands, self.state.raw, 4 + 4 * u64::from(number & 1), 4, 0);
             device.cmd_fill_buffer(commands, self.state.raw, GLOWS, 4, 0);
             device.cmd_fill_buffer(commands, self.state.raw, SKY_SUN, 4, 0);
+            device.cmd_fill_buffer(commands, self.state.raw, SKY_MIDDLE, 16, 0);
             device.cmd_fill_buffer(commands, self.meter_counts.raw, 0, METER + SPOTTED, 0);
             if looking {
                 device.cmd_fill_buffer(commands, self.looked.raw, 0, LOOKED, 0);
@@ -1706,6 +1898,11 @@ impl Renderer {
                 let brightest =
                     [vk::BufferCopy::default().src_offset(SKY_SUN).dst_offset(METER + 4).size(4)];
                 device.cmd_copy_buffer(commands, self.state.raw, slot.metered.raw, &brightest);
+                let middle = [vk::BufferCopy::default()
+                    .src_offset(SKY_MIDDLE)
+                    .dst_offset(METER + 12)
+                    .size(16)];
+                device.cmd_copy_buffer(commands, self.state.raw, slot.metered.raw, &middle);
                 let (middle, from) = self.sight.middle_at();
                 let middle_copy =
                     [vk::BufferCopy::default().src_offset(from).dst_offset(METER + 8).size(4)];
@@ -1891,6 +2088,9 @@ impl Slot {
             let usage = vk::BufferUsageFlags::TRANSFER_DST;
             let metered = gpu.buffer("metered", METERED_SIZE, usage, MemoryLocation::GpuToCpu)?;
             let looked = gpu.buffer("looked", LOOKED, usage, MemoryLocation::GpuToCpu)?;
+            let size = (air::ROWS * air::COLUMNS * air::EACH * 4) as u64;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let air = gpu.buffer("air", size, usage, MemoryLocation::CpuToGpu)?;
             Ok(Slot {
                 pool,
                 commands,
@@ -1909,6 +2109,8 @@ impl Slot {
                 looked,
                 looking: false,
                 thought: 0,
+                air,
+                air_made: None,
             })
         }
     }
@@ -1946,6 +2148,7 @@ impl Drop for Renderer {
                 slot.shiners,
                 slot.glares,
                 slot.looked,
+                slot.air,
             ]);
             slot.held.buffers.extend(slot.lamps.retire());
             store.free(&mut slot.held);
@@ -1959,6 +2162,7 @@ impl Drop for Renderer {
         gpu.free(std::mem::take(&mut self.state));
         gpu.free(std::mem::take(&mut self.meter_counts));
         gpu.free(std::mem::take(&mut self.looked));
+        gpu.free(std::mem::take(&mut self.stars));
         let retired = self.cells.retire().into_iter().chain(self.caustics.retire());
         for buffer in retired.chain(self.sight.retire()) {
             gpu.free(buffer);
@@ -1999,4 +2203,48 @@ impl Drop for Renderer {
             device.destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
+}
+
+/// Where the stars were last known to be (`stars::among`), the axis the sky turns about, how fast, and when.
+type StarSky = ([[f32; 3]; 3], [f32; 3], f32, f64);
+
+/// The stars and their cells on the card, in memory the CPU wrote once: the buffer, and where the cells begin in it.
+fn star_table(gpu: &Gpu) -> Result<(Buffer, u64)> {
+    let all = stars::stars();
+    let list: Vec<f32> = all
+        .stars
+        .iter()
+        .flat_map(|star| star.way.into_iter().chain([star.unused]).chain(star.light))
+        .collect();
+    let (first, then): (&[u8], &[u8]) =
+        (bytemuck::cast_slice(&list), bytemuck::cast_slice(&all.cells));
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+    let size = (first.len() + then.len()) as u64;
+    let mut buffer = gpu.buffer("stars", size, usage, MemoryLocation::CpuToGpu)?;
+    let address = buffer.address;
+    match buffer.bytes() {
+        Some(to) => {
+            to[..first.len()].copy_from_slice(first);
+            to[first.len()..first.len() + then.len()].copy_from_slice(then);
+        }
+        None => return Err(Error("memory the CPU cannot reach".into())),
+    }
+    Ok((buffer, address + first.len() as u64))
+}
+
+/// `way` turned by `angle` about `axis` by the right hand (Rodrigues).
+fn turned(way: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    let along = (0..3).map(|i| way[i] * axis[i]).sum::<f32>();
+    let across = cross3(axis, way);
+    std::array::from_fn(|i| way[i] * cos + across[i] * sin + axis[i] * along * (1.0 - cos))
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalized(a: [f32; 3]) -> [f32; 3] {
+    let length = (0..3).map(|i| a[i] * a[i]).sum::<f32>().sqrt();
+    if length > 1e-6 { a.map(|x| x / length) } else { [1.0, 0.0, 0.0] }
 }

@@ -580,10 +580,15 @@ void main(uint3 id : SV_DispatchThreadID)
         if (frame->view == VIEW_COLOR)
             sight.clear = Bands(1 / (eta * eta));
     }
-    if (sight.look(LAYER_HELD) && sight.look(LAYER_WORLD | LAYER_OPENING) && sight.look(LAYER_FAR))
+    // (one walk for all three layers, in turn: so the kernel holds one copy of it)
+    bool through = true;
+    [loop]
+    for (uint step = 0; step < 3 && through; step++)
+        through = sight.look(step == 0 ? LAYER_HELD : step == 1 ? LAYER_WORLD | LAYER_OPENING : LAYER_FAR);
+    if (through)
     {
         sight.found = sight.found + sight.clear
-            * (frame->view == VIEW_COLOR ? skyBands(sight.along) : lightBands(skyAt(sight.along)));
+            * (frame->view == VIEW_COLOR ? skyBands(sight.along) + sunSeen(sight.along) + starsSeen(sight.along) : lightBands(skyAt(sight.along)));
         if (sight.clear.brightness() > sight.guide.weight)
             sight.guide.any = false;
     }

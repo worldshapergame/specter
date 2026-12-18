@@ -23,6 +23,7 @@ pub mod screen;
 mod shelf;
 mod sight;
 mod sky_sun;
+mod skylight;
 mod spare;
 mod store;
 mod textures;

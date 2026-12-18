@@ -277,6 +277,15 @@ void main(uint3 id : SV_DispatchThreadID)
     // square. Once the count is twice STEADY, the newest counts for 1/STEADY of it, as when all counted alike; after a
     // move, for 1/MEMORY)
     known.count = min(known.count + 1, 2 * STEADY - 1);
+    // Where the light outside is another than when this patch last learnt, as much of what it found is gone as that
+    // light is less than the other, the brighter, of the two: so a sunset or a jump to night is not lit by the day for
+    // long after. It goes on from there as if it had been looked at so few times that each look counts for that much
+    float outdoorLost = outdoorGone(known.outdoor);
+    if (outdoorLost > 0)
+    {
+        known.outdoor = frame->outdoor;
+        known.count = min(known.count, max(2 / outdoorLost - 1, 1));
+    }
     // Where a light just changed, what was found before soon counts for nothing. That news goes from patch to patch, and
     // gets old on the way
     float trend = 0.98 * given.change / max(rest.brightness() + given.moving.brightness(), 1e-9);

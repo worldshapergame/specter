@@ -4,13 +4,19 @@
 //
 // Each group keeps its brightest, as one number that is the larger the brighter: the logarithm of its brightness above
 // (2^-16 to 2^16, LEVELS a stop), its way below (two times WAY_BITS, folded onto an octahedron); the largest of all
-// groups is kept in `State.skySun`.
+// groups is kept in `State.skySun`. Near where it was seen before, the middle of all that is at least half as bright is
+// summed up in `State.skyMiddle`: that is where the sun is taken to be.
 import scene;
 
 static const uint STEP = 4;
 static const uint WAY_BITS = 9;
 static const float LEVELS = 256;
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// How far from where the brightest was last seen what is as bright is taken for the same sun: the cosine of 30 degrees.
+// (Many games paint a sun as a disc many degrees wide and as bright all over: its brightest square is anywhere on it,
+// and goes from one side to the other as nothing moves. Its middle stays where it is)
+static const float NEAR = 0.866;
+static const float MIDDLE_ONE = 1024;
 
 groupshared uint most[64];
 
@@ -31,6 +37,7 @@ uint folded(float3 way)
 void main(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
 {
     uint key = 0;
+    int4 middle = 0;
     if (frame->sky >= 0)
     {
         Texture2D t = textures[NonUniformResourceIndex(frame->sky)];
@@ -62,13 +69,25 @@ void main(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
                     mean += t.SampleLevel(smooth, corner / size, 0).rgb / 4;
                 }
                 float light = dot(mean, LUMA);
+                way = normalize(way);
                 if (light > 0)
                 {
                     uint level = uint(clamp((log2(light) + 16) * LEVELS, 1, 8191));
-                    key = (level << (2 * WAY_BITS + 1)) | folded(normalize(way));
+                    key = (level << (2 * WAY_BITS + 1)) | folded(way);
                 }
+                if (frame->skySunHalf > 0 && light >= frame->skySunHalf && dot(way, frame->skySunWas) >= NEAR)
+                    middle = int4(int3(round(way * MIDDLE_ONE)), 1);
             }
         }
+    }
+    // (the middle's sum, a wave at a time)
+    int4 sum = WaveActiveSum(middle);
+    if (WaveIsFirstLane() && sum.w > 0)
+    {
+        InterlockedAdd(frame->state->skyMiddle.x, sum.x);
+        InterlockedAdd(frame->state->skyMiddle.y, sum.y);
+        InterlockedAdd(frame->state->skyMiddle.z, sum.z);
+        InterlockedAdd(frame->state->skyMiddle.w, sum.w);
     }
     most[index] = key;
     GroupMemoryBarrierWithGroupSync();

@@ -53,6 +53,11 @@ const STEEP: f32 = 4.3;
 /// How bright games draw the sky of a clear day, white being 1.
 const DAY_SKY: f32 = 0.4;
 
+/// How much darker than it is a game may draw its sky: by its own exposure in a bright place, where that was not found
+/// and made 1 (two stops of light). Where nothing says where the sun is, what is said of the sky lifts the light of the
+/// sky seen no further than that: what a map says of its day does not make a sky that is seen dark at night day again.
+const LIFT: f32 = 4.0;
+
 /// What a light stated as `stated` has of its usual strength.
 fn part(stated: f32, usual: f32) -> f32 {
     (stated / usual.max(1e-6)).clamp(0.0, 1.0)
@@ -72,9 +77,53 @@ fn sun_at(height: f32) -> f32 {
     if height <= 0.0 { 0.0 } else { 127_500.0 * (-0.21 / height).exp() }
 }
 
-/// And lux from the rest of that sky on a surface facing up.
+/// And lux from the rest of that sky on a surface facing up (Krochmann and Seidl's clear sky, 0.8 + 15.5 sqrt(sin h)
+/// klux); with the sun under the horizon, all the light there is on level ground from it, through the twilight (as
+/// [`DUSK`] has it). The clear sky's formula is fitted to suns higher than a few degrees and rises without end at the
+/// horizon, so below [`LOW`] degrees it is taken straight in the logarithm from the horizon's to its own.
 fn sky_at(height: f32) -> f32 {
-    800.0 + 15_500.0 * height.max(0.0).sqrt()
+    let day = |height: f32| 800.0 + 15_500.0 * height.sqrt();
+    let degrees = height.clamp(-1.0, 1.0).asin().to_degrees();
+    if degrees >= LOW {
+        return day(height);
+    }
+    if degrees >= 0.0 {
+        let (low, high) = (DUSK[0].1, day(LOW.to_radians().sin()).log10());
+        return 10_f32.powf(low + (high - low) * degrees / LOW);
+    }
+    let at = DUSK.iter().position(|(below, _)| degrees >= *below).unwrap_or(DUSK.len() - 1).max(1);
+    let ((high, more), (low, less)) = (DUSK[at - 1], DUSK[at]);
+    // (straight between them in the logarithm, and on as the last two go past the last: the sun's part runs out)
+    10_f32.powf(more + (less - more) * (degrees - high) / (low - high))
+}
+
+/// Under so many degrees the clear sky's formula does not hold.
+const LOW: f32 = 5.0;
+
+/// The light on level ground from a clear sky without a moon, with the sun so many degrees under the horizon, in log10
+/// lux: the published figures (the U.S. Naval Observatory's Circular 171, MacInnis, Koomen 1952, Kimball 1916; places
+/// differ by up to about twice). At the horizon it meets [`sky_at`]'s clear day (800 lux, within the figures' 490 to
+/// 1060).
+const DUSK: [(f32, f32); 8] = [
+    (0.0, 2.903),
+    (-1.85, 2.38),
+    (-3.0, 1.95),
+    (-6.0, 0.53),
+    (-8.0, -0.46),
+    (-10.0, -1.37),
+    (-12.0, -2.1),
+    (-18.0, -3.19),
+];
+
+/// What a clear night sky gives without the sun or a moon, in lux on level ground: the air's own glow, the light
+/// scattered between the planets, and the stars (about 2e-4 candela per square meter all over).
+const NIGHT: f32 = 0.001;
+
+/// How the light from outside goes from what a game says of its day to the twilight as it is measured, by the sine of
+/// the sun's height: all the game's from 10 degrees up, all the twilight's from 6 degrees down.
+fn into_night(height: f32) -> f32 {
+    let t = ((0.17 - height) / 0.27).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// A sun that is not stated is taken to stand this high: its sine.
@@ -179,10 +228,14 @@ impl Levels {
     /// The light from outside, by everything that tells of it: the sun, what the sky is said to send down, and how bright
     /// its `picture` is on average, white being 1. Makers state the second as it suits a place, and often next to nothing
     /// under a blue sky; but what one sees there is what lights the place. The brightest of the three says what time of
-    /// day it is, and beside it the others are as the game has them. `up`: which way is up where the sun is told of.
+    /// day it is, and beside it the others are as the game has them. Where the sun's height is known (`under`: the sine of
+    /// that of a sun followed down under the horizon), from dusk on that says it: the twilight is as bright as it is
+    /// measured to be. Where it is not, what is said lifts the light of a sky seen no more than [`LIFT`]. A sky that is
+    /// there at all gives at least a night's light. `up`: which way is up where the sun is told of.
     pub fn outside(
         self,
         sun: Option<&Sun>,
+        under: Option<f32>,
         sky: Option<[f32; 3]>,
         picture: f32,
         usual: &Usual,
@@ -193,13 +246,29 @@ impl Levels {
         let color = sky.filter(|_| stated > 0.0).unwrap_or([1.0; 3]);
         match self {
             Levels::Real => {
-                let height = sun.map_or(HEIGHT, |sun| dot(sun.towards, up));
+                let known = sun.map(|sun| dot(sun.towards, up)).or(under);
+                let height = known.unwrap_or(HEIGHT);
                 let of_sun = part(brightness(strength), usual.sun);
-                let of_sky = part(stated, usual.sky).max(part(picture, DAY_SKY));
+                let (said, seen) = (part(stated, usual.sky), part(picture, DAY_SKY));
+                let of_sky = if known.is_some() || picture <= 0.0 {
+                    said.max(seen)
+                } else {
+                    seen.max(said.min(seen * LIFT.powf(1.0 / STEEP)))
+                };
                 let day = of_sun.max(of_sky).powf(STEEP - 1.0);
+                let mut sky_lux = sky_at(height) * of_sky * day;
+                if known.is_some() {
+                    // (in the logarithm: the two lie decades apart)
+                    let night = into_night(height);
+                    let (game, real) = (sky_lux.max(1e-30).ln(), sky_at(height).ln());
+                    sky_lux = (game * (1.0 - night) + real * night).exp();
+                }
+                if known.is_some() || said > 0.0 || seen > 0.0 {
+                    sky_lux += NIGHT;
+                }
                 Outside {
                     sun: as_bright(strength, sun_at(height) * of_sun * day),
-                    sky: as_bright(color, sky_at(height) / PI * of_sky * day),
+                    sky: as_bright(color, sky_lux / PI),
                 }
             }
             Levels::Game => Outside {
@@ -254,13 +323,14 @@ mod tests {
     fn a_day_and_a_night() {
         let usual = Usual::default();
         let facing = |height, strength| {
-            Levels::Real.outside(Some(&sun(height, strength)), None, 0.0, &usual, UP).sun[0]
+            Levels::Real.outside(Some(&sun(height, strength)), None, None, 0.0, &usual, UP).sun[0]
         };
         assert!((95_000.0..105_000.0).contains(&facing(0.83, 5.0)));
         assert!(facing(0.1, 5.0) < 0.2 * facing(0.83, 5.0) && facing(-0.1, 5.0) == 0.0);
         // Moonlight
         assert!((0.05..1.0).contains(&facing(0.83, PI / 18.0)));
-        let sky = |sky| Levels::Real.outside(None, Some([sky; 3]), 0.0, &usual, UP).sky[0] * PI;
+        let sky =
+            |sky| Levels::Real.outside(None, None, Some([sky; 3]), 0.0, &usual, UP).sky[0] * PI;
         assert!((13_000.0..17_000.0).contains(&sky(0.5)) && sky(0.02) < 0.1 && sky(0.0) == 0.0);
     }
 
@@ -269,7 +339,7 @@ mod tests {
         let usual = Usual::default();
         let noon = sun(0.83, 5.0);
         let sky = |sun, stated: f32, picture| {
-            Levels::Real.outside(sun, Some([stated; 3]), picture, &usual, UP).sky[0]
+            Levels::Real.outside(sun, None, Some([stated; 3]), picture, &usual, UP).sky[0]
         };
         // A day, whatever it is said to send down, or whether there is a sun
         assert!(sky(Some(&noon), 0.01, 0.5) > 4000.0 && sky(None, 0.0, 0.5) > 4000.0);
@@ -277,6 +347,47 @@ mod tests {
         assert!(sky(None, 0.0, 0.007) < 0.01 && sky(Some(&noon), 0.0, 0.007) < 100.0);
         // It is never made darker than it is said to be
         assert_eq!(sky(Some(&noon), 0.4, 0.1), sky(Some(&noon), 0.4, 0.0));
+        // But a sky seen dark at night is night, however bright the map says its day is
+        let night = sky(None, 0.5, 0.007);
+        assert!(night > 0.0 && night < 0.01 && sky(None, 0.5, 0.0) > 4000.0, "{night}");
+    }
+
+    #[test]
+    fn dusk_and_night_are_as_measured() {
+        let usual = Usual::default();
+        let below = |degrees: f32| degrees.to_radians().sin();
+        // Lux on level ground, from a sun told of that has gone down, and from one followed down under the horizon
+        let told = |degrees| {
+            let low = sun(below(degrees), 5.0);
+            Levels::Real.outside(Some(&low), None, Some([0.4; 3]), 0.4, &usual, UP).sky[0] * PI
+        };
+        let followed = |degrees| {
+            Levels::Real.outside(None, Some(below(degrees)), Some([0.4; 3]), 0.005, &usual, UP).sky
+                [0]
+                * PI
+        };
+        for (degrees, low, high) in
+            [(-3.0, 50.0, 130.0), (-6.0, 2.3, 4.5), (-12.0, 0.005, 0.012), (-18.0, 0.001, 0.003)]
+        {
+            for (lux, how) in [(told(degrees), "told"), (followed(degrees), "followed")] {
+                assert!((low..high).contains(&lux), "{how} {degrees}: {lux}");
+            }
+        }
+        // Deep night: the night sky's own light, and no less
+        assert!((0.001..0.0012).contains(&told(-40.0)), "{}", told(-40.0));
+        // From day into night without a step
+        let mut last = told(30.0);
+        for tenth in (-300..300).rev() {
+            let now = told(tenth as f32 / 10.0);
+            assert!(
+                now <= last * 1.05 && now > last * 0.6,
+                "{}: {last} to {now}",
+                tenth as f32 / 10.0
+            );
+            last = now;
+        }
+        // Noon as before
+        assert!(told(-90.0) < 0.0012 && told(56.0) > 10_000.0);
     }
 
     #[test]
@@ -300,8 +411,8 @@ mod tests {
         let mut high = sun(0.83, 5.0);
         // (the same sun in a world whose up is y)
         high.towards = [high.towards[0], high.towards[2], 0.0];
-        let z = Levels::Real.outside(Some(&sun(0.83, 5.0)), None, 0.0, &usual, UP).sun[0];
-        let y = Levels::Real.outside(Some(&high), None, 0.0, &usual, [0.0, 1.0, 0.0]).sun[0];
+        let z = Levels::Real.outside(Some(&sun(0.83, 5.0)), None, None, 0.0, &usual, UP).sun[0];
+        let y = Levels::Real.outside(Some(&high), None, None, 0.0, &usual, [0.0, 1.0, 0.0]).sun[0];
         assert!((z - y).abs() < 1e-3 * z);
     }
 
@@ -332,7 +443,7 @@ mod tests {
         let mut low = sun(0.5, 4.0);
         low.strength = [4.0, 2.0, 1.0];
         let [red, green, blue] =
-            Levels::Real.outside(Some(&low), None, 0.0, &Usual::default(), UP).sun;
+            Levels::Real.outside(Some(&low), None, None, 0.0, &Usual::default(), UP).sun;
         assert!((red / green - 2.0).abs() < 1e-4 && (green / blue - 2.0).abs() < 1e-4);
     }
 

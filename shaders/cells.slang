@@ -21,6 +21,20 @@ static const float MEMORY = 64;
 static const float NEAR = 256;
 static const float LEAST = 16;
 
+// Below how many lux outside two levels are told apart, and by how much of the brighter they must differ to be
+static const float OUTDOOR_LEAST = 1e-4;
+static const float OUTDOOR_APART = 0.02;
+
+// How much of what a patch learnt, while the light outside was `was` lux, the light outside now no longer has: 0 while
+// the two are within OUTDOOR_APART of each other (as where the sky's picture is measured a little otherwise as the eye
+// turns), else the share of the brighter that the darker lacks
+float outdoorGone(float was)
+{
+    float now = frame->outdoor;
+    float gone = 1 - (min(now, was) + OUTDOOR_LEAST) / (max(now, was) + OUTDOOR_LEAST);
+    return gone > OUTDOOR_APART ? gone : 0;
+}
+
 float cellSize(float3 place)
 {
     return LEAST * exp2(floor(log2(max(distance(place, frame->eye.position), NEAR) / NEAR)));

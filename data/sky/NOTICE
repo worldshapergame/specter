@@ -1,0 +1,4 @@
+stars.bin: the stars of the Yale Bright Star Catalogue, 5th revised edition (Hoffleit and Warren 1991; NASA ADC / CDS
+VizieR catalogue V/50), whose numbers are in the public domain: brightest first, each its J2000 right ascension and
+declination (radians), its V magnitude and its colour temperature from its B-V (Ballesteros 2012, EPL 97, 34008; 5800 K
+where it has none). Little-endian: 4 bytes of header, a u32 version (2), a u32 count, then count times four f32.

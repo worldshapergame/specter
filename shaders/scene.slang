@@ -246,6 +246,7 @@ struct Known
     float3 anchor; // where that is judged from
     float trend; // how much of `rest` is about to be another, because a light is
     Bands moving; // what falls there from lamps that move, over other surfaces
+    float outdoor; // how bright the light outside was, in lux, when it was last learnt for: `Frame`'s `outdoor`
 };
 
 // And what came of it, for all who meet it.
@@ -491,6 +492,12 @@ struct State
     // Where the eye was half the time light is gathered for ago, and all of it, as it turns its own way while the head
     // turns; and as it turns with the head, as it does for what the viewer holds: shaders/hand.slang, for this frame
     Eye blurEyes[4];
+    // How much of the picture of the sky is plain, gradients that are painted with nothing in front (shaders/sky.slang):
+    // where it is, the air's own light stands in for it
+    float skyPlain;
+    // The middle of the sun the sky's picture shows: the sum of the ways of its squares as bright as `Frame.skySunHalf`
+    // at least, near `Frame.skySunWas`, MIDDLE_ONE to one, and how many (shaders/sky_sun.slang)
+    int4 skyMiddle;
 };
 
 static const uint HANDS = 8;
@@ -521,6 +528,15 @@ struct Seeing
     float3 rods; // what the rods see, of each of what they take of light
     float knee;  // lightness from here on is rolled into the screen's white
     float shown; // what the screen's light is multiplied by at last
+};
+
+// A star: its way among the stars (x toward the equinox, z toward the north celestial pole), and its light outside the
+// air on a surface facing it. As specter_core::stars::Star.
+struct Star
+{
+    float3 way;
+    float unused;
+    Bands light;
 };
 
 struct Frame
@@ -556,6 +572,10 @@ struct Frame
     Seen* shines;   // what mirrors: with the pixel each is for over its layer
     uint lampsFixed; // the lamps from there on come, go and move
     float sunFading; // by how much of itself the sun was another a few frames ago
+    float outdoor;   // how bright the light outside is, in lux: the sun's on what faces it, and the sky's on the ground
+    float3 skySunWas; // where the brightest of the sky's picture was last seen
+    float skySunHalf; // and half its brightness there: 0 where the middle of what is that bright is not looked for
+    uint skySpare;    // (so what follows stays on eight bytes)
     float exposure; // what light is multiplied by to be shown, where 1 is white
     float held;     // and what it is multiplied by in the traced picture
     uint glareCount; // how many triangles all glares have together
@@ -592,6 +612,27 @@ struct Frame
     // For each tile of the shown picture, the longest of those in it, in shown pixels
     float4* blurTiles;
     float4* blurred; // what the blur makes of each shown pixel
+    // The sky's light from the air for where the sun is (specter_core::air's table: AIR_ROWS by AIR_COLUMNS ways, each
+    // the light but what the haze scatters once, then that for a phase of 1), or nothing; which way is up for it; what
+    // its light is multiplied by to send down what the sky does, 0 where the sky's picture is kept; and the way to the
+    // sun it is for, also under the horizon
+    float4* air;
+    float3 airUp;
+    float airFit;
+    float3 airSun;
+    uint airUnused;
+    // The stars (specter_core::stars), or nothing; the cells of the sky they are listed in, then the lists; the three
+    // ways in the world toward the equinox, toward right ascension 6 hours and toward the north celestial pole; how much
+    // they show (0 in the day); how wide each is seen, in radians; and what the air takes of starlight from straight up
+    Star* stars;
+    uint* starCells;
+    float3 starsX;
+    float starsOn;
+    float3 starsY;
+    float starsWide;
+    float3 starsZ;
+    uint starsUnused;
+    Bands starsDepth;
     Optics* optics;    // what the eye or the camera does to the picture; read where FRAME_OPTICS says so
     Seeing seeing;     // how light looks, in the scene and then on the screen (appearance.slang)
 
