@@ -18,6 +18,7 @@
 | [PBRify](https://github.com/Kim2091/PBRify_Remix) by Kim2091: the DAT upscaler `4x-PBRify_UpscalerV4`, its weights halved in `data/upscale/dat.bin` by `tools/matter/export_dat.py` | Draws the textures seen most, finer still, in the card's spare time | CC0 |
 | [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) | Ray Reconstruction and Frame Generation; optional, fetched by whoever builds it, not in this repository | [NVIDIA RTX SDKs licence](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt) |
 | [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | FSR Frame Generation; its headers at build time, its signed libraries loaded when Specter runs; optional, fetched by whoever builds it, not in this repository | MIT |
+| Anorix | Works on the cleaned picture; optional, loaded from an `anorix` folder beside Specter's DLLs when Specter runs. Not in this repository; a release may carry it. What is in its folder keeps its own licences (NVIDIA's DLSS Neural Rendering library, ZLUDA, kernels from GPL-3 code) | its own |
 
 DXVK's own licence and those of what it includes are in `third_party/dxvk`.
 
@@ -25,4 +26,4 @@ DXVK's own licence and those of what it includes are in `third_party/dxvk`.
 
 - No leaked source code of any game or engine, and nothing written from it.
 - No code under the GPL or another licence that would bind all of Specter.
-- No vendor binaries, game files or keys in this repository.
+- No vendor binaries, game files or keys in this repository; nothing of Anorix or ZLUDA either (only a release made with `--anorix` carries them, beside Specter's DLLs).

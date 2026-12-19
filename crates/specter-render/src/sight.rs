@@ -293,7 +293,7 @@ impl Sight {
         let lens = sight::Camera {
             sensor: sensor / 1000.0,
             pixels,
-            f_number: sight::WIDEST,
+            f_number: f64::from(options.f_number.max(0.7)),
             blades: options.blades,
             ghosts: options.ghosts,
         };

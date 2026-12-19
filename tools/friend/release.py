@@ -12,6 +12,7 @@ specter-gmod.zip (Windows), specter-gmod.tar.gz (Linux), and the two installers.
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -35,6 +36,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("build", nargs="?", default=str(ROOT / "runs/play/landed"))
     ap.add_argument("--notes")
+    ap.add_argument("--anorix", default=os.environ.get("SPECTER_ANORIX_DIR") or str(ROOT / "runs/anorix"))
     ap.add_argument("--dry", action="store_true", help="say what it would put out, and put out nothing")
     args = ap.parse_args()
 
@@ -51,7 +53,7 @@ def main():
     tag = "v" + ".".join(map(str, numbers))
 
     out = ROOT / "runs/friend/specter-gmod.zip"
-    print(run(sys.executable, str(FRIEND / "package.py"), args.build, "--out", str(out)))
+    print(run(sys.executable, str(FRIEND / "package.py"), args.build, "--out", str(out), "--anorix", args.anorix))
     tarred = out.with_name("specter-gmod.tar.gz")
 
     if args.notes:

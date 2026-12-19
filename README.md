@@ -52,7 +52,7 @@ for the screen (vertical sync); both are in the menu's "Frames" section (`SPECTE
 `SPECTER_CAP_RATE` for a cap of your own). The frame cap paces the game with NVIDIA Reflex where the card has it, AMD
 Anti-Lag 2 where that is there, and Specter's own timer elsewhere.
 
-- **Frame warp** (`SPECTER_WARP`): just before a frame is shown it is turned to where the mouse points then, so turning
+- **Frame warp** (`SPECTER_WARP=on`): just before a frame is shown it is turned to where the mouse points then, so turning
   answers at the rate frames are shown. Things held in the hands and the game's panels stay put.
 - **Frame generation** (`SPECTER_FRAMEGEN`: auto, off, 2x, 3x, 4x): frames made between the game's own. Auto makes only
   as many as reach the cap, none while the game does by itself. `SPECTER_FRAMEGEN_BY` says who makes them:
@@ -101,6 +101,14 @@ For AMD FSR Frame Generation, get [AMD's FidelityFX SDK](https://github.com/GPUO
 (2.x), name its folder in `SPECTER_FSR_SDK` before `cargo build`, and put `amd_fidelityfx_loader_vk.dll` and
 `amd_fidelityfx_framegeneration_vk.dll` from its `Kits/FidelityFX/signedbin` beside the DLLs, or name that folder in
 `SPECTER_FSR`. Only its headers are built in.
+
+For Anorix, a runtime of its own that is not in this repository, put its folder as `anorix` beside the two DLLs (a
+release may carry it). Without it Specter builds and runs all the same. In the menu (numpad 8) `SPECTER_ANORIX` is auto (NVIDIA's
+Ray Reconstruction where the card has it, else Anorix), on or off, `SPECTER_ANORIX_STACK` runs each picture through it
+once or twice, and `SPECTER_ANORIX_MODE` is its preset, 1 to 8. Where Ray Reconstruction is ready and not turned off, it
+cleans the traced picture first and Anorix's network then works on that clean picture: it makes a clean picture look
+better, and does not take the noise out of a traced one by itself. Every pixel is traced while it is on, whatever
+`SPECTER_SCALE` says.
 
 `target/release/d3d9_probe <d3d9.dll> <out.bmp>` draws a few frames through any `d3d9.dll` without a game, which is the
 quickest check that a build works.

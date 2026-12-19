@@ -170,7 +170,7 @@ impl Choices {
             cap: on("SPECTER_FRAMECAP"),
             rate,
             low_latency: on("SPECTER_LOW_LATENCY"),
-            warp: on("SPECTER_WARP"),
+            warp: var("SPECTER_WARP").is_some_and(|value| value != "off"),
             generate,
             by,
         }
@@ -462,9 +462,10 @@ mod tests {
                 pairs.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone())
             })
         };
-        // Nothing set: the defaults, vsync and the cap at the screen's rate, frames between to fill up to it
+        // Nothing set: the defaults, vsync and the cap at the screen's rate, frames between to fill up to it, no warp
         let plain = with(&[]);
-        assert!(plain.vsync && plain.cap && plain.low_latency && plain.warp);
+        assert!(plain.vsync && plain.cap && plain.low_latency && !plain.warp);
+        assert!(with(&[("SPECTER_WARP", "on")]).warp && !with(&[("SPECTER_WARP", "off")]).warp);
         assert_eq!((plain.rate, plain.generate, plain.by), (None, Generate::Auto, By::Auto));
         let off = with(&[
             ("SPECTER_VSYNC", "off"),

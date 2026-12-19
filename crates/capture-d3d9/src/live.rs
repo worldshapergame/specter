@@ -51,6 +51,8 @@ struct Shared {
     lost: AtomicBool,
     /// The game has drawn its world since the last place was asked for, and had to show it as it was.
     waits: AtomicBool,
+    /// The renderer sends its pictures to the card in two halves (`Renderer::halves`).
+    halves: AtomicBool,
     /// What is in it, for telling it from all else the game draws.
     known: Mutex<Option<Arc<Known>>>,
     /// Nothing is known about the game, so there is no scene but what it draws.
@@ -151,6 +153,8 @@ struct Job {
     idle: Option<u64>,
     /// The mouse as the game read it for this frame (specter-present's `frame_input`).
     input: Option<[f64; 2]>,
+    /// What the game drew before it is on its way to the card.
+    sent: bool,
 }
 
 /// DXVK's command thread is at the place in the game's frame where the picture goes.
@@ -187,6 +191,7 @@ unsafe extern "system" fn record(
                 lamps: &job.lamps,
                 flickers: &job.flickers,
                 sun: job.haul.sun,
+                sent: job.sent,
             };
             if let Some(idle) = job.idle {
                 renderer.idle(idle);
@@ -207,6 +212,7 @@ unsafe extern "system" fn record(
             if renderer.lost() {
                 job.shared.lost.store(true, Relaxed);
             }
+            job.shared.halves.store(renderer.halves(), Relaxed);
             recorded
         })
     }));
@@ -272,6 +278,7 @@ impl Live {
             ready: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             waits: AtomicBool::new(false),
+            halves: AtomicBool::new(false),
             known: Mutex::new(None),
             stranger: game.is_none(),
         });
@@ -1137,7 +1144,13 @@ impl Live {
             }
             let input = specter_present::frame_input();
             let target = (width, height);
-            let job = Job { shared, shot, target, haul, lamps, flickers, idle, input };
+            // The first half of such a picture goes to the card before DXVK sends its own commands of this frame, which
+            // put what the game drew into the card's memory: so those go first
+            let sent = shared.halves.load(Relaxed);
+            if sent {
+                self.interop.function::<Unary<()>>(FLUSH_RENDERING_COMMANDS)(self.interop.0);
+            }
+            let job = Job { shared, shot, target, haul, lamps, flickers, idle, input, sent };
             let job = Box::into_raw(Box::new(job));
             let result = std::mem::transmute::<*const c_void, Record>(hand_in)(
                 device.0,

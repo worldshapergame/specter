@@ -4,14 +4,16 @@ same as a .tar.gz beside it for get_specter.sh (Linux, through Proton).
     python tools/friend/package.py [BUILD] [--out runs/friend/specter-gmod.zip]
 
 BUILD is the folder with d3d9.dll and specter_dxvk.dll (runs/play/landed, what passed its checks). In both, as they lie
-in the game's folder: bin/win64/ with the two DLLs, the recogniser of materials (specter_net.bin) and the two that keep
-Specter up to date (specter_update.ps1 and specter_update.sh, which are get_specter.ps1 and get_specter.sh),
-garrysmod/maps/specter_showcase.bsp, and garrysmod/addons/ with Specter glass and Specter together.
+in the game's folder: bin/win64/ with the two DLLs, the recogniser of materials (specter_net.bin), the two that keep
+Specter up to date (specter_update.ps1 and specter_update.sh, which are get_specter.ps1 and get_specter.sh), Anorix
+(from the folder --anorix names, else SPECTER_ANORIX_DIR, else runs/anorix; `--anorix none`: without it) as
+bin/win64/anorix/, garrysmod/maps/specter_showcase.bsp, and garrysmod/addons/ with Specter glass and Specter together. Anorix is loaded when Specter runs and is not linked into it; it is never in the repository.
 """
 
 import argparse
 import hashlib
 import io
+import os
 import pathlib
 import sys
 import tarfile
@@ -31,6 +33,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("build", nargs="?", default=str(ROOT / "runs/play/landed"))
     ap.add_argument("--out", default=str(ROOT / "runs/friend/specter-gmod.zip"))
+    ap.add_argument("--anorix", default=os.environ.get("SPECTER_ANORIX_DIR") or str(ROOT / "runs/anorix"))
     args = ap.parse_args()
     build, out = pathlib.Path(args.build), pathlib.Path(args.out)
     files = {f"bin/win64/{name}": build / name for name in ("d3d9.dll", "specter_dxvk.dll")}
@@ -38,6 +41,21 @@ def main():
     files["garrysmod/maps/specter_showcase.bsp"] = MAP
     files["bin/win64/specter_update.ps1"] = FRIEND / "get_specter.ps1"
     files["bin/win64/specter_update.sh"] = FRIEND / "get_specter.sh"
+    # Anorix: what Specter loads when it runs, from bin/win64/anorix beside it. (A package without it leaves the one a
+    # friend has as it is)
+    anorix = pathlib.Path(args.anorix)
+    without = args.anorix == "none"
+    for name in () if without else ("anorix_bridge.dll", "anorix_bridge_worker.dll", "specter-anorix-helper.exe",
+                                    "anorixnr_runtime.dll", "nvngx_dlssnr.dll"):
+        files[f"bin/win64/anorix/{name}"] = anorix / name
+    for part in () if without else ("zluda", "kernels", "cache/ComputeCache"):
+        folder = anorix / part
+        if not folder.is_dir():
+            sys.exit(f"{folder} is not there (for Anorix)")
+        for source in sorted(folder.rglob("*")):
+            if not source.is_file() or source.suffix.lower() in (".log", ".tmp", ".journal"):
+                continue
+            files[f"bin/win64/anorix/{source.relative_to(anorix).as_posix()}"] = source
     for place, source in files.items():
         if not source.is_file():
             sys.exit(f"{source} is not there (for {place})")

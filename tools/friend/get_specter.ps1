@@ -160,6 +160,23 @@ try {
         Copy-Item $file.FullName (Join-Path $bin $file.Name) -Force
     }
 
+    # Anorix, when the package carries it: replaced whole. The presets that come with it only where there is none of that
+    # name yet, so the player's own presets stay as they are.
+    $anorix = Join-Path $unpacked "bin\win64\anorix"
+    if (Test-Path $anorix) {
+        $to = Join-Path $bin "anorix"
+        if (Test-Path $to) { Remove-Item $to -Recurse -Force }
+        Copy-Item $anorix $to -Recurse
+    }
+    $presets = Join-Path $unpacked "bin\win64\specter_presets"
+    if (Test-Path $presets) {
+        $to = Join-Path $bin "specter_presets"
+        New-Item -ItemType Directory -Path $to -Force | Out-Null
+        foreach ($file in Get-ChildItem $presets -File) {
+            if (-not (Test-Path (Join-Path $to $file.Name))) { Copy-Item $file.FullName (Join-Path $to $file.Name) }
+        }
+    }
+
     # The recogniser of materials: Specter's settings beside it say where it lies (other settings stay as they are)
     $net = Join-Path $bin "specter_net.bin"
     if (Test-Path $net) {

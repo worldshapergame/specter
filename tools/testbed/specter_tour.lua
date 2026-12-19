@@ -8,7 +8,9 @@
 -- of theirs (`set`) or takes away;
 -- or `fire`s an input at the map's own things of a `class` (doors by default) `within` so far of `near`.
 -- A thing with `material` is painted with it, as the game's material tool does.
--- A stop with `play` is seen through the player's own eyes, hands and panels included, and `press` holds keys down there.
+-- A stop with `play` is seen through the player's own eyes, hands and panels included, and `press` holds keys down there;
+-- with `walk` the player has their feet on the ground, and walks where `press` (8: forward) sends them; `behind` sees them
+-- from so far behind. `after` is the frame the keys and the turning begin at.
 local PLAN = "specter/tour.json"
 if not file.Exists(PLAN, "DATA") then return end
 local plan = util.JSONToTable(file.Read(PLAN, "DATA"))
@@ -157,7 +159,7 @@ if SERVER then
             ready = true
             for _, thing in ipairs(plan.things or {}) do place(thing) end
         end
-        ply:SetMoveType(MOVETYPE_NOCLIP)
+        ply:SetMoveType(s.walk and MOVETYPE_WALK or MOVETYPE_NOCLIP)
         ply:SetNoTarget(true)
         ply:SetVelocity(-ply:GetVelocity())
         -- So near to what is ahead
@@ -248,7 +250,9 @@ end
 
 net.Receive("specter_stop", function() origin, angles = net.ReadVector(), net.ReadAngle() end)
 
-hook.Add("CalcView", "specter_tour", function()
+hook.Add("CalcView", "specter_tour", function(_, eyes, way)
+    local behind = stop > 0 and plan.stops[stop] and plan.stops[stop].behind
+    if behind then return { origin = eyes - way:Forward() * behind, angles = way, fov = plan.fov or 90, drawviewer = true } end
     if stop > 0 and plan.stops[stop] and not plan.stops[stop].play then
         -- A stop that turns ends where it would stand
         local left = plan.settle + plan.frames + 1 - (frame + 1)
@@ -271,9 +275,12 @@ end)
 hook.Add("CreateMove", "specter_tour", function(cmd)
     local s = plan.stops[stop]
     if not (s and s.play) then return end
-    cmd:SetViewAngles(angles)
+    cmd:SetViewAngles(Angle(angles.p, angles.y + (s.turn or 0) * math.max(frame - (s.after or 30), 0), 0))
     -- (a key that is down already when a weapon comes to hand does nothing)
-    if frame > 30 then cmd:SetButtons(bit.bor(cmd:GetButtons(), s.press or 0)) end
+    if frame > (s.after or 30) then
+        cmd:SetButtons(bit.bor(cmd:GetButtons(), s.press or 0))
+        if bit.band(s.press or 0, IN_FORWARD) ~= 0 then cmd:SetForwardMove(10000) end
+    end
 end)
 
 -- The sandbox's hints would lie over the pictures

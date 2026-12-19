@@ -388,6 +388,7 @@ dependencies = [
  "ash",
  "cc",
  "specter-core",
+ "specter-settings",
 ]
 
 [[package]]

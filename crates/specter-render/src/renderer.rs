@@ -378,6 +378,9 @@ pub struct Game<'a> {
     pub flickers: &'a [f32],
     /// The way to the sun, where it was found from what the game drew; a sun its map tells of comes first.
     pub sun: Option<[f32; 3]>,
+    /// All that the game asked of the card before this picture is on its way there, so that half of the picture may be
+    /// sent after it by itself ([`Renderer::halves`]): what the game drew is not in the card's memory before that.
+    pub sent: bool,
 }
 
 /// How many frames may be on their way at once; DXVK lets three wait.
@@ -614,6 +617,9 @@ pub struct Renderer {
     air_told: u32,
     makers: Makers,
     cleaner: Cleaner,
+    /// Frames of a new map left to Ray Reconstruction before Anorix takes over: starting Anorix while the map is
+    /// still settling reset this PC's GPU (Vulkan lost the device), so its first picture waits a few seconds.
+    anorix_hold: u32,
     eye: eye::Eye,
     /// The last frame it has seen.
     seen: u32,
@@ -675,7 +681,7 @@ impl Renderer {
         let store = Arc::new(Store::new(gpu, options.levels, &learned::known())?);
         let gpu = &store.gpu;
         let device = &gpu.device;
-        let cleaner = Cleaner::new(gpu, options.model);
+        let cleaner = Cleaner::new(gpu, options.model, options.anorix);
         // Two kinds, then the picture, the traced images and the cleaned one
         let mut kinds =
             vec![vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, vk::DescriptorType::SAMPLER];
@@ -862,6 +868,7 @@ impl Renderer {
                 air_told: 0,
                 makers,
                 cleaner,
+                anorix_hold: 0,
                 eye: {
                     let mut eye = eye::Eye::default();
                     eye.speeds = options.eye;
@@ -1039,7 +1046,7 @@ impl Renderer {
             // (the slow way adds up in images of its own)
             old.retire(&mut self.leaving);
         }
-        self.cleaner.choose(&self.store.gpu, options.model);
+        self.cleaner.choose(&self.store.gpu, options.model, options.anorix);
         self.eye.speeds = options.eye;
         self.options = options;
     }
@@ -1238,6 +1245,12 @@ impl Renderer {
         })
     }
 
+    /// Whether the next pictures are sent to the card in two halves, with Anorix's work on the CPU in between. That
+    /// needs [`Game::sent`]; without it Ray Reconstruction cleans alone.
+    pub fn halves(&self) -> bool {
+        self.cleaner.anorix()
+    }
+
     /// Records one picture of the scene and everything the game drew, and its copy to `target` if there is one, and
     /// to what `keep` gives. What comes back has to be handed to the card, and in the order it was recorded.
     pub fn record(
@@ -1263,7 +1276,19 @@ impl Renderer {
             .map_or((1.0, 1.0, 0), |still| (still.units_per_meter, still.far_scale, still.number));
         let shown = [shot.width.max(1), shot.height.max(1)];
         let cleaned = shot.view == View::Color && self.cleaner.ready();
-        let traced = if cleaned { self.options.traced(shown) } else { shown };
+        // Anorix waits 300 cleaned frames (5 s at 60 a second) after a map starts showing: calling it while the map is
+        // still settling reset this PC's GPU. Until then Ray Reconstruction cleans, where the card has it.
+        let anorix_now = cleaned
+            && game.sent
+            && self.cleaner.anorix()
+            && if self.anorix_hold < 300 {
+                self.anorix_hold += 1;
+                false
+            } else {
+                true
+            };
+        // (Anorix cleans at the size it is given: every pixel of the picture shown is traced)
+        let traced = if cleaned && !anorix_now { self.options.traced(shown) } else { shown };
         self.make_images(traced, shown, cleaned)?;
         if self.summed.1 != Some(shot.camera) {
             self.summed = (0, Some(shot.camera));
@@ -1827,7 +1852,11 @@ impl Renderer {
                     slot.clock.part(gpu, commands, "light");
                 }
             }
-            if cleaned {
+            // Where NVIDIA's Ray Reconstruction is ready, it cleans the traced picture first and Anorix's network then
+            // renders over that clean picture: the network is an enhancement stage and does not take the noise of a
+            // single traced sample out by itself.
+            let chained = anorix_now && self.cleaner.ngx();
+            if cleaned && (chained || !anorix_now) {
                 let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 gpu::transitions(device, commands, &list, general, read);
                 let [color, diffuse, specular, normals, depth, motion, mirrored] =
@@ -1851,12 +1880,6 @@ impl Renderer {
                 gpu::transitions(device, commands, &list, read, general);
                 gpu::full_barrier(device, commands);
                 slot.clock.part(gpu, commands, "cleaning");
-            }
-            if blur > 0.0 {
-                run(&self.blur_tiles, shown.map(|size| size.div_ceil(BLUR_TILE)));
-                run(&self.blur, shown);
-                run(&self.blur_back, shown);
-                slot.clock.part(gpu, commands, "blur");
             }
             let passed = self.before.as_ref().map_or(now, |before| before.when);
             let picture_size = if frame.cleaned != 0 { shown } else { traced };
@@ -1882,11 +1905,115 @@ impl Renderer {
             if optics.is_some() {
                 frame.optics = slot.numbers.address + OPTICS_AT as u64;
             }
-            let bytes = slot.numbers.bytes();
-            let bytes = bytes.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
-            bytes[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
+            let numbers = slot.numbers.bytes();
+            let numbers = numbers.ok_or_else(|| Error("memory the CPU cannot reach".into()))?;
+            // (all of it before Anorix, which sends what is recorded so far to the card: that half reads them too)
+            numbers[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
             if let Some(optics) = &optics {
-                bytes[OPTICS_AT..OPTICS_AT + optics.len()].copy_from_slice(optics);
+                numbers[OPTICS_AT..OPTICS_AT + optics.len()].copy_from_slice(optics);
+            }
+            if anorix_now {
+                // Anorix works on bytes: the picture to clean (the clean one Ray Reconstruction just made, where it
+                // did, else the traced one) is brought back to the CPU, cleaned there, and put into the clean
+                // picture. The card is waited for once, mid-frame, and the rest is recorded after it.
+                let [width, height] = traced;
+                let bytes = u64::from(width) * u64::from(height) * 8;
+                let general = vk::ImageLayout::GENERAL;
+                let source = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                let destination = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                let given = if frame.cleaned != 0 { clean.raw } else { images.images[0].raw };
+                let mut down = gpu.buffer(
+                    "anorix down",
+                    bytes,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuToCpu,
+                )?;
+                let mut up = gpu.buffer(
+                    "anorix up",
+                    bytes,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    MemoryLocation::CpuToGpu,
+                )?;
+                // (where each pixel moved since the frame before: Anorix follows the picture in time with it)
+                let moved = bytes / 2;
+                let mut motion = gpu.buffer(
+                    "anorix motion",
+                    moved,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuToCpu,
+                )?;
+                let copy = vk::BufferImageCopy::default()
+                    .image_subresource(LAYERS)
+                    .image_extent(images.images[0].extent.into());
+                let copy_motion = vk::BufferImageCopy::default()
+                    .image_subresource(LAYERS)
+                    .image_extent(images.images[5].extent.into());
+                gpu::transition(device, commands, given, 1, general, source);
+                gpu::transition(device, commands, images.images[5].raw, 1, general, source);
+                gpu::full_barrier(device, commands);
+                // SAFETY: the images hold whole pictures as large as the buffers, in the layout they were moved to.
+                device.cmd_copy_image_to_buffer(commands, given, source, down.raw, &[copy]);
+                device.cmd_copy_image_to_buffer(
+                    commands,
+                    images.images[5].raw,
+                    source,
+                    motion.raw,
+                    &[copy_motion],
+                );
+                gpu::full_barrier(device, commands);
+                device.end_command_buffer(commands)?;
+                let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                let work =
+                    vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&commands));
+                gpu.submit(&work, fence)?;
+                device.wait_for_fences(&[fence], true, u64::MAX)?;
+                device.destroy_fence(fence, None);
+                let traced_bytes = down.bytes().map(|all| all[..bytes as usize].to_vec());
+                let motion_bytes = motion.bytes().map(|all| all[..moved as usize].to_vec());
+                let begin = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                device.begin_command_buffer(commands, &begin)?;
+                gpu::transition(device, commands, given, 1, source, general);
+                gpu::transition(device, commands, images.images[5].raw, 1, source, general);
+                let cleaned_picture = match traced_bytes {
+                    Some(traced_bytes) => self.cleaner.anorix_clean(
+                        &traced_bytes,
+                        motion_bytes.as_deref().unwrap_or(&[]),
+                        width,
+                        height,
+                    ),
+                    None => Err("memory the CPU cannot reach".into()),
+                };
+                if let Ok(cleaned_picture) = cleaned_picture {
+                    if let Some(to) = up.bytes().and_then(|all| all.get_mut(..bytes as usize)) {
+                        to.copy_from_slice(&cleaned_picture);
+                    }
+                    gpu::transition(device, commands, clean.raw, 1, general, destination);
+                    gpu::full_barrier(device, commands);
+                    // SAFETY: the clean image holds a whole picture as large as the buffer, in the layout it is in.
+                    device.cmd_copy_buffer_to_image(
+                        commands,
+                        up.raw,
+                        clean.raw,
+                        destination,
+                        &[copy],
+                    );
+                    gpu::transition(device, commands, clean.raw, 1, destination, general);
+                    gpu::full_barrier(device, commands);
+                    // (only what is recorded from here on reads this one)
+                    frame.cleaned = 1;
+                    numbers[..size_of::<Frame>()].copy_from_slice(bytemuck::bytes_of(&frame));
+                }
+                slot.held.buffers.extend([down, motion, up]);
+                slot.clock.part(gpu, commands, "cleaning");
+            }
+            if blur > 0.0 {
+                run(&self.blur_tiles, shown.map(|size| size.div_ceil(BLUR_TILE)));
+                run(&self.blur, shown);
+                run(&self.blur_back, shown);
+                slot.clock.part(gpu, commands, "blur");
+            }
+            if optics.is_some() {
                 self.sight.record(device, commands, picture_size, ready, |name| {
                     slot.clock.part(gpu, commands, name)
                 });
@@ -1969,7 +2096,7 @@ impl Renderer {
     /// Draws one picture and brings it back: rows from the top, four bytes to a pixel. For tests; a game's frame never
     /// waits for the card like this.
     pub fn still(&mut self, shot: &Shot, game: Game) -> Result<Vec<u8>> {
-        let commands = [self.record(shot, game, None, None)?];
+        let commands = [self.record(shot, Game { sent: true, ..game }, None, None)?];
         let work = vk::SubmitInfo::default().command_buffers(&commands);
         self.store.gpu.submit(&work, vk::Fence::null())?;
         self.wait(self.frame)?;

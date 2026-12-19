@@ -4,6 +4,7 @@ use specter_core::appearance::Room;
 use specter_core::eye::{Speeds, Viewer};
 use specter_core::levels::Levels;
 use specter_core::sight;
+use specter_vendor::anorix::Choice;
 use specter_vendor::reconstruction::Model;
 
 /// How the light is found.
@@ -18,6 +19,8 @@ pub enum Light {
 pub struct Options {
     /// Which network cleans the picture, where the card has one; `None`: none does.
     pub model: Option<Model>,
+    /// Anorix: when it cleans the picture, and whether it does so twice.
+    pub anorix: Choice,
     /// How many pixels are traced for each one shown, across and down. Only a picture that is cleaned can be smaller.
     pub scale: f32,
     pub light: Light,
@@ -64,6 +67,8 @@ pub struct Options {
     pub dof: bool,
     /// How far the lens is focused, in meters; `None`: on what is in the middle of the picture.
     pub focus: Option<f32>,
+    /// Camera lens f-number; lower values give a shallower depth of field.
+    pub f_number: f32,
     /// The blades of the lens's iris.
     pub blades: u32,
     /// Whether the sensor counts light as it comes, with its noise.
@@ -88,14 +93,15 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             model: Some(Model::Usual),
-            // (every pixel traced: the player's choice, 2026-12-17, as the frame rate allows it)
-            scale: 1.0,
+            anorix: Choice::default(),
+            // (half the pixels across and down: the accurate preset's choice, now the usual)
+            scale: 0.5,
             light: Light::Live,
             levels: Levels::Real,
             jitter: false,
             exposure: None,
             screen: SCREEN,
-            room: Room::Dim,
+            room: Room::Dark,
             sharp: SHARP,
             depth: DEPTH,
             caustics: 1 << 17,
@@ -108,11 +114,12 @@ impl Default for Options {
             corona: true,
             night: true,
             ghosts: true,
-            eye_age: 25.0,
-            pigment: 0.5,
+            eye_age: 18.0,
+            pigment: 0.0,
             sensor: 0,
             dof: true,
             focus: None,
+            f_number: sight::WIDEST as f32,
             blades: 9,
             grain: true,
         }
@@ -161,6 +168,7 @@ impl Options {
         // (what is true already is neither cleaned nor made larger)
         let model = model.filter(|_| light == Light::Live);
         let jitter = find("SPECTER_JITTER").is_some_and(|jitter| jitter == "1");
+        let anorix = Choice::from_words(&find);
         let exposure = number("SPECTER_EXPOSURE");
         let seconds = |name, usual| number(name).unwrap_or(usual);
         let Speeds { nerves, pupil } = usual.eye;
@@ -184,6 +192,7 @@ impl Options {
             room: find("SPECTER_ROOM").and_then(|room| Room::named(&room)).unwrap_or(usual.room),
             exposure,
             model,
+            anorix,
             scale: scale.unwrap_or(usual.scale),
             light,
             levels,
@@ -215,6 +224,7 @@ impl Options {
                 .unwrap_or(usual.sensor),
             dof: find("SPECTER_DOF").map_or(usual.dof, |dof| dof != "off"),
             focus: number("SPECTER_FOCUS"),
+            f_number: usual.f_number,
             blades: number("SPECTER_BLADES").map_or(usual.blades, |blades| blades.round() as u32),
             grain: find("SPECTER_NOISE").map_or(usual.grain, |grain| grain != "off"),
         }
@@ -233,7 +243,7 @@ mod tests {
     #[test]
     fn sizes() {
         let options = Options::default();
-        assert_eq!(options.traced([1366, 768]), [1366, 768]);
+        assert_eq!(options.traced([1366, 768]), [683, 384]);
         let two_thirds = Options { scale: 2.0 / 3.0, ..options };
         assert_eq!(two_thirds.traced([1366, 768]), [911, 512]);
         assert_eq!(two_thirds.traced([1920, 1080]), [1280, 720]);

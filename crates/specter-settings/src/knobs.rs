@@ -193,6 +193,69 @@ pub static KNOBS: &[Knob] = &[
         help: "The network that cleans the traced picture; off shows it as it is traced.",
     },
     Knob {
+        name: "SPECTER_ANORIX",
+        label: "Anorix",
+        section: "Anorix",
+        kind: Kind::Choice(&[(None, "auto"), (Some("on"), "on"), (Some("off"), "off")]),
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "Cleans the traced picture with Anorix from the anorix folder beside Specter's DLLs; auto: NVIDIA's Ray Reconstruction where the card has it, else Anorix.",
+    },
+    Knob {
+        name: "SPECTER_ANORIX_STACK",
+        label: "Anorix passes",
+        section: "Anorix",
+        kind: Kind::Choice(&[(None, "once"), (Some("2"), "twice")]),
+        usual: 0.0,
+        effect: Effect::Now,
+        help: "Whether each picture passes through Anorix once or twice (stacked): twice cleans and sharpens more, and takes twice as long.",
+    },
+    Knob {
+        name: "SPECTER_ANORIX_DETAIL",
+        label: "Anorix detail",
+        section: "Anorix",
+        kind: Kind::Number {
+            slider: (0.0, 1.0),
+            limits: (0.0, 1.0),
+            log: false,
+            unit: "",
+            unset: None,
+        },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "How much of what Anorix finds is kept: 0 keeps the traced picture as it is, 1 keeps Anorix's own picture.",
+    },
+    Knob {
+        name: "SPECTER_ANORIX_COLOUR",
+        label: "Anorix colour",
+        section: "Anorix",
+        kind: Kind::Number {
+            slider: (0.0, 2.0),
+            limits: (0.0, 3.0),
+            log: false,
+            unit: "times",
+            unset: None,
+        },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "How much of Anorix's colour is kept: 0 keeps the game's hue, 1 takes Anorix's, more makes the colour stronger.",
+    },
+    Knob {
+        name: "SPECTER_ANORIX_MODE",
+        label: "Anorix mode",
+        section: "Anorix",
+        kind: Kind::Number {
+            slider: (1.0, 8.0),
+            limits: (1.0, 8.0),
+            log: false,
+            unit: "",
+            unset: None,
+        },
+        usual: 1.0,
+        effect: Effect::Now,
+        help: "Which of Anorix's modes it runs in, from 1 to 8; 1 is the one it uses by itself.",
+    },
+    Knob {
         name: "SPECTER_SCALE",
         label: "Traced size",
         section: "Picture",
@@ -203,7 +266,7 @@ pub static KNOBS: &[Knob] = &[
             unit: "of the screen",
             unset: None,
         },
-        usual: 1.0,
+        usual: 0.5,
         effect: Effect::Now,
         help: "How many pixels are traced across and down for each one shown; only a cleaned picture can be smaller.",
     },
@@ -243,8 +306,8 @@ pub static KNOBS: &[Knob] = &[
         label: "Room light",
         section: "Picture",
         kind: Kind::Choice(&[
-            (None, "dim"),
-            (Some("dark"), "dark"),
+            (None, "dark"),
+            (Some("dim"), "dim"),
             (Some("average"), "as bright as the screen"),
         ]),
         usual: 0.0,
@@ -322,8 +385,8 @@ pub static KNOBS: &[Knob] = &[
         name: "SPECTER_WARP",
         label: "Frame warp",
         section: "Frames",
-        kind: Kind::Toggle { on: None, off: OFF },
-        usual: 1.0,
+        kind: Kind::Toggle { on: Some("on"), off: None },
+        usual: 0.0,
         effect: Effect::Now,
         help: "Each frame is turned to where the mouse points just before it is shown, so turning answers sooner.",
     },
@@ -534,7 +597,7 @@ pub static KNOBS: &[Knob] = &[
             unit: "years",
             unset: None,
         },
-        usual: 25.0,
+        usual: 18.0,
         effect: Effect::Now,
         help: "Older eyes scatter more light around what is bright.",
     },
@@ -543,8 +606,8 @@ pub static KNOBS: &[Knob] = &[
         label: "Colour of the eye",
         section: "Eye",
         kind: Kind::Choice(&[
-            (Some("dark"), "dark"),
-            (None, "brown"),
+            (None, "dark"),
+            (Some("brown"), "brown"),
             (Some("blue-green"), "blue-green"),
             (Some("light-blue"), "light blue"),
         ]),
@@ -787,10 +850,13 @@ mod tests {
         assert!(jitter.is_on(Some("1")) && !jitter.is_on(None));
         assert!(knob("SPECTER_LIVE").unwrap().accept("a\nb").is_err());
         // The frames: on where not set, and turned off by the one word
-        for name in ["SPECTER_VSYNC", "SPECTER_FRAMECAP", "SPECTER_LOW_LATENCY", "SPECTER_WARP"] {
+        for name in ["SPECTER_VSYNC", "SPECTER_FRAMECAP", "SPECTER_LOW_LATENCY"] {
             let toggle = knob(name).unwrap();
             assert!(toggle.is_on(None) && !toggle.is_on(Some("off")), "{name}");
         }
+        // (the frame warp is off where not set, and turned on by its one word)
+        let warp = knob("SPECTER_WARP").unwrap();
+        assert!(!warp.is_on(None) && warp.is_on(Some("on")));
         let generate = knob("SPECTER_FRAMEGEN").unwrap();
         assert_eq!(generate.accept("3x"), Ok("3x".into()));
         assert!(generate.accept("5x").is_err());
