@@ -131,3 +131,12 @@ float3 screenCurve(float3 c, uint2 pixel)
     }
     return codes / (CODES - 1);
 }
+
+// The codes for a colour (linear sRGB, white 1) by sRGB's own formula (IEC 61966-2-1), without any table: what is beyond
+// what a screen shows is cut off.
+float3 plainCurve(float3 c, uint2 pixel)
+{
+    c = saturate(c);
+    float3 codes = 255 * select(c <= 0.0031308, 12.92 * c, 1.055 * pow(max(c, 1e-9), 1 / 2.4) - 0.055);
+    return (floor(codes) + select(screenThreshold(pixel) < frac(codes), 1, 0)) / 255;
+}

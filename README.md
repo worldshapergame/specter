@@ -110,6 +110,10 @@ cleans the traced picture first and Anorix's network then works on that clean pi
 better, and does not take the noise out of a traced one by itself. Every pixel is traced while it is on, whatever
 `SPECTER_SCALE` says.
 
+Two switches in the menu's Picture section are for seeing the light plainly: `SPECTER_TONEMAP=off` shows it only as bright as the
+exposure says, not as it looks to an eye (what is brighter than the screen is cut off), and `SPECTER_LUT=off` leaves out the
+tables that fit colours to the screen. Both are on by themselves.
+
 `target/release/d3d9_probe <d3d9.dll> <out.bmp>` draws a few frames through any `d3d9.dll` without a game, which is the
 quickest check that a build works.
 

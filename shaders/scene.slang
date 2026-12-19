@@ -666,6 +666,10 @@ static const uint FRAME_LOOKING = 2;
 static const uint FRAME_AFRESH = 4;
 // The sun's light that water and clear solids bend, or mirrors turn, comes by paths from the sun: `caustics` has it.
 static const uint FRAME_CAUSTICS = 8;
+// The light is shown as it is, not as it looks (shaders/appearance.slang)
+static const uint FRAME_AS_IT_IS = 32;
+// The colours are shown without the tables of the screen (shaders/screen.slang)
+static const uint FRAME_NO_TABLES = 64;
 // The wavelengths of what is seen part where they go out of what bends them unlike each other (rays.slang's Parting).
 static const uint FRAME_PARTS = 16;
 // And whether they part in the eye's own picture too, frame by frame. Not yet: what a pixel holds of one group of them in

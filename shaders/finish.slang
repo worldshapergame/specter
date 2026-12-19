@@ -13,9 +13,14 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 c = narrow(frame->cleaned != 0 ? clean[pixel].rgb : light[pixel * frame->size / frame->shown].rgb);
     if (frame->view == VIEW_COLOR)
     {
-        c = appearance(c, pixel);
-        c = shown(c);
-        c = screenCurve(c, pixel);
+        if ((frame->flags & FRAME_AS_IT_IS) == 0)
+            c = appearance(c, pixel);
+        else
+            c = saturate(c * frame->exposure / frame->held);
+        if ((frame->flags & FRAME_NO_TABLES) == 0)
+            c = screenCurve(shown(c), pixel);
+        else
+            c = plainCurve(c, pixel);
     }
     else if (frame->view == VIEW_PLAIN)
         c = screenCurve(onScreen(c / frame->held), pixel);

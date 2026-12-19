@@ -67,6 +67,12 @@ pub struct Options {
     pub dof: bool,
     /// How far the lens is focused, in meters; `None`: on what is in the middle of the picture.
     pub focus: Option<f32>,
+    /// Colours go through the tables of the screen (shaders/screen.slang): its measured curve, and what it cannot show
+    /// brought gently to its edge. Else sRGB's plain formula, and what it cannot show is cut off.
+    pub lut: bool,
+    /// Light is shown as it looks to someone standing in it (shaders/appearance.slang). Else as it is, times the
+    /// exposure, and cut off at the screen's white.
+    pub tonemap: bool,
     /// Camera lens f-number; lower values give a shallower depth of field.
     pub f_number: f32,
     /// The blades of the lens's iris.
@@ -119,6 +125,8 @@ impl Default for Options {
             sensor: 0,
             dof: true,
             focus: None,
+            lut: true,
+            tonemap: true,
             f_number: sight::WIDEST as f32,
             blades: 9,
             grain: true,
@@ -130,7 +138,7 @@ impl Options {
     /// From `SPECTER_LEVELS` (game: lights as bright as the game has them), and for trying things out, `SPECTER_MODEL`
     /// (off, d, e or f), `SPECTER_SCALE` (0.33 to 1), `SPECTER_LIGHT` (truth), `SPECTER_JITTER` (1),
     /// `SPECTER_EXPOSURE` (what light is multiplied by), `SPECTER_SCREEN` (its white, in candela per square meter),
-    /// `SPECTER_ROOM` (dark, dim or average),
+    /// `SPECTER_ROOM` (dark, dim or average), `SPECTER_LUT` and `SPECTER_TONEMAP` (off: without them),
     /// `SPECTER_SHARP` (so much of a pixel sees a texture at once), and the eye's speeds in seconds:
     /// `SPECTER_EYE_BRIGHTER`, `SPECTER_EYE_DARKER`, `SPECTER_PUPIL_CLOSES`, `SPECTER_PUPIL_OPENS`.
     pub fn from_env() -> Self {
@@ -224,6 +232,8 @@ impl Options {
                 .unwrap_or(usual.sensor),
             dof: find("SPECTER_DOF").map_or(usual.dof, |dof| dof != "off"),
             focus: number("SPECTER_FOCUS"),
+            lut: find("SPECTER_LUT").map_or(usual.lut, |lut| lut != "off"),
+            tonemap: find("SPECTER_TONEMAP").map_or(usual.tonemap, |tonemap| tonemap != "off"),
             f_number: usual.f_number,
             blades: number("SPECTER_BLADES").map_or(usual.blades, |blades| blades.round() as u32),
             grain: find("SPECTER_NOISE").map_or(usual.grain, |grain| grain != "off"),
@@ -263,6 +273,22 @@ mod tests {
         assert_eq!(with("off", "0.5"), Options { model: None, scale: 0.5, ..usual });
         assert_eq!(with("e", "9"), Options { model: Some(Model::E), scale: 1.0, ..usual });
         assert_eq!(with("what", "NaN"), Options::default());
+    }
+
+    #[test]
+    fn lut_and_tonemap() {
+        let usual = Options::default();
+        let with = |name: &'static str, value: &'static str| {
+            Options::read(move |asked| (asked == name).then(|| value.to_owned()))
+        };
+        assert!(usual.lut && usual.tonemap);
+        assert_eq!(with("SPECTER_LUT", "off"), Options { lut: false, ..usual });
+        assert_eq!(with("SPECTER_TONEMAP", "off"), Options { tonemap: false, ..usual });
+        assert_eq!(with("SPECTER_LUT", "on"), usual);
+        for name in ["SPECTER_LUT", "SPECTER_TONEMAP"] {
+            let knob = specter_settings::knob(name).unwrap();
+            assert!(knob.is_on(None) && !knob.is_on(Some("off")), "{name}");
+        }
     }
 
     /// The menu shows the values that are used where a knob is not set.

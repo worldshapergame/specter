@@ -251,6 +251,10 @@ const AFRESH: u32 = 4;
 const CAUSTICS: u32 = 8;
 /// The wavelengths of what is seen part where they go out of what bends them unlike each other (`Options::parts`).
 const PARTS: u32 = 16;
+/// Light is shown as it is, not as it looks (not `Options::tonemap`).
+const AS_IT_IS: u32 = 32;
+/// Colours are shown without the tables of the screen (not `Options::lut`).
+const NO_TABLES: u32 = 64;
 /// Every so many frames, what is seen from near is counted.
 const LOOK_EVERY: u32 = 8;
 /// What that is counted in: a number for each texture.
@@ -1618,7 +1622,9 @@ impl Renderer {
                     | if looking { LOOKING } else { 0 }
                     | if self.before.is_none() { AFRESH } else { 0 }
                     | if caustic { CAUSTICS } else { 0 }
-                    | if self.options.parts { PARTS } else { 0 },
+                    | if self.options.parts { PARTS } else { 0 }
+                    | if self.options.tonemap { 0 } else { AS_IT_IS }
+                    | if self.options.lut { 0 } else { NO_TABLES },
                 lamps,
                 lamp_count,
                 sky_strength: brightness(outside.sky),
