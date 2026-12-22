@@ -46,6 +46,11 @@ pub trait Game: Send + Sync {
     /// The matrix the world was last looked at with, for a frame in which the game drew nothing of it. Each is given once.
     fn view(&self) -> Option<[[f32; 4]; 4]>;
 
+    /// Optional per-draw optical declaration. Adapters own the transport.
+    fn crystal(&self, _range: [f32; 2]) -> Option<crate::glass::Crystal> {
+        None
+    }
+
     /// What the game is drawing now. Asked at each draw.
     fn drawing(&self) -> Drawing {
         Drawing::Usual

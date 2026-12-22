@@ -19,3 +19,6 @@ pub mod world;
 mod zip;
 
 pub use bytes::{Error, Result};
+
+#[cfg(windows)]
+mod crystals;

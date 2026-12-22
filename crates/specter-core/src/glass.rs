@@ -3,6 +3,63 @@
 
 use crate::scene::{Pixels, Texture};
 
+/// A dielectric declaration shared by game adapters, paint tools and captured geometry.
+/// Integer ten-thousandths retain the difference between adjacent optical glasses.
+/// Tint is *linear transmittance* at depth, independent of surface coverage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crystal {
+    pub ior: u16,
+    pub dispersion: f32,
+    pub saturation: f32,
+    pub tint: [f32; 3],
+    pub depth: f32,
+    pub roughness: f32,
+}
+
+impl Default for Crystal {
+    fn default() -> Self {
+        Self {
+            ior: 15168,
+            dispersion: 1.0,
+            saturation: 1.0,
+            tint: [0.96, 0.99, 0.97],
+            depth: 400.0,
+            roughness: 0.02,
+        }
+    }
+}
+
+impl Crystal {
+    pub fn checked(self) -> Option<Self> {
+        ((10000..=30000).contains(&self.ior)
+            && (0.0..=4.0).contains(&self.dispersion)
+            && (0.0..=1.0).contains(&self.saturation)
+            && (1.0..=2000.0).contains(&self.depth)
+            && (0.0..=1.0).contains(&self.roughness)
+            && self.tint.iter().all(|v| (0.0..=1.0).contains(v)))
+            .then_some(self)
+    }
+
+    pub fn index(self) -> f32 { f32::from(self.ior) * 0.0001 }
+
+    /// Keep the strongest channel fixed as the other wavelengths are filtered.
+    /// A zero channel is a selective filter, never a coverage or opacity flag.
+    pub fn transmission(self) -> [f32; 3] {
+        let peak = self.tint.into_iter().fold(0.0, f32::max);
+        if peak == 0.0 { return [1.0; 3] }
+        self.tint.map(|v| (peak + (v - peak) * self.saturation).max(0.0001))
+    }
+
+    pub fn gloss(self) -> crate::scene::Gloss {
+        let n = self.index();
+        crate::scene::Gloss {
+            reflects: ((n - 1.0) / (n + 1.0)).powi(2),
+            rough: self.roughness,
+            metal: 0.0,
+        }
+    }
+}
+
 /// With less alpha than this there is nothing, and with more than that nothing shows through.
 const NOTHING: u8 = 8;
 const ALL: u8 = 230;

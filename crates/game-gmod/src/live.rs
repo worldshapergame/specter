@@ -426,6 +426,7 @@ static CHANGED: Mutex<Vec<(Setting, i32)>> = Mutex::new(Vec::new());
 
 pub struct Gmod {
     root: PathBuf,
+    crystals: Mutex<crate::crystals::Catalogue>,
 }
 
 impl Gmod {
@@ -437,7 +438,7 @@ impl Gmod {
         if let Ok(mut marks) = MARKS.lock() {
             marks.drawn = None;
         }
-        Some(Gmod { root })
+        Some(Gmod { root, crystals: Mutex::default() })
     }
 
     fn engine(&self) -> Option<&Interface> {
@@ -562,6 +563,11 @@ impl Game for Gmod {
 
     fn view(&self) -> Option<Rows> {
         notes::view()
+    }
+
+    fn crystal(&self, range: [f32; 2]) -> Option<specter_core::glass::Crystal> {
+        let token = crate::crystals::token(range)?;
+        self.crystals.lock().ok()?.get(&self.root, token)
     }
 
     fn drawing(&self) -> Drawing {
