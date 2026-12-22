@@ -2217,6 +2217,9 @@ impl Shower {
         let slot_at = self.slot();
         let (swapchain, extent) = (self.screens[at].swapchain, self.screens[at].extent);
         let acquired = self.slots[slot_at].acquired;
+        static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let profile = *PROFILE.get_or_init(|| std::env::var_os("SPECTER_TIMELINE").is_some());
+        let acquire_start = profile.then(Instant::now);
         // SAFETY: the swapchain is the presenter's, used on this thread only (Reflex reaches it through `shown`).
         let got = unsafe {
             presenter.swapchain.acquire_next_image(
@@ -2245,6 +2248,7 @@ impl Shower {
                 return false;
             }
         };
+        let acquired_at = profile.then(Instant::now);
         let planned = self.plan(&chain, number, along, choices.warp, source);
         // (what the warp reads of the renderer's picture is kept from it until the card is done)
         let reserved = planned.and_then(|(params, number, shown)| {
@@ -2411,11 +2415,18 @@ impl Shower {
         if presenter.present_id {
             info = info.push_next(&mut with_id);
         }
+        let present_start = profile.then(Instant::now);
         let result = {
             let queue = lock(&presenter.queue);
             // SAFETY: the queue is the presenter's, held here; the image was acquired above.
             unsafe { presenter.swapchain.queue_present(*queue, &info) }
         };
+        if let (Some(a), Some(b), Some(c)) = (acquire_start, acquired_at, present_start) {
+            let acquire = (b - a).as_secs_f64() * 1000.0;
+            let record = (c - b).as_secs_f64() * 1000.0;
+            let present = c.elapsed().as_secs_f64() * 1000.0;
+            say!("present CPU {number} acquire {acquire:.4} submit {record:.4} present {present:.4} ms");
+        }
         if result.is_ok() && specter_audio::sight::enabled() {
             // SAFETY: feedback waits only on submitted IDs and joins before screen destruction.
             unsafe {

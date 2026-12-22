@@ -15,7 +15,19 @@ fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let vulkan = here.join("../../third_party/dxvk/include/vulkan/include");
     let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
-    if let Some(sdk) = sdk("SPECTER_DLSS_SDK") {
+    // A project-local SDK keeps Windows rebuilds from silently dropping Ray Reconstruction
+    // when Cargo is started outside the developer shell. An explicit setting still wins.
+    let local = here.join("../../.sdks/DLSS");
+    let dlss = if windows && std::env::var_os("SPECTER_DLSS_SDK").is_none() {
+        let header = local.join("include/nvsdk_ngx_vk.h");
+        let library = local.join("lib/Windows_x86_64/x64/nvsdk_ngx_d.lib");
+        println!("cargo:rerun-if-changed={}", header.display());
+        println!("cargo:rerun-if-changed={}", library.display());
+        (header.is_file() && library.is_file()).then_some(local)
+    } else {
+        sdk("SPECTER_DLSS_SDK")
+    };
+    if let Some(sdk) = dlss {
         nvidia(&sdk, &vulkan, windows);
     }
     // (AMD's library for Vulkan is made for Windows; under Linux it runs inside Proton, with Specter)

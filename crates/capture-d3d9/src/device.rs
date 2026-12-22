@@ -493,6 +493,7 @@ unsafe extern "system" fn present_ex(
 
 /// The game shows a frame.
 fn frame(device: *mut c_void, show: impl FnOnce() -> i32) -> i32 {
+    let begin = spent::hitch_clock();
     spent::timed(On::Ends, || look(device, Live::present));
     if INSIDE.replace(true) {
         return show();
@@ -505,9 +506,12 @@ fn frame(device: *mut c_void, show: impl FnOnce() -> i32) -> i32 {
     }
     trace::frame();
     specter_present::frame_submitting();
+    let before = spent::hitch_clock();
     let result = show();
+    let after = spent::hitch_clock();
     // The next frame starts here: as late as the cap and low latency want it
     specter_present::frame_done();
+    spent::presented(begin, before, after);
     INSIDE.set(false);
     result
 }

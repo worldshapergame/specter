@@ -2,7 +2,7 @@ diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
 index 96ae240f..38ed55e1 100644
 --- a/src/d3d9/d3d9.def
 +++ b/src/d3d9/d3d9.def
-@@ -28,3 +28,11 @@ EXPORTS
+@@ -28,3 +28,12 @@ EXPORTS
    
    Direct3DCreate9On12 @20
    Direct3DCreate9On12Ex @21
@@ -14,6 +14,7 @@ index 96ae240f..38ed55e1 100644
 +  specter_sources @44
 +  specter_indices @45
 +  specter_gpu_idle @46
++  specter_flush @47
 diff --git a/src/d3d9/d3d9_common_buffer.cpp b/src/d3d9/d3d9_common_buffer.cpp
 index 36690ebb..17e26c8e 100644
 --- a/src/d3d9/d3d9_common_buffer.cpp
@@ -633,10 +634,18 @@ index 7594eb15..52f251df 100644
    static Rc<DxvkPagedResource> GetDxvkResource(IDirect3DResource9 *pResource) {
      switch (pResource->GetType()) {
        case D3DRTYPE_SURFACE:       return static_cast<D3D9Surface*>     (pResource)->GetCommonTexture()->GetImage();
-@@ -398,3 +919,80 @@ namespace dxvk {
+@@ -398,3 +919,88 @@ namespace dxvk {
    }
  
  }
++
++// Specter queues its record callback in the very next chunk. The callback
++// locks the submission queue (draining pending submissions) before it submits
++// the first half. No need to drain the command thread on the game's thread.
++extern "C" __declspec(dllexport) void __stdcall specter_flush(IDirect3DDevice9* pDevice) {
++  if (pDevice)
++    static_cast<dxvk::D3D9DeviceEx*>(pDevice)->Flush();
++}
 +
 +// Specter: see DxvkContext::executeForeign. \c pDevice is this DLL's own device.
 +extern "C" __declspec(dllexport) HRESULT __stdcall specter_record(

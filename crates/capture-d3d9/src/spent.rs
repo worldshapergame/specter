@@ -108,3 +108,54 @@ pub fn told(frames: u64) -> Option<String> {
     let parts: Vec<_> = parts.collect();
     Some(format!("the game's thread in Specter: {:.3} ms a frame: {}", each(all), parts.join(", ")))
 }
+
+// Track isolated game-thread stalls separately from the GPU's queue.
+// No clock reads on normal launches.
+thread_local! {
+    static LAST_SHOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    static SHOW_INTERVALS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static HANDOFF: Cell<[f64; 3]> = const { Cell::new([0.0; 3]) };
+}
+
+fn hitch_ms() -> Option<f64> {
+    static LIMIT: OnceLock<Option<f64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| std::env::var("SPECTER_HITCH_MS").ok()
+        .and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0 && v.is_finite()))
+}
+
+pub fn hitch_clock() -> Option<Instant> {
+    hitch_ms().map(|_| Instant::now())
+}
+
+pub fn handoff(start: Option<Instant>, stage: usize) {
+    if let Some(t) = start {
+        let mut a = HANDOFF.get();
+        a[stage] += t.elapsed().as_secs_f64() * 1e3;
+        HANDOFF.set(a);
+    }
+}
+
+pub fn presented(begin: Option<Instant>, before: Option<Instant>, after: Option<Instant>) {
+    let (Some(limit), Some(begin), Some(before), Some(after)) = (hitch_ms(), begin, before, after) else { return };
+    let end = Instant::now();
+    let [lock, catch, submit] = HANDOFF.replace([0.0; 3]);
+    let Some(last) = LAST_SHOW.replace(Some(end)) else { return };
+    let elapsed = |t: Instant, from| t.saturating_duration_since(from).as_secs_f64() * 1e3;
+    let interval = elapsed(end, last);
+    // Cross-check the in-game hook against the end of real D3D9 Presents.
+    // Log in batches so the logger never runs once per frame.
+    SHOW_INTERVALS.with_borrow_mut(|intervals| {
+        intervals.push((interval * 1e3).round() as u32);
+        if intervals.len() == 64 {
+            specter_core::say!("game present us {intervals:?}");
+            intervals.clear();
+        }
+    });
+    if interval > limit {
+        let game = elapsed(begin,last);
+        let prepare = elapsed(before,begin);
+        let show = elapsed(after,before);
+        let pace = elapsed(end,after);
+        specter_core::say!("slow game {interval:.3} ms game {game:.3} prepare {prepare:.3} show {show:.3} pace {pace:.3} handoff {lock:.3} catch {catch:.3} submit {submit:.3}");
+    }
+}

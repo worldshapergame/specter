@@ -207,7 +207,7 @@ uint32_t specter_ngx_run(VkCommandBuffer commands, SpecterFeature* feature, cons
     run.pInMotionVectorsReflections = &mirrored;
     run.InJitterOffsetX = in->jitter[0];
     run.InJitterOffsetY = in->jitter[1];
-    run.InRenderSubrectDimensions = {in->color.width, in->color.height};
+    run.InRenderSubrectDimensions = {in->diffuse.width, in->diffuse.height};
     run.InReset = in->reset;
     run.InMVScaleX = 1;
     run.InMVScaleY = 1;
