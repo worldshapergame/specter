@@ -134,7 +134,7 @@ pub struct Map {
     pub brushes: Vec<Vec<Part>>,
     pub props: Vec<Prop>,
     pub lamps: Vec<Lamp>,
-    pub files: HashMap<String, Vec<u8>>,
+    pub files: HashMap<String, zip::Entry>,
 }
 
 struct Lumps<'a> {

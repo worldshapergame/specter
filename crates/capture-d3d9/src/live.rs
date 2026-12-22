@@ -1350,6 +1350,7 @@ fn load(
         while let Ok(later) = wished.try_recv() {
             wish = later;
         }
+        specter_audio::unload();
         shared.with(|renderer| renderer.show(None));
         shared.waits.store(false, Relaxed);
         let (Some(place), Some(game)) = (wish, game) else { continue };
@@ -1365,6 +1366,7 @@ fn load(
         let known = Arc::new(Known::of(&scene));
         match store.load(&scene) {
             Ok(mut still) => {
+                specter_audio::install(scene, Default::default());
                 let found = store.recall(&mut still)?;
                 if found > 0 {
                     say!("{found} textures were looked at before");

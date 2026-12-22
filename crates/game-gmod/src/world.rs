@@ -202,6 +202,9 @@ impl Builder<'_> {
         };
         self.scene.materials.push(material);
         let place = self.scene.materials.len() as u32 - 1;
+        if let Some(property) = vmt.surface_property {
+            self.scene.acoustic_properties.insert(place, property);
+        }
         self.materials.insert((name.to_owned(), self.far), place);
         if let Some(placed) = vmt.placed {
             self.placed.insert(place, placed);

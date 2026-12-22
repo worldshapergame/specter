@@ -1,0 +1,13 @@
+[package]
+name = "gmod-audio"
+description = "Connect client and local game sound events to the loaded Specter build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "gmcl_specter_audio_win64"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }

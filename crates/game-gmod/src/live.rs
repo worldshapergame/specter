@@ -88,6 +88,36 @@ const DECAL_SHOOT: usize = 1;
 const GET_CLIENT_ENTITY: usize = 3;
 const GET_CLIENT_RENDERABLE: usize = 5;
 const DRAW_MODEL: usize = 10;
+/// Sample only the current client transform, never retain an entity or a
+/// borrowed vector. Source's IClientRenderable starts with GetIClientUnknown,
+/// GetRenderOrigin and GetRenderAngles. Called on the client Lua thread.
+pub(crate) fn audio_transform(id: i32) -> Option<([f32; 3], [f32; 3])> {
+    type Entity = unsafe extern "C" fn(*mut c_void, i32) -> *mut c_void;
+    type Renderable = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type Read = unsafe extern "C" fn(*mut c_void) -> *const [f32; 3];
+    static ENTITIES: OnceLock<Option<Interface>> = OnceLock::new();
+    if !(1..4096).contains(&id) {
+        return None;
+    }
+    let list =
+        ENTITIES.get_or_init(|| interface("client.dll", c"VClientEntityList003")).as_ref()?;
+    // SAFETY: IClientEntityList and IClientUnknown are the same interfaces
+    // used for drawing the local player. Both vector getters return a const
+    // reference, copied before returning control to the game.
+    unsafe {
+        let entity = list.function::<Entity>(GET_CLIENT_ENTITY)(list.0, id);
+        if entity.is_null() {
+            return None;
+        }
+        let render = Interface(entity).function::<Renderable>(GET_CLIENT_RENDERABLE)(entity);
+        if render.is_null() {
+            return None;
+        }
+        let at = *Interface(render).function::<Read>(1)(render).as_ref()?;
+        let euler = *Interface(render).function::<Read>(2)(render).as_ref()?;
+        at.into_iter().chain(euler).all(f32::is_finite).then_some((at, euler))
+    }
+}
 /// And in ICvar's.
 const FIND_VAR: usize = 12;
 /// And in IBaseClientDLL's, with what it is told where a frame's pictures begin.
@@ -591,6 +621,8 @@ impl Game for Gmod {
     fn scene(&self, place: &str) -> Result<Scene, Box<dyn std::error::Error + Send + Sync>> {
         let mut files = Files::open(&self.root).map_err(|error| error.to_string())?;
         let (scene, _) = world::build(&mut files, place).map_err(|error| error.to_string())?;
+        // Reuse the resolved mount order for sound without a game-thread file search.
+        crate::audio::mount(files);
         Ok(scene)
     }
 }

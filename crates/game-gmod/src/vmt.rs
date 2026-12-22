@@ -1,5 +1,5 @@
 //! Valve's material files: which textures a surface has and how the engine blends it. Only what the draw itself would
-//! show is read here. What the surface is made of is never taken from a name or from `$surfaceprop`.
+//! show informs appearance. The physical surface is carried separately for acoustic transport.
 
 use crate::files::Files;
 use crate::keyvalues::{Value, parse};
@@ -22,6 +22,8 @@ pub enum Blend {
 pub struct Vmt {
     /// The engine's shader, in lower case.
     pub shader: String,
+    /// Explicit physical property from the resolved material, including patch overrides.
+    pub surface_property: Option<String>,
     pub base: Option<String>,
     /// The second texture of a surface that blends two by its vertices' alpha.
     pub base2: Option<String>,
@@ -213,6 +215,7 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         },
     });
     Vmt {
+        surface_property: text("$surfaceprop").map(str::to_owned),
         medium,
         mirrored: mirrored.filter(|tint| *tint > 0.0),
         mirrored_by: match texture("$envmapmask") {

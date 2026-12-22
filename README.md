@@ -17,10 +17,18 @@ See [For a friend](#for-a-friend) for automatic updates.
 | 3 | Wavelength path tracing with the map's sun and lamps, and DLSS Ray Reconstruction | done |
 | 4 | Materials and surface depth from plain game textures | under way: metals by wavelength, bumps and shine from the game's own pictures, real depth where those have bumps, and textures drawn four times finer |
 | 5 | Refraction, colour splitting, caustics, thin films, fog, and simulations of its own for water and other fluids, smoke and fire | |
-| 6 | Traced sound | |
+| 6 | [Traced sound](crates/specter-audio/README.md) | Windows Play testbed. Propagation, solids, diffraction, room reflections, water and binaural playback |
 | 7 | Frame generation, AMD cards, Linux | under way: frame cap and vertical sync, Specter's own late warp and frames between, NVIDIA DLSS and AMD FSR Frame Generation; AMD cards and Linux not yet tried |
 | 8 | Launcher and first release | |
 | 9 | Other games: Direct3D 11, then 12, Vulkan and OpenGL | |
+
+## Traced sound
+
+The Windows x64 Play build traces individual sounds from the client and the local singleplayer server. It also processes the game's Windows audio output in place. UI, voice, music, streamed audio and remote server sounds can pick up the listener's room even when the game never supplies their separate positions. Only individual sources can be traced through intervening walls or assigned their own travel time.
+
+Open **Sound** in the numpad 8 menu to adjust level, echoes, diffraction, headphone processing or the path update rate. Turn **Traced sound** off to bypass both paths. See the [audio guide](crates/specter-audio/README.md) for installation and coverage limits, and the [Play measurements](crates/specter-audio/README.md#windows-and-positional-capture-checks) for routing and performance.
+
+The [sound gallery](crates/specter-audio/README.md#sound-gallery) is on `specter_showcase`. Walk right past the time controls, then follow the brick path through two speaker arches behind the original hall. The new courtyard has two listening rooms, two test walls, a sliding door, a steel disc, a moving speaker and a pool.
 
 ## How it gets into a game
 

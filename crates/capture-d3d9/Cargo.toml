@@ -11,6 +11,7 @@ name = "d3d9"
 crate-type = ["cdylib"]
 
 [dependencies]
+specter-audio = { workspace = true }
 specter-core = { workspace = true }
 specter-vk = { workspace = true }
 specter-present = { workspace = true }

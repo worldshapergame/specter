@@ -114,7 +114,63 @@ impl Vpk {
         Some(out)
     }
 
+    /// A sound retains its immutable archive mapping across map changes.
+    /// No copying of sample blocks or file I/O on the game thread.
+    #[cfg(windows)]
+    pub(crate) fn audio_view(self: &std::sync::Arc<Self>, name: &str) -> Option<SoundData> {
+        let e = self.entries.get(name)?;
+        if e.preload.1 != 0 {
+            return self.read(name).map(SoundData::Split);
+        }
+        let offset =
+            if e.archive == IN_DIRECTORY { self.data.checked_add(e.offset)? } else { e.offset };
+        let end = offset.checked_add(e.length)?;
+        if end > self.audio_bytes(e.archive)?.len() {
+            return None;
+        }
+        Some(SoundData::Mapped(self.clone(), e.archive, offset..end))
+    }
+
+    #[cfg(windows)]
+    fn audio_bytes(&self, index: u16) -> Option<&[u8]> {
+        if index == IN_DIRECTORY {
+            return Some(&self.directory);
+        }
+        self.archives.get(index as usize)?.get()?.as_deref()
+    }
+
+    /// Keep a small sound index and open the backing mappings on the loading
+    /// thread. A cold emission must never walk mounts or open a VPK handle.
+    #[cfg(windows)]
+    pub(crate) fn prepare_audio(&mut self, limit: usize) {
+        self.entries
+            .retain(|name, e| name.starts_with("sound/") && e.length + e.preload.1 <= limit);
+        self.entries.shrink_to_fit();
+        for e in self.entries.values() {
+            if e.archive != IN_DIRECTORY && e.length != 0 {
+                self.archives[e.archive as usize].get_or_init(|| {
+                    map(&PathBuf::from(format!("{}_{:03}.vpk", self.path, e.archive))).ok()
+                });
+            }
+        }
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) enum SoundData {
+    Mapped(std::sync::Arc<Vpk>, u16, std::ops::Range<usize>),
+    Split(Vec<u8>),
+}
+#[cfg(windows)]
+impl AsRef<[u8]> for SoundData {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Mapped(bank, idx, range) => &bank.audio_bytes(*idx).unwrap()[range.clone()],
+            Self::Split(bytes) => bytes,
+        }
     }
 }

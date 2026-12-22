@@ -6,7 +6,28 @@ use std::collections::HashMap;
 /// No single file in a map is larger than this; a larger claim is a broken or hostile map.
 pub const MOST: usize = 512 << 20;
 
-pub fn read(bytes: Bytes) -> Result<HashMap<String, Vec<u8>>> {
+/// Keep compressed entries packed until a scene actually asks for one.
+/// A map may bundle gigabytes of unrelated models, sounds and animation.
+pub struct Entry {
+    data: Vec<u8>,
+    unpacked: Option<usize>,
+}
+
+impl Entry {
+    #[cfg(windows)]
+    pub(crate) fn audio_size(&self) -> usize {
+        self.unpacked.unwrap_or(self.data.len())
+    }
+
+    pub fn read(&self) -> Option<Vec<u8>> {
+        match self.unpacked {
+            None => Some(self.data.clone()),
+            Some(size) => unpack(&self.data[4..9], &self.data[9..], size).ok(),
+        }
+    }
+}
+
+pub fn read(bytes: Bytes) -> Result<HashMap<String, Entry>> {
     // The list of files is found from the end
     let end = (0..=bytes.0.len().saturating_sub(22))
         .rev()
@@ -33,18 +54,12 @@ pub fn read(bytes: Bytes) -> Result<HashMap<String, Vec<u8>>> {
 
         let begin = local + 30 + bytes.u16(local + 26)? as usize + bytes.u16(local + 28)? as usize;
         let data = bytes.slice(begin, packed)?;
-        let content = match method {
-            0 => Some(data.0.to_vec()),
-            // Two bytes of version, two of the properties' length, then the five properties
-            14 => {
-                unpack(&data.array::<9>(0)?[4..], data.slice(9, packed.saturating_sub(9))?.0, size)
-                    .ok()
-            }
-            _ => None,
+        let unpacked = match method {
+            0 if packed <= MOST => None,
+            14 if packed >= 9 && size <= MOST => Some(size),
+            _ => continue,
         };
-        if let Some(content) = content {
-            files.insert(name, content);
-        }
+        files.insert(name, Entry { data: data.0.to_vec(), unpacked });
     }
     Ok(files)
 }
@@ -58,7 +73,7 @@ pub fn unpack(properties: &[u8], data: &[u8], size: usize) -> Result<Vec<u8>> {
     whole.extend_from_slice(properties);
     whole.extend_from_slice(&(size as u64).to_le_bytes());
     whole.extend_from_slice(data);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(size);
     match lzma_rs::lzma_decompress(&mut whole.as_slice(), &mut out) {
         Ok(()) => Ok(out),
         Err(error) => fail(format!("LZMA: {error:?}")),

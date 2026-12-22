@@ -21,6 +21,13 @@ mod trace;
 
 use std::ffi::c_void;
 
+/// # Safety
+/// The optional adapter passes its active client or local server Lua state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn specter_gmod_audio_v2(state: *mut c_void) -> i32 {
+    unsafe { game_gmod::audio::open(state) }
+}
+
 const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 const D3DERR_NOTAVAILABLE: i32 = 0x8876_086A_u32 as i32;
 

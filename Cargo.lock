@@ -73,6 +73,7 @@ version = "0.1.9"
 dependencies = [
  "ash",
  "game-gmod",
+ "specter-audio",
  "specter-core",
  "specter-present",
  "specter-render",
@@ -211,7 +212,15 @@ version = "0.1.9"
 dependencies = [
  "lzma-rs",
  "memmap2",
+ "specter-audio",
  "specter-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "gmod-audio"
+version = "0.1.9"
+dependencies = [
  "windows-sys",
 ]
 

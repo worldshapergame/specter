@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub struct Files {
-    map: HashMap<String, Vec<u8>>,
+    map: HashMap<String, crate::zip::Entry>,
     folders: Vec<PathBuf>,
     archives: Vec<Vpk>,
 }
@@ -48,6 +48,12 @@ fn mounted(root: &Path) -> Vec<PathBuf> {
 }
 
 impl Files {
+    #[cfg(windows)]
+    pub(crate) fn into_audio(mut self) -> (HashMap<String, crate::zip::Entry>, Vec<PathBuf>, Vec<Vpk>) {
+        self.map.retain(|name, _| name.starts_with("sound/"));
+        (self.map, self.folders, self.archives)
+    }
+
     /// `root` is the folder with the game's program in it.
     pub fn open(root: &Path) -> Result<Self> {
         let own = root.join("garrysmod");
@@ -72,14 +78,14 @@ impl Files {
     }
 
     /// Puts a map's own files in front of all others.
-    pub fn set_map(&mut self, files: HashMap<String, Vec<u8>>) {
+    pub fn set_map(&mut self, files: HashMap<String, crate::zip::Entry>) {
         self.map = files;
     }
 
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
         let name = clean(name)?;
-        if let Some(file) = self.map.get(&name) {
-            return Some(file.clone());
+        if let Some(file) = self.map.get(&name).and_then(|entry| entry.read()) {
+            return Some(file);
         }
         for folder in &self.folders {
             if let Ok(file) = std::fs::read(folder.join(&name)) {
