@@ -25,6 +25,7 @@ const NORMAL_PLACES: usize = 31;
 const DISPLACED_VERTICES: usize = 33;
 const GAME: usize = 35;
 const FILES: usize = 40;
+const CUBEMAPS: usize = 42;
 const NAME_TEXT: usize = 43;
 const NAME_PLACES: usize = 44;
 const LAMPS_HDR: usize = 54;
@@ -135,6 +136,7 @@ pub struct Map {
     pub props: Vec<Prop>,
     pub lamps: Vec<Lamp>,
     pub files: HashMap<String, zip::Entry>,
+    pub cubemaps: Vec<[i32; 3]>,
 }
 
 struct Lumps<'a> {
@@ -625,7 +627,13 @@ pub fn read(file: &[u8]) -> Result<Map> {
     }
     let packed = lumps.get(FILES)?;
     let files = if packed.is_empty() { HashMap::new() } else { zip::read(Bytes(&packed))? };
+    // Cubemap samples are optional. A damaged lighting lump should not
+    // prevent the geometry and all its other materials from loading.
+    let cubemaps = lumps.get(CUBEMAPS).and_then(|bytes| {
+        all(&bytes, 16, |entry| Ok([entry.i32(0)?, entry.i32(4)?, entry.i32(8)?]))
+    }).unwrap_or_default();
     Ok(Map {
+        cubemaps,
         entities,
         materials,
         world,

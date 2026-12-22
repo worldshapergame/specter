@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 
 /// After so many frames in a row a draw is at rest.
-const AT_REST: u32 = 24;
+const AT_REST: u32 = 8;
 /// What was not drawn for so many frames is let go: it may be gone for good.
 const FORGOTTEN: u32 = 2048;
 /// No more things than that are kept, nor more vertices of them all together, unless all of them are seen at once.
@@ -16,7 +16,7 @@ const MOST: usize = 4096;
 const MOST_VERTICES: u64 = 3 << 20;
 /// And no more come to be kept in one frame: making them takes the card some time.
 const MOST_AT_ONCE: u32 = 48;
-const MOST_VERTICES_AT_ONCE: u64 = 1 << 17;
+const MOST_VERTICES_AT_ONCE: u64 = 1 << 18;
 
 /// What is to be done with a draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

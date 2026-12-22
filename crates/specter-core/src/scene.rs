@@ -113,17 +113,27 @@ impl Gloss {
     /// Until surfaces are looked at more closely: something solid, in which the game shows mirrored things by as much as
     /// `shown` says, from 0 to 1.
     pub fn solid(shown: f32) -> Self {
-        let dull = 1.0 - shown.clamp(0.0, 1.0);
-        Gloss { reflects: Self::PLAIN, rough: (0.85 * dull * dull).max(0.02), ..Self::MATT }
+        // Dim environment maps can still have sharp reflections. Narrow the
+        // broad lobe without turning weak reflections into perfect mirrors.
+        let weight = shown.clamp(0.0, 1.0);
+        let dull = 1.0 - weight;
+        let rough = (0.85 * dull * dull).min(0.115 + 0.735 * (-10.0 * weight).exp());
+        // The strength of a captured environment lookup is a coating cue,
+        // not a metalness value. Bound the normal-incidence return and let
+        // the BSDF remove the reflected share from the diffuse response.
+        let reflects = Self::PLAIN + 0.12 * weight;
+        Gloss { reflects, rough: rough.max(0.02), ..Self::MATT }
     }
 
     /// What a game shows of surroundings and of lamps in something solid is one thing here, and the smoother of the two
     /// counts. `shown` is how much of surroundings there is, by a picture that says where if they are `masked`; `power`
     /// that of the highlights. Gives how it is all over, and how rough where a picture says that it is polished.
     pub fn seen(shown: f32, masked: bool, power: Option<f32>) -> (Self, f32) {
-        let mut gloss = Self::solid(if masked { 0.0 } else { shown });
-        let polished = Self::solid(shown).rough.min(power.map_or(1.0, Self::rough_of));
-        gloss.rough = gloss.rough.max(polished);
+        let mut gloss = Self::solid(shown);
+        let polished = gloss.rough.min(power.map_or(1.0, Self::rough_of));
+        if masked {
+            gloss.rough = Self::solid(0.0).rough;
+        }
         (gloss, polished)
     }
 
@@ -145,7 +155,9 @@ impl Gloss {
 
     /// How rough a surface is whose highlights a game draws as a cosine to the power of this.
     pub fn rough_of(power: f32) -> f32 {
-        (2.0 / (power.max(0.0) + 2.0)).powf(0.25)
+        // A Phong lobe is measured about the reflected direction.
+        // The microfacet half-angle is half as large near the peak.
+        (2.0 / (4.0 * power.max(0.0) + 2.0)).powf(0.25)
     }
 }
 
@@ -198,6 +210,8 @@ pub struct Detail {
 
 #[derive(Debug, Clone, Default)]
 pub struct Material {
+    /// A planar optical reflector, including fixed surfaces outside a captured view.
+    pub mirror: bool,
     /// For logs only; nothing is decided by it.
     pub name: String,
     /// Places in [`Scene::textures`].
@@ -373,6 +387,14 @@ impl Default for Far {
     }
 }
 
+/// A baked environment at a world-space point. The texture uses the same
+/// three-by-two face layout and one-texel gutters as the renderer's sky.
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionProbe {
+    pub position: [f32; 3],
+    pub texture: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
     pub units_per_meter: f32,
@@ -380,7 +402,10 @@ pub struct Scene {
     pub usual: Usual,
     pub far: Far,
     pub textures: Vec<Texture>,
+    pub reflection_probes: Vec<ReflectionProbe>,
     pub materials: Vec<Material>,
+    /// Optional authored optical volumes by material slot, independent of coverage.
+    pub crystals: std::collections::BTreeMap<u32, crate::glass::Crystal>,
     /// Optional physical surface properties by material index, independent of the optical model.
     pub acoustic_properties: std::collections::BTreeMap<u32, String>,
     pub meshes: Vec<Mesh>,

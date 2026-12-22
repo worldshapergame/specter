@@ -42,9 +42,18 @@ const A8R8G8B8: u32 = 21;
 const INTEROP_DEVICE: Guid =
     Guid(0x2eaa4b89, 0x0107, 0x4bdb, [0x87, 0xf7, 0x0f, 0x54, 0x1c, 0x49, 0x3c, 0xe0]);
 
+/// Small replies from DXVK. The game must never wait for the renderer's
+/// GPU fence or neural passes just to read these.
+#[derive(Default)]
+struct Replies {
+    again: Vec<u32>,
+    times: Option<(u32, Vec<(&'static str, f32)>)>,
+}
+
 /// What the game's thread, DXVK's and the loading one share.
 struct Shared {
     renderer: Mutex<Option<Renderer>>,
+    replies: Mutex<Replies>,
     /// The scene on the card is the one the game is in.
     ready: AtomicBool,
     /// What the renderer should have kept from earlier frames it does not have.
@@ -54,7 +63,7 @@ struct Shared {
     /// The renderer sends its pictures to the card in two halves (`Renderer::halves`).
     halves: AtomicBool,
     /// What is in it, for telling it from all else the game draws.
-    known: Mutex<Option<Arc<Known>>>,
+    known: Mutex<Option<(String, Arc<Known>)>>,
     /// Nothing is known about the game, so there is no scene but what it draws.
     stranger: bool,
 }
@@ -92,6 +101,8 @@ pub struct Live {
     whole: bool,
     /// Before everything that is drawn at the usual depths.
     in_front: bool,
+    character_pass: bool,
+    crystal: Option<specter_core::glass::Crystal>,
     /// Behind it all, as a sky.
     at_back: bool,
     /// Whether the game was seen setting things with state blocks.
@@ -126,6 +137,8 @@ pub struct Live {
     /// What became of all that the game drew since the log last said so.
     counted: Counted,
     place: Option<String>,
+    incoming: Option<String>,
+    requested: Option<String>,
     shared: Arc<Shared>,
     wishes: Option<Sender<Option<String>>>,
     loader: Option<JoinHandle<()>>,
@@ -155,6 +168,9 @@ struct Job {
     input: Option<[f64; 2]>,
     /// What the game drew before it is on its way to the card.
     sent: bool,
+    zoom: bool,
+    clock: Option<specter_core::game::SkyClock>,
+    measure: bool,
 }
 
 /// DXVK's command thread is at the place in the game's frame where the picture goes.
@@ -181,6 +197,9 @@ unsafe extern "system" fn record(
         job.shared.with(|renderer| {
             // The place may have changed since the game's thread looked
             let some = renderer.has_scene() || job.shared.stranger;
+            // Bind inputs to their own frame even if another has been queued.
+            renderer.zoom_held = job.zoom;
+            renderer.sky_clock = job.clock;
             let seen = specter_render::Game {
                 drawn: &seen.drawn,
                 keep: &seen.keep,
@@ -198,7 +217,7 @@ unsafe extern "system" fn record(
             }
             let (camera, input) = (job.shot.camera, job.input);
             let mut keep = |shown, traced| {
-                let keep = specter_present::keep(shown, traced, &camera, input)?;
+                let keep = specter_present::keep_with_zoom(shown, traced, &camera, input, job.zoom)?;
                 Some(specter_render::Keep {
                     picture: keep.picture,
                     motion: keep.motion,
@@ -213,6 +232,16 @@ unsafe extern "system" fn record(
                 job.shared.lost.store(true, Relaxed);
             }
             job.shared.halves.store(renderer.halves(), Relaxed);
+            let again = renderer.again();
+            let times = job.measure.then(|| renderer.card_times());
+            if (!again.is_empty() || times.is_some())
+                && let Ok(mut replies) = job.shared.replies.lock()
+            {
+                replies.again.extend(again);
+                if times.is_some() {
+                    replies.times = times;
+                }
+            }
             recorded
         })
     }));
@@ -268,13 +297,14 @@ impl Live {
             matrix: made.abilities.cooperative_matrix,
         };
         // SAFETY: the device is live by the caller's word.
-        let window = unsafe { focus_window(device) };
+        let (window, extent) = unsafe { focus_window(device) };
         specter_present::window(window);
         let menu =
             specter_ui::Menu::new(&card, window).map_err(|error| say!("no menu: {error}")).ok();
         let game = adapter();
         let shared = Arc::new(Shared {
             renderer: Mutex::new(None),
+            replies: Mutex::new(Replies::default()),
             ready: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             waits: AtomicBool::new(false),
@@ -288,10 +318,17 @@ impl Live {
             std::thread::Builder::new().name("specter screen".into()).spawn(work).ok()?;
         }
         let (wishes, wished) = channel();
+        // A launcher may already know the next world. Prepare it while the
+        // game loads, but never render it until the game confirms the name.
+        let incoming = std::env::var("SPECTER_PRELOAD_WORLD").ok()
+            .filter(|s| game.is_some() && !s.is_empty());
+        if let Some(place) = incoming.clone() {
+            let _ = wishes.send(Some(place));
+        }
         let loader = {
             let (shared, game) = (shared.clone(), game.clone());
             let work = move || {
-                if let Err(error) = load(&shared, game.as_deref(), card, &wished) {
+                if let Err(error) = load(&shared, game.as_deref(), card, extent, &wished) {
                     say!("no path tracing: {error}");
                 }
             };
@@ -310,6 +347,8 @@ impl Live {
             target: 0,
             whole: true,
             in_front: false,
+            character_pass: false,
+            crystal: None,
             at_back: false,
             applied: false,
             target_whole: 0,
@@ -329,6 +368,8 @@ impl Live {
             drew: (0, 0),
             counted: Counted::default(),
             place: None,
+            requested: incoming.clone(),
+            incoming,
             shared,
             wishes: Some(wishes),
             loader: Some(loader),
@@ -408,6 +449,8 @@ impl Live {
         self.target = self.back;
         self.target_full = true;
         self.whole = true;
+        self.character_pass = false;
+        self.crystal = None;
         self.in_front = false;
         self.at_back = false;
         self.world = None;
@@ -517,6 +560,8 @@ impl Live {
             self.target = surface as usize;
             // Direct3D 9 opens the viewport to the whole of a new target
             self.whole = true;
+            self.character_pass = false;
+            self.crystal = None;
             self.in_front = false;
             self.at_back = false;
             // (only games nothing is known of need it, to tell the eye's camera from a light's)
@@ -548,6 +593,8 @@ impl Live {
         }
         // (a narrow range of depths at the front has things over everything, as what is held; at the back, under it all)
         let narrow = depth[1] - depth[0] <= 0.5;
+        self.character_pass = self.game.as_ref().is_some_and(|game| game.character_pass(depth));
+        self.crystal = self.game.as_ref().and_then(|game| game.crystal(depth));
         self.in_front = narrow && depth[0] < 0.5;
         self.at_back = narrow && depth[0] >= 0.5;
     }
@@ -723,7 +770,7 @@ impl Live {
     pub fn draw(&mut self, call: Option<Call>) -> bool {
         // (what has no colours is drawn to ask how much of it can be seen, and the game waits for the answer; or for how
         // far things are, as from the sun for its shadows)
-        if !self.catcher.colors() || self.back == 0 {
+        if (!self.catcher.colors() && !self.character_pass) || self.back == 0 {
             if self.back != 0 && self.target != self.back && !self.scene.is(self.target) {
                 self.catcher.depths(call.as_ref());
             }
@@ -797,11 +844,17 @@ impl Live {
             // (what is drawn behind it all may mix with what is there, as clouds with the sky; what shows a copy of the
             // picture shows what lies behind it instead, and is caught as that or left out)
             let shows_copy = from_copy && self.shows_copy();
-            if (self.catcher.behind() || self.at_back) && !self.in_front && !shows_copy {
+            // An attachment deliberately disables depth writes. That alone
+            // would send it to the sky pass before it can join the character.
+            if !self.character_pass && (self.catcher.behind() || self.at_back) && !self.in_front && !shows_copy {
                 spent::timed(On::Sky, || self.draw_sky(&call, &matrix));
                 return self.on;
             }
-            let drawing = self.game.as_ref().map_or(Drawing::Usual, |game| game.drawing());
+            let drawing = if self.character_pass {
+                Drawing::Own
+            } else {
+                self.game.as_ref().map_or(Drawing::Usual, |game| game.drawing())
+            };
             if drawing == Drawing::Lasting {
                 self.catcher.renew();
             }
@@ -810,9 +863,10 @@ impl Live {
                 .enumerate()
                 .fold(0, |bits, (stage, copied)| bits | u32::from(copied) << stage);
             self.textures.copied = copied;
+            self.textures.frame_size = self.size;
             let known = self.known.as_deref();
             let caught = spent::timed(On::Catching, || {
-                self.catcher.catch(&call, known, &self.textures, self.in_front, drawing)
+                self.catcher.catch(&call, known, &self.textures, self.in_front, drawing, self.crystal)
             });
             match caught {
                 Ok(true) => {
@@ -847,7 +901,7 @@ impl Live {
 
     /// The game shows its frame.
     pub fn present(&mut self) {
-        const LOOK_EVERY: u64 = 16;
+        const LOOK_EVERY: u64 = 4;
         if self.target == self.back && !self.down {
             self.put_down();
         }
@@ -878,13 +932,24 @@ impl Live {
         {
             let place = game.place();
             if place != self.place {
-                self.shared.ready.store(false, Relaxed);
                 self.sky.forget();
                 self.catcher.start_over();
-                if let Some(wishes) = &self.wishes {
-                    let _ = wishes.send(place.clone());
+                self.known = None;
+                if place.is_some() {
+                    say!("world joined: {}", place.as_deref().unwrap_or_default());
                 }
                 self.place = place;
+            }
+            if self.place.is_some() {
+                self.incoming = None;
+            }
+            let request = self.place.clone().or_else(|| game.loading_place()).or_else(|| self.incoming.clone());
+            if request != self.requested {
+                self.shared.ready.store(false, Relaxed);
+                if let Some(wishes) = &self.wishes {
+                    let _ = wishes.send(request.clone());
+                }
+                self.requested = request;
             }
         }
         let tuned = specter_settings::generation();
@@ -901,13 +966,15 @@ impl Live {
         }
         self.on = !self.broken && self.wanted && self.shared.ready.load(Relaxed);
         if let Some(game) = &self.game {
+            if self.on {
+                let current = self.shared.known.lock().ok().and_then(|known| {
+                    let (name, scene) = known.as_ref()?;
+                    (Some(name) == self.place.as_ref()).then(|| scene.clone())
+                });
+                self.on = current.is_some();
+                self.known = current;
+            }
             game.follow(self.on);
-        }
-        // (the loading thread sets this before it says the scene is ready)
-        if self.on
-            && let Ok(known) = self.shared.known.lock()
-        {
-            self.known.clone_from(&known);
         }
         self.counted.frames += 1;
         if self.frame % self.tell_every == self.tell_every - 1 {
@@ -917,9 +984,8 @@ impl Live {
                 say!("{spent}");
             }
         }
-        if self.frame % self.tell_every == self.tell_every - 1
-            && self.shared.ready.load(Relaxed)
-            && let Some((frames, parts)) = self.shared.with(|renderer| renderer.card_times())
+        let report = self.shared.replies.lock().ok().and_then(|mut r| r.times.take());
+        if let Some((frames, parts)) = report
             && frames > 0
         {
             let shown = parts.clone();
@@ -973,17 +1039,27 @@ impl Live {
             }
         }
         // (kept things the renderer has since found to be made otherwise: they go with this haul, and come anew)
-        if let Some(again) = self.shared.with(|renderer| renderer.again()) {
+        let zoom = specter_ui::input::zoom_held();
+        let clock = self.game.as_ref().zip(self.place.as_deref())
+            .and_then(|(game, place)| game.sky_clock(place));
+        let receive_at = spent::hitch_clock();
+        let again = self.shared.replies.lock().ok().map(|mut r| std::mem::take(&mut r.again));
+        if let Some(again) = again {
             self.catcher.again(&again);
         }
+        spent::handoff(receive_at, 0);
+        let catch_at = spent::hitch_clock();
         let haul = self.catcher.haul();
+        spent::handoff(catch_at, 1);
         self.drew = (haul.len(), haul.resting());
         trace::note(|| format!("Specter's picture, with {} caught, from {camera:?}", haul.len()));
-        if let Err(what) = self.draw_over(shot, haul) {
+        let send_at = spent::hitch_clock();
+        if let Err(what) = self.draw_over(shot, haul, zoom, clock) {
             say!("Specter's picture cannot be put into the game's: {what}");
             self.broken = true;
             return;
         }
+        spent::handoff(send_at, 2);
         // The copies the game made of its picture before Specter's was in it are made again: what reads them later, as
         // its panels do that show what is behind them, sees Specter's picture, not what was there before it
         for (to, how) in &self.straight {
@@ -1085,7 +1161,13 @@ impl Live {
         }
     }
 
-    fn draw_over(&mut self, shot: Shot, haul: Haul) -> Result<(), String> {
+    fn draw_over(
+        &mut self,
+        shot: Shot,
+        haul: Haul,
+        zoom: bool,
+        clock: Option<specter_core::game::SkyClock>,
+    ) -> Result<(), String> {
         type CreateRenderTarget = unsafe extern "system" fn(
             *mut c_void,
             u32,
@@ -1148,9 +1230,18 @@ impl Live {
             // put what the game drew into the card's memory: so those go first
             let sent = shared.halves.load(Relaxed);
             if sent {
-                self.interop.function::<Unary<()>>(FLUSH_RENDERING_COMMANDS)(self.interop.0);
+                // Capture and record run FIFO on the same command thread.
+                // Keep the full synchronization for older hosts and resets.
+                if let Some(flush) = dxvk::function("specter_flush\0") {
+                    std::mem::transmute::<*const c_void, Unary<()>>(flush)(device.0);
+                } else {
+                    self.interop.function::<Unary<()>>(FLUSH_RENDERING_COMMANDS)(self.interop.0);
+                }
             }
-            let job = Job { shared, shot, target, haul, lamps, flickers, idle, input, sent };
+            let measure = self.frame % self.tell_every == self.tell_every - 1;
+            let job = Job {
+                shared, shot, target, haul, lamps, flickers, idle, input, sent, zoom, clock, measure,
+            };
             let job = Box::into_raw(Box::new(job));
             let result = std::mem::transmute::<*const c_void, Record>(hand_in)(
                 device.0,
@@ -1193,7 +1284,7 @@ impl Drop for Live {
 ///
 /// # Safety
 /// `device` is a live IDirect3DDevice9.
-unsafe fn focus_window(device: Com) -> isize {
+unsafe fn focus_window(device: Com) -> (isize, [u32; 2]) {
     // D3DDEVICE_CREATION_PARAMETERS: adapter, device type, focus window, behaviour flags
     #[repr(C)]
     struct Creation {
@@ -1230,14 +1321,12 @@ unsafe fn focus_window(device: Com) -> isize {
     unsafe {
         let result =
             device.function::<Get>(DEVICE_GET_CREATION_PARAMETERS)(device.0, &mut creation);
-        if result >= 0 && !creation.window.is_null() {
-            return creation.window as isize;
-        }
+        let focus = if result >= 0 { creation.window as isize } else { 0 };
         let mut chain = std::ptr::null_mut();
         if device.function::<GetSwapChain>(DEVICE_GET_SWAP_CHAIN)(device.0, 0, &mut chain) < 0
             || chain.is_null()
         {
-            return 0;
+            return (focus, [0; 2]);
         }
         let chain = Com(chain);
         let mut presenting = Presenting::default();
@@ -1246,7 +1335,11 @@ unsafe fn focus_window(device: Com) -> isize {
             &mut presenting,
         );
         chain.release();
-        if result < 0 { 0 } else { presenting.window }
+        if result < 0 {
+            (focus, [0; 2])
+        } else {
+            (if focus != 0 { focus } else { presenting.window }, [presenting.width, presenting.height])
+        }
     }
 }
 
@@ -1335,10 +1428,11 @@ fn load(
     shared: &Shared,
     game: Option<&dyn Game>,
     card: specter_render::Device,
+    extent: [u32; 2],
     wished: &Receiver<Option<String>>,
 ) -> Result<(), Failed> {
     let start = std::time::Instant::now();
-    let renderer = Renderer::new(Gpu::new(card)?, Options::chosen())?;
+    let renderer = Renderer::new_for_window(Gpu::new(card)?, Options::chosen(), extent)?;
     let store = renderer.store();
     *shared.renderer.lock().map_err(|_| "the renderer broke")? = Some(renderer);
     say!("renderer ready in {:.2} s", start.elapsed().as_secs_f32());
@@ -1351,10 +1445,15 @@ fn load(
             wish = later;
         }
         specter_audio::unload();
-        shared.with(|renderer| renderer.show(None));
+        shared.with(|renderer| renderer.unload_scene()).transpose()?;
+        if let Ok(mut replies) = shared.replies.lock() {
+            *replies = Replies::default();
+        }
+        *shared.known.lock().map_err(|_| "the known scene broke")? = None;
         shared.waits.store(false, Relaxed);
         let (Some(place), Some(game)) = (wish, game) else { continue };
         let start = std::time::Instant::now();
+        say!("preparing world: {place}");
         let scene = match game.scene(&place) {
             Ok(scene) => scene,
             Err(error) => {
@@ -1364,22 +1463,26 @@ fn load(
         };
         let read = start.elapsed().as_secs_f32();
         let known = Arc::new(Known::of(&scene));
+        say!("{place}: read in {read:.2}s, indexed at {:.2}s, {} textures", start.elapsed().as_secs_f32(), scene.textures.len());
         match store.load(&scene) {
             Ok(mut still) => {
-                specter_audio::install(scene, Default::default());
+                specter_audio::install(scene, still.acoustic_kinds.clone());
+                say!("{place}: static world uploaded at {:.2}s", start.elapsed().as_secs_f32());
                 let found = store.recall(&mut still)?;
                 if found > 0 {
                     say!("{found} textures were looked at before");
                 }
                 // Better now than later, but not while anyone waits
                 let (loaded, all) = (start.elapsed(), still.open());
-                store.think(&mut still, || !shared.waits.load(Relaxed))?;
+                // Leave optional refinements to the per-frame budget once the world is ready.
+                store.think(&mut still, || !shared.waits.load(Relaxed)
+                    && start.elapsed() - loaded < std::time::Duration::from_millis(12))?;
                 if all > 0 {
                     let (seen, took) = (all - still.open(), start.elapsed() - loaded);
                     say!("{seen} of {all} textures looked at in {:.2} s", took.as_secs_f32());
                 }
                 shared.with(|renderer| renderer.show(Some(still)));
-                *shared.known.lock().map_err(|_| "the known scene broke")? = Some(known);
+                *shared.known.lock().map_err(|_| "the known scene broke")? = Some((place.clone(), known));
                 shared.ready.store(true, Relaxed);
                 let all = start.elapsed().as_secs_f32();
                 say!("{}: {place} ready in {all:.2} s, {read:.2} of them reading", game.name());

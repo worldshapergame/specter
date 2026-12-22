@@ -234,6 +234,7 @@ pub enum Viewer {
     Eye,
     /// One that chooses its shutter and sensitivity by the light, as a camera left to itself does.
     Camera,
+    Both,
 }
 
 /// For how long an eye adds up the light it gets before it sees it, in seconds, where so many candela per square meter
@@ -301,6 +302,8 @@ pub fn gathers(viewer: Viewer, exposure: f32, frame: f32) -> f32 {
     match viewer {
         Viewer::Eye => (sums(brightness) - sums(SCREEN)).max(frame),
         Viewer::Camera => Camera::metered(brightness).shutter,
+        // Variances of two independent integration windows add.
+        Viewer::Both => gathers(Viewer::Eye, exposure, frame).hypot(Camera::metered(brightness).shutter),
     }
 }
 

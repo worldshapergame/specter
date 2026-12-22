@@ -49,6 +49,9 @@ pub struct Vmt {
     pub unlit: bool,
     pub invisible: bool,
     pub medium: Option<Medium>,
+    /// Normal-incidence reflectance derived from the optical material.
+    /// The cubemap tint is an artistic gain, not a Fresnel measurement.
+    pub dielectric: Option<f32>,
     /// How much of what the engine shows mirrored in it, at most; `None`: it shows nothing like that.
     pub mirrored: Option<f32>,
     /// And where, if not everywhere.
@@ -173,8 +176,10 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
     };
     let (one, two) = (color("$color"), color("$color2"));
     let texture = |key: &str| text(key).map(|name| name.to_ascii_lowercase().replace('\\', "/"));
-    // It shows what is behind it, bent: as clear as glass is, until light is bent here too
-    let bends = shader == "refract" && text("$basetexture").is_none();
+    // A refracting shader may carry a colour texture as well as a normal map.
+    // None of those textures is evidence of opaque coverage.
+    let bends = shader == "refract";
+    let filter = if bends { color("$refracttint") } else { [1.0; 3] };
     let blend = if bends {
         Blend::Alpha
     } else if shader == "decalmodulate" {
@@ -214,9 +219,18 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
             false => Mirrored::NormalAlpha,
         },
     });
+    // Surface *class* and shader declarations, never asset or map names.
+    let dielectric = text("$surfaceprop").is_some_and(|class| {
+        let class = class.trim().to_ascii_lowercase();
+        class.starts_with("glass") || class.starts_with("crystal")
+    });
+    let index = number("$ior")
+        .filter(|n| (1.0..=3.0).contains(n))
+        .or_else(|| (dielectric || bends).then_some(1.5));
     Vmt {
         surface_property: text("$surfaceprop").map(str::to_owned),
         medium,
+        dielectric: index.map(|n| ((n - 1.0) / (n + 1.0)).powi(2)),
         mirrored: mirrored.filter(|tint| *tint > 0.0),
         mirrored_by: match texture("$envmapmask") {
             Some(own) => Some(Mirrored::Texture(own)),
@@ -241,7 +255,7 @@ fn understand(shader: String, pairs: &[(String, Value)]) -> Vmt {
         blend,
         two_sided: on("$nocull"),
         lies_on: on("$decal"),
-        color: std::array::from_fn(|i| one[i] * two[i]),
+        color: std::array::from_fn(|i| one[i] * two[i] * filter[i]),
         alpha: if bends { 0.0 } else { number("$alpha").unwrap_or(1.0) },
         // (a picture of its own for that is not read yet)
         self_lit: on("$selfillum") && texture("$selfillummask").is_none(),

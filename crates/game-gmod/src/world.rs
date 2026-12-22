@@ -141,8 +141,27 @@ impl Builder<'_> {
         if gone {
             self.missing.push(name.to_owned());
         }
-        let tint = if gone { [UNKNOWN; 3] } else { vmt.color };
-        let (gloss, polish) = self.gloss(&vmt);
+        let mut tint = if gone { [UNKNOWN; 3] } else { vmt.color };
+        let (mut gloss, polish) = self.gloss(&vmt);
+        // An environment-only coating often has an explicitly black
+        // diffuse texture. Apply the same rule as the live draw path.
+        // Leave masks, lamps, dark painted details and clear media alone.
+        let shown = vmt.mirrored.unwrap_or_default();
+        let pure = shown >= 0.5 && matches!(vmt.blend, vmt::Blend::None)
+            && !vmt.unlit && !vmt.self_lit && vmt.medium.is_none()
+            && vmt.mirrored_by.is_none() && vmt.base2.is_none()
+            && vmt.detail.is_none() && vmt.highlight.is_none()
+            && base.is_some_and(|id| {
+                let texture = &self.scene.textures[id as usize];
+                glass::mean_color(texture).is_some_and(|rgb| rgb.iter().all(|v| *v < 0.01))
+            });
+        let base = if pure {
+            gloss.metal = 1.0;
+            tint = [shown.powf(1.0 / 2.2); 3];
+            None
+        } else {
+            base
+        };
         // (how water moves is not for a picture to say)
         let solid = !vmt.unlit && vmt.medium.is_none();
         let mut bumps = |name: &Option<String>| {
@@ -187,6 +206,7 @@ impl Builder<'_> {
             tint,
             alpha: vmt.alpha,
             opening: false,
+            mirror: vmt.shader == "lightmappedreflective",
             glow: match (vmt.unlit, vmt.self_lit) {
                 // (as bright as a screen, a town drawn unlit in the sky room would be black beside the sunlit world)
                 (true, _) if self.far && blend == Blend::None => Glow::Backdrop,
@@ -200,6 +220,20 @@ impl Builder<'_> {
             gloss,
             clues,
         };
+        // The Refract shader supplies transmission directly, even with no blend
+        // opacity. Keep it separate from alpha textures with cut-outs.
+        if vmt.shader == "refract" && !vmt.lies_on && !vmt.self_lit && vmt.medium.is_none() {
+            let rgb = base.and_then(|id| glass::mean_color(&self.scene.textures[id as usize]))
+                .unwrap_or([1.0; 3]);
+            let index = specter_core::optics::index_of(vmt.dielectric.unwrap_or(0.04));
+            let crystal = glass::Crystal {
+                ior: (index * 10000.0).round() as u16,
+                tint: std::array::from_fn(|i| (rgb[i] * vmt.color[i]).clamp(0.0, 1.0)),
+                roughness: gloss.rough,
+                ..Default::default()
+            };
+            self.scene.crystals.insert(self.scene.materials.len() as u32, crystal);
+        }
         self.scene.materials.push(material);
         let place = self.scene.materials.len() as u32 - 1;
         if let Some(property) = vmt.surface_property {
@@ -231,7 +265,9 @@ impl Builder<'_> {
     fn clear(&mut self, vmt: &Vmt, shown: f32) -> (Gloss, [Option<Polish>; 2]) {
         let base = vmt.base.as_deref().and_then(|name| self.texture(name, true));
         let texture = base.map(|at| &self.scene.textures[at as usize]);
-        if shown == 0.0 && (vmt.lies_on || !glass::is(texture, vmt.alpha)) {
+        if vmt.lies_on || vmt.shader == "water" || vmt.shader == "lightmappedreflective"
+            || (shown == 0.0 && vmt.dielectric.is_none() && !glass::is(texture, vmt.alpha))
+        {
             return (Gloss::default(), [None; 2]);
         }
         // (what holds the glass is not clear)
@@ -240,7 +276,11 @@ impl Builder<'_> {
             rough: Gloss::solid(0.0).rough,
             powers: None,
         });
-        (Gloss::clear(shown), [dull, None])
+        let mut gloss = Gloss::clear(vmt.dielectric.unwrap_or(shown));
+        if let Some(light) = &vmt.highlight {
+            gloss.rough = (2.0 / (light.power + 2.0)).sqrt().sqrt();
+        }
+        (gloss, [dull, None])
     }
 
     /// The same of something solid. What shows surroundings and what shows lamps are one thing here: the smoother counts.
@@ -396,6 +436,7 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         return crate::bytes::fail(format!("no map {name}"));
     };
     let mut map = bsp::read(&file)?;
+    drop(file);
     files.set_map(std::mem::take(&mut map.files));
     let mut builder = Builder {
         files,
@@ -420,6 +461,43 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
 
     let world = builder.surfaces(&map, "world", &map.world);
     builder.put(world, IN_PLACE, Layer::World);
+
+    // Fixed optical brushes are world geometry. A reflected camera pass can be
+    // culled by the engine even while a second mirror or a sun path needs it.
+    // Leave controlled, parented and switchable brushes to live capture.
+    let mut reflectors = 0;
+    for entity in &map.entities {
+        if value(entity, "classname") != Some("func_reflective_glass")
+            || ["parentname", "targetname"].iter().any(|key| value(entity, key).is_some_and(|s| !s.is_empty()))
+            || entity.iter().any(|(k, v)| k.eq_ignore_ascii_case("startdisabled") && v == "1")
+        {
+            continue;
+        }
+        let Some(parts) = value(entity, "model")
+            .and_then(|s| s.strip_prefix('*'))
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|index| map.brushes.get(index))
+        else {
+            continue;
+        };
+        let mut planes = Vec::new();
+        for part in parts {
+            let material = builder.material(&map.materials[part.material]);
+            if builder.scene.materials[material as usize].mirror {
+                planes.push((material, &part.vertices[..], &part.indices[..]));
+            }
+        }
+        if !planes.is_empty() {
+            let mesh = builder.mesh("fixed optical brush".into(), false, planes.into_iter());
+            let origin = vector(entity, "origin").unwrap_or_default();
+            let angles = vector(entity, "angles").unwrap_or_default();
+            builder.put(mesh, transform(angles, 1.0, origin), Layer::World);
+            reflectors += 1;
+        }
+    }
+    if reflectors > 0 {
+        say!("{reflectors} fixed optical brushes in the world scene");
+    }
 
     builder.scene.materials.push(Material {
         name: "opening".into(),
@@ -489,6 +567,7 @@ pub fn build(files: &mut Files, name: &str) -> Result<(Scene, Map)> {
         let (count, names) = (builder.missing.len(), builder.missing.join(", "));
         say!("{name}: the game has no picture for {count} of its surfaces: {names}");
     }
+    crate::cubemaps::load(builder.files, name, &map.cubemaps, &mut builder.scene);
     Ok((builder.scene, map))
 }
 

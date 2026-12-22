@@ -339,8 +339,7 @@ pub const FIBRE_SPREAD: f64 = 0.1;
 /// The share of the light the fibres put into the ring, with the pupil open as wide as it goes: faint, an estimate
 /// (Simpson saw it only round small bright lights against the dark).
 pub const HALO: f64 = 0.002;
-/// Narrower than this (metres) the pupil passes only the middle of the lens, where the fibres meet in sutures: there is
-/// no ring; wider, the ring takes a share by how much of the pupil lies outside it.
+/// Above this pupil diameter in metres, additional peripheral fibres contribute to the ring.
 pub const HALO_FROM: f64 = 3e-3;
 
 /// The share of the light an eye's lens puts into its halo.
@@ -348,7 +347,10 @@ pub fn halo_share(eye: &Eye) -> f64 {
     if !eye.halo {
         return 0.0;
     }
-    HALO * (1.0 - (HALO_FROM / eye.pupil.max(1e-6)).powi(2)).max(0.0)
+    // A display cannot reproduce the eye's own response to a bright
+    // source. Keep a weak ring through a constricted pupil as well.
+    let open = (1.0 - (HALO_FROM / eye.pupil.max(1e-6)).powi(2)).max(0.0);
+    HALO * (0.18 + 0.82 * open)
 }
 
 /// The lenticular halo's light at this angle (radians) from a light, per steradian, as a share of the light, at this
@@ -829,6 +831,25 @@ impl Spread {
         })
     }
 
+    /// Approximate two narrow optical kernels in one pass. Each core
+    /// scatters the other kernel's incident light. Keep the centre
+    /// normalised, and retain both tails outside the central pixel.
+    pub fn combined(mut self, lens: Spread, cell: f64) -> Spread {
+        for (i, (eye, camera)) in self.table.iter_mut().zip(lens.table).enumerate() {
+            let tail = (radius(i) / cell).min(1.0) as f32;
+            let share = (eye[1] * eye[3] + camera[1] * camera[3]) / (eye[1] + camera[1]).max(1e-20);
+            for channel in 0..3 {
+                eye[channel] = (eye[channel] + camera[channel]) * (0.5 + 0.5 * tail);
+            }
+            eye[3] = share;
+        }
+        let mut both = Self::finish(self.table, cell);
+        for c in 0..3 {
+            both.inner[0][c] = self.inner[0][c] * lens.inner[0][c];
+        }
+        both
+    }
+
     fn finish(table: Vec<[f32; 4]>, cell: f64) -> Spread {
         let mut spread = Spread { table, inner: Vec::new() };
         spread.inner = (0..=INNER)
@@ -1234,9 +1255,9 @@ mod tests {
         let yellow = peak(575.0).unwrap().to_degrees();
         assert!((yellow - 3.5).abs() < 0.1, "{yellow}");
         assert!(peak(650.0) > peak(450.0));
-        // None through a narrow pupil, nor where it is not asked for
+        // A narrow pupil still gives a weaker ring. The switch disables it entirely.
         let eye = Eye { pupil: 2.5e-3, age: 25.0, pigment: 0.5, halo: true };
-        assert_eq!(halo_share(&eye), 0.0);
+        assert!(halo_share(&eye) > 0.0 && halo_share(&eye) < HALO * 0.5);
         assert!(halo_share(&Eye { pupil: 7e-3, ..eye }) > 0.0015);
         assert_eq!(halo_share(&Eye { pupil: 7e-3, halo: false, ..eye }), 0.0);
     }

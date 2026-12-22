@@ -79,12 +79,46 @@ struct Followed {
 pub struct Carried {
     eye: Option<Camera>,
     lamps: Vec<Option<Followed>>,
+    // The true first observation of each short point-light pulse, never
+    // updated by the fading copy. A reused lamp slot starts a new pulse.
+    pulses: Vec<Option<(std::time::Instant, Lamp)>>,
 }
 
 impl Carried {
     /// Marks the lamps of one frame that the viewer carries, and puts them where they are held if there is room. Each has
     /// to keep its place in the list while it is there. `meter` is as many of the game's units as make one.
     pub fn mark(&mut self, eye: &Camera, meter: f32, lamps: &mut [Lamp]) {
+        // A brief flash often spans one submitted frame, so reconstruction
+        // treats it as an outlier. Give nearby pulses a bounded decay in real
+        // time. Never hold a projector, a steady light or a light across cuts.
+        let now = std::time::Instant::now();
+        let limit = 2.0 * meter;
+        if self.eye.as_ref().is_none_or(|old| long(less(eye.position, old.position)) > limit) {
+            self.pulses.clear();
+        }
+        self.pulses.resize(lamps.len(), None);
+        for (pulse, lamp) in self.pulses.iter_mut().zip(lamps.iter_mut()) {
+            if !matches!(lamp.beam, Beam::AllRound) {
+                *pulse = None;
+            } else if lamp.strength.iter().any(|&v| v > 0.0) {
+                if long(less(lamp.position, eye.position)) > limit {
+                    *pulse = None;
+                    continue;
+                }
+                let fresh = pulse.as_ref().is_none_or(|(_, old)| long(less(old.position, lamp.position)) > 0.3 * meter);
+                if fresh {
+                    *pulse = Some((now, lamp.clone()));
+                }
+            } else if let Some((started, original)) = pulse {
+                let fade = 1.0 - now.duration_since(*started).as_secs_f32() / 0.065;
+                if fade <= 0.0 {
+                    *pulse = None;
+                } else {
+                    *lamp = original.clone();
+                    lamp.strength = original.strength.map(|v| v * fade);
+                }
+            }
+        }
         self.lamps.resize(lamps.len(), None);
         for (lamp, followed) in lamps.iter_mut().zip(&mut self.lamps) {
             let Some(pose) = Pose::of(lamp) else {

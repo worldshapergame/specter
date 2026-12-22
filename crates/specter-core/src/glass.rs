@@ -140,7 +140,7 @@ pub fn all_over(texture: Option<&Texture>, alpha: f32) -> Option<AllOver> {
 }
 
 /// The mean of a texture's colours as they are kept, in its smallest level. Not of colours kept as halves of numbers.
-fn mean_color(texture: &Texture) -> Option<[f32; 3]> {
+pub fn mean_color(texture: &Texture) -> Option<[f32; 3]> {
     let at = texture.mips.len().checked_sub(1)?;
     let level = &texture.mips[at];
     let width = (texture.width >> at).max(1) as usize;

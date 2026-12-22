@@ -16,7 +16,7 @@ use specter_core::clues::{Clue, Clues, Shine};
 use specter_core::game::{Constants, Drawing};
 use specter_core::known::{Corner, Known};
 use specter_core::say;
-use specter_core::scene::{Blend, Camera, Gloss, Layer, Leans, Transform};
+use specter_core::scene::{Blend, Camera, Gloss, Layer, Leans, Says, Transform};
 use specter_core::view;
 use specter_render::{
     BASES, Behind, Captured, Drawn, FOLDED, Finish, Kept, Shape, Shown, TEXTURES, Through, Told,
@@ -123,6 +123,8 @@ pub struct Caught {
     finish: Finish,
     clockwise: Option<bool>,
     on_top: bool,
+    biased: bool,
+    same_surface: bool,
     /// As in [`Drawn`].
     glare: bool,
     drawing: Drawing,
@@ -225,6 +227,8 @@ impl Haul {
                     finish: caught.finish,
                     clockwise: caught.clockwise,
                     on_top: caught.on_top,
+                    biased: caught.biased,
+                    same_surface: caught.same_surface,
                     glare: caught.glare,
                     solid: None,
                 };
@@ -273,6 +277,9 @@ pub struct Textures {
     paintings: HashMap<usize, Painting>,
     /// Which of those bound now are copies of this frame's picture, a bit for each: set right before a draw is caught.
     pub copied: u32,
+    /// Dimensions of the game framebuffer for distinguishing a feedback
+    /// texture from a separately rendered, UV-mapped camera.
+    pub frame_size: (u32, u32),
 }
 
 impl Textures {
@@ -590,6 +597,8 @@ pub struct Catcher {
     /// What lies behind draws that show copies of the picture ([`through::behind`]), and what bends it
     /// ([`bends_by`]): by pixel shader, the constants it reads and the copies, worked out once for each.
     behinds: HashMap<(u64, u64), Option<Behind>>,
+    /// Reflected targets may be reused without drawing their camera every frame.
+    reflections: HashSet<(u64, usize)>,
     bends: HashMap<(u64, u64, u32), Option<(usize, bool)>>,
     /// Pixel shaders found to be dyed by their vertices' colours, told once each.
     dyed: HashSet<usize>,
@@ -827,6 +836,7 @@ impl Catcher {
             composed: HashSet::new(),
             copies_left: HashSet::new(),
             behinds: HashMap::new(),
+            reflections: HashSet::new(),
             bends: HashMap::new(),
             dyed: HashSet::new(),
             crossed: HashSet::new(),
@@ -875,6 +885,7 @@ impl Catcher {
 
     /// The device is as new.
     pub fn reset(&mut self) {
+        self.reflections.clear();
         self.states = [0; 256];
         self.clip_planes = [[0.0; 4]; CLIP_PLANES];
         for (at, value) in [
@@ -1436,6 +1447,7 @@ impl Catcher {
 
     /// Lets go of the textures of what stays. The card must be done with every frame.
     pub fn release(&mut self) {
+        self.reflections.clear();
         self.resting.clear();
         let resting = self.resting.next();
         self.leaving.push((1, resting));
@@ -1463,13 +1475,15 @@ impl Catcher {
         textures: &Textures,
         in_front: bool,
         drawing: Drawing,
+        crystal: Option<specter_core::glass::Crystal>,
     ) -> Result<bool, String> {
         const MOST: usize = 4096;
         const MOST_VERTICES: u32 = 1 << 18;
         let Some((shape, corners)) = call.shape() else { return Ok(false) };
-        // What is drawn as points or lines only, though its shape has sides, is no surface: as solid it would hide all
-        // that is behind its lines (D3DFILL_POINT, D3DFILL_WIREFRAME)
-        if matches!(self.states[state::FILL], 1 | 2) {
+        // Keep triangle topology for D3DFILL_WIREFRAME. The ray test
+        // rejects the open interior, including for shadows and mirrors.
+        let wire = self.states[state::FILL] == 2;
+        if self.states[state::FILL] == 1 {
             return Ok(false);
         }
         let indexed = call.vertices > 0;
@@ -1478,12 +1492,12 @@ impl Catcher {
             return Ok(false);
         }
         let writes_depth = self.states[state::Z_WRITE] != 0;
-        let blend = self.blend();
+        let blend = if wire { Blend::Cutout(0.5) } else { self.blend() };
         let on_top = self.states[state::BIAS] != 0
             || self.states[state::SLOPE_BIAS] != 0
             || (blend != Blend::None && !writes_depth);
         // What was left on the map comes along with all of the map, which is many times as much
-        if drawing == Drawing::Lasting && !on_top {
+        if drawing == Drawing::Lasting && !on_top && !wire {
             return Ok(false);
         }
         let mut wanted = Wanted {
@@ -1502,7 +1516,7 @@ impl Catcher {
             Some(at) => std::array::from_fn(|row| self.constants[(at + row) % CONSTANTS]),
             None => UNMOVED,
         };
-        if known.is_some_and(|known| spent::timed(On::Known, || self.known(known, &place, &wanted)))
+        if !wire && known.is_some_and(|known| spent::timed(On::Known, || self.known(known, &place, &wanted)))
         {
             return Ok(false);
         }
@@ -1548,7 +1562,27 @@ impl Catcher {
         if look.is_none() && laid.is_some() && colour.is_none() && !solid {
             return Ok(false);
         }
-        let own = look.as_ref().filter(|look| !copy(look.texture));
+        // A display uses the object's own UVs. Water, depth fades and
+        // projected reflection passes sample in screen/projector space.
+        let display = look.as_ref().filter(|look| {
+            solid && !wire && !on_top && !in_front && drawing == Drawing::Usual
+                && look.place == Some(PLACE) && look.texture.is_some()
+        }).and_then(|look| {
+            let at = bound(look.texture);
+            // SAFETY: this is a texture bound for this draw on the game thread.
+            let (3, [format, usage, _, w, h]) = (unsafe { crate::mean::about(at) })? else { return None };
+            if usage & 1 == 0 || !matches!(format, 21 | 22 | 32 | 33) {
+                return None;
+            }
+            if textures.views.contains_key(&at) {
+                Some(false)
+            } else if copy(look.texture) || (w, h) == textures.frame_size {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        let own = look.as_ref().filter(|look| display.is_some() || !copy(look.texture));
         let stage = own.map_or(colour, |look| look.texture);
         let texture = bound(stage);
         wanted.textures[0] = texture as *mut c_void;
@@ -1596,7 +1630,8 @@ impl Catcher {
             (Some(_), None) => clear_wanted(),
             (Some(_), Some(_)) => through_wanted(),
         };
-        if shows_copy && !wanted_through {
+        let display = display.filter(|_| !mirror && through.medium().is_none());
+        if shows_copy && !wanted_through && display.is_none() {
             if self.copies_left.insert(self.pixel_shader) {
                 say!(
                     "pixel shader {:x} shows a copy of the picture and is left out: behind {:?}, medium {:?}",
@@ -1708,6 +1743,13 @@ impl Catcher {
         finish.clamped = clamped(stage);
         finish.second = mix.map(|mix| mix.part as u8);
         let shines = look.as_ref().map_or(0.0, |look| look.mirrored);
+        // Gloss::seen takes the authored coating strength. Shaders may
+        // receive a transfer-encoded version of the same coefficient.
+        let shines = match self.game {
+            Some(game) if shines > 0.0 && shines < 1.0 && game.environment_gamma > 0.0 =>
+                shines.powf(1.0 / game.environment_gamma),
+            _ => shines,
+        };
         // What shows nothing of its own, only what is around it, is a mirror as the game means it: of metal, giving back
         // as much as the game shows of its surroundings (a thing painted with nothing but the game's picture of them)
         // (or only a texture that is black all over, as games bind where a material names none: lit or glowing, that
@@ -1824,6 +1866,9 @@ impl Catcher {
                 gloss
             }
             Blend::Alpha | Blend::Premultiplied if shines > 0.0 => Gloss::clear(shines),
+            Blend::Alpha if finish.even && (0.03..0.90).contains(&finish.alpha)
+                && look.as_ref().and_then(|look| look.power).is_some_and(|p| p >= 16.0)
+                && !finish.glows() && !in_front => Gloss::GLASS,
             _ => Gloss::default(),
         };
         if only_mirrors {
@@ -1851,6 +1896,88 @@ impl Catcher {
                 wanted.textures[BASES] = texture as *mut c_void;
             }
         }
+        // Match normal-alpha coatings only when both inputs really do
+        // refer to the same texture. Keep the draw's own per-pixel mask.
+        let pane = blend == Blend::Alpha && finish.even;
+        let normal_mask = finish.told.mask == Some(Says::Alpha)
+            && finish.told.leans.is_some()
+            && wanted.textures[BASES] == wanted.textures[BASES + 1];
+        if let Some(known) = known
+            && drawing == Drawing::Usual && !in_front && !wire && !only_mirrors
+            && !mirror && display.is_none() && through.behind.is_none()
+            && (shines > 0.0 || pane) && (pane || blend == Blend::None)
+            && !finish.glows() && finish.dye.is_none() && finish.second.is_none()
+            && finish.told.powers.is_none()
+            && (normal_mask || (finish.told.mask.is_none() && finish.told.leans.is_none()))
+            && finish.tint_by_alpha == [0.0; 3] && !textures.painted.contains(&texture)
+            // SAFETY: the base is still bound. Means uses the cached upload mip.
+            && let Some([r, g, b, _]) = unsafe { self.means.of(texture) }
+            && let Some(size) = unsafe { crate::mean::size(texture) }
+            && let Some((source, coat)) = known.coating(
+                size,
+                [r, g, b],
+                finish.tint,
+                if pane { finish.alpha } else { 1.0 },
+                pane,
+                normal_mask,
+            )
+        {
+            finish.tint = coat.tint.map(crate::mean::light);
+            finish.gloss = coat.gloss;
+            if let Some(rough) = coat.polished {
+                finish.told.polished = rough;
+            }
+            if pane {
+                finish.alpha = coat.alpha;
+            } else if !normal_mask {
+                // Both use the same inferred detail. A real, independently
+                // bound per-pixel mask or normal map remains the draw's own.
+                finish.coating = Some(source);
+            }
+        }
+        // As for the still scene, average the *base* in linear light only for
+        // continuous dielectric coverage. Do not mix in a camera or a reflection.
+        if pane && (0.03..0.90).contains(&finish.alpha)
+            && finish.gloss.reflects > 0.0 && finish.gloss.metal == 0.0
+            && !mirror && !wire && !in_front && display.is_none()
+            && !finish.glows() && through.behind.is_none() && !textures.painted.contains(&texture)
+            && finish.dye.is_none() && finish.second.is_none() && finish.tint_by_alpha == [0.0; 3]
+            // SAFETY: this is the same bound, live texture as for matching coatings above.
+            && let Some([r, g, b, _]) = unsafe { self.means.of(texture) }
+        {
+            finish.glass_base = Some([r, g, b].map(crate::mean::light));
+        }
+        if let Some(feedback) = display {
+            // Phosphors emit the image. A dielectric cover returns
+            // reflections, with no diffuse relighting of the displayed RGB.
+            finish = Finish {
+                display: true, feedback, tint: [0.0; 3], glow: [1.0; 3], even: true,
+                gloss: Gloss::GLASS, clamped: clamped(stage), ..Finish::default()
+            };
+            if feedback {
+                wanted.textures[0] = std::ptr::null_mut();
+            }
+        }
+        if wire {
+            let ink = if finish.glows() { finish.glow } else { finish.tint };
+            finish = Finish {
+                wire: true, even: true, tint: ink, glow: ink,
+                gloss: Gloss::MATT, ..Finish::default()
+            };
+            wanted.textures.fill(std::ptr::null_mut());
+        }
+        let blend = if let Some(crystal) = crystal.filter(|_| !in_front && !wire && display.is_none()
+            && !mirror && through.medium().is_none() && !matches!(blend, Blend::Add | Blend::AddByAlpha))
+        {
+            finish = Finish {
+                crystal: Some(crystal), tint: crystal.transmission(), alpha: 0.0,
+                even: true, gloss: crystal.gloss(), ..Finish::default()
+            };
+            wanted.textures.fill(std::ptr::null_mut());
+            Blend::Alpha
+        } else {
+            blend
+        };
         if finish.through != Through::default() {
             trace::note(|| format!("through {:?}", finish.through));
         }
@@ -1866,7 +1993,11 @@ impl Catcher {
             finish,
             clockwise,
             on_top,
-            glare: !tested && matches!(blend, Blend::Add | Blend::AddByAlpha),
+            biased: self.states[state::BIAS] != 0 || self.states[state::SLOPE_BIAS] != 0,
+            same_surface: false,
+            // Additive particles on held objects are actual emitters. The
+            // overlay glare path is omitted when physical lens glare is on.
+            glare: !in_front && !tested && matches!(blend, Blend::Add | Blend::AddByAlpha),
             drawing,
             names: self.names(call, indices, corners, texture),
             place: std::array::from_fn(|row| place[row][3]),
@@ -1874,7 +2005,7 @@ impl Catcher {
         };
         trace::note(|| format!("as {blend:?}, {finish:?}, painted by {paint:?}, {paint_alpha:?}"));
         let mut shown = wanted.textures.iter();
-        let may_rest = named_all && shown.all(|at| !textures.painted.contains(&(*at as usize)));
+        let may_rest = finish.crystal.is_none() && display.is_none() && over.is_none() && named_all && shown.all(|at| !textures.painted.contains(&(*at as usize)));
         let rest = || self.rest(call, indices, &wanted, &caught);
         match if may_rest { spent::timed(On::Resting, rest) } else { Rest::Moves } {
             Rest::Kept(number) => self.haul.kept.push((number, caught.camera)),
@@ -1894,7 +2025,11 @@ impl Catcher {
             self.keep(bound(over.texture), drawing);
             let finish = Finish { clamped: clamped(over.texture), ..self.finish(Some(&over)) };
             let names = self.names(call, indices, corners, bound(over.texture));
-            let second = Caught { blend: Blend::Alpha, on_top: true, finish, names, ..caught };
+            // This layer comes from the same shader invocation and vertices.
+            // Order it as paint without moving it towards the main camera.
+            let second = Caught {
+                blend: Blend::Alpha, on_top: true, same_surface: true, finish, names, ..caught
+            };
             self.haul.caught.push(second);
         }
         self.seen.keep(key, clockwise, first..self.haul.len());
@@ -2065,7 +2200,23 @@ impl Catcher {
             && let Some((camera, _)) = self.haul.cameras.last()
         {
             let mut shown = shader.code.textures().iter().filter_map(|at| textures.bound.get(*at));
-            mirror = shown.any(|texture| textures.mirror(*texture, camera));
+            let reflections = &mut self.reflections;
+            mirror = shown.any(|&texture| {
+                if texture == 0 || !textures.painted.contains(&texture) {
+                    return false;
+                }
+                let key = (shader.number, texture);
+                if textures.mirror(texture, camera) {
+                    reflections.insert(key);
+                    return true;
+                }
+                // A fresh picture from the main camera replaces the reflection.
+                if textures.drawn_by(texture, camera) {
+                    reflections.remove(&key);
+                    return false;
+                }
+                reflections.contains(&key)
+            });
             const MOST: usize = 1 << 12;
             let constants = &self.pixel_constants[..];
             let (code, readings) = (&shader.code, &shader.readings[..]);

@@ -3,7 +3,7 @@
 use crate::files::Files;
 use crate::notes::{self, Note, Rows};
 use crate::{lights, world};
-use specter_core::game::{Constants, Drawing, Game};
+use specter_core::game::{Constants, Drawing, Game, SkyClock};
 use specter_core::scene::{Lamp, Scene};
 use specter_core::{say, view, vtable};
 use std::ffi::{CStr, c_char, c_void};
@@ -526,6 +526,8 @@ impl Game for Gmod {
             // cLightScale: the exposure, as it is for light and for a screen
             levels: &[(30, 0), (30, 3)],
             folded_normals: true,
+            // The pixel constant holds pow($envmaptint, 2.2).
+            environment_gamma: 2.2,
         }
     }
 
@@ -534,12 +536,19 @@ impl Game for Gmod {
         // SAFETY: both functions only read the engine's state; the name is a string the engine keeps in one place.
         unsafe {
             type IsInGame = unsafe extern "C" fn(*mut c_void) -> bool;
-            type GetLevelName = unsafe extern "C" fn(*mut c_void) -> *const c_char;
-            // (projectors say where they are when they are made, and when they move)
             lights::step_in();
             if !engine.function::<IsInGame>(IS_IN_GAME)(engine.0) {
                 return None;
             }
+        }
+        self.loading_place()
+    }
+
+    fn loading_place(&self) -> Option<String> {
+        let engine = self.engine()?;
+        // SAFETY: this reads the engine-owned name on the game thread.
+        unsafe {
+            type GetLevelName = unsafe extern "C" fn(*mut c_void) -> *const c_char;
             let name = engine.function::<GetLevelName>(GET_LEVEL_NAME)(engine.0);
             let name = (!name.is_null()).then(|| CStr::from_ptr(name))?.to_str().ok()?;
             let name = name.strip_prefix("maps/").unwrap_or(name);
@@ -591,6 +600,43 @@ impl Game for Gmod {
         }
     }
 
+    fn sky_clock(&self, place: &str) -> Option<SkyClock> {
+        // The addon describes the sky, including a stationary/obscured sun.
+        // Never apply a stale sample from another world or play session.
+        static LAST: Mutex<Option<(Instant, String, Option<SkyClock>)>> = Mutex::new(None);
+        let mut last = LAST.lock().ok()?;
+        if let Some((at, map, value)) = &*last
+            && map == place
+            && at.elapsed() < Duration::from_millis(100)
+        {
+            return *value;
+        }
+        let read = || {
+            let path = self.root.join("garrysmod/data/specter_sky.txt");
+            let meta = path.metadata().ok()?;
+            if meta.len() > 256 || meta.modified().ok()?.elapsed().ok()? > Duration::from_secs(3) {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?;
+            let mut fields = text.split_whitespace();
+            if !fields.next()?.eq_ignore_ascii_case(place) {
+                return None;
+            }
+            let mut number = || fields.next()?.parse::<f32>().ok().filter(|v| v.is_finite());
+            let mut direction = || {
+                let v = [number()?, number()?, number()?];
+                let length = v.iter().map(|n| n * n).sum::<f32>().sqrt();
+                (0.99..1.01).contains(&length).then(|| v.map(|n| n / length))
+            };
+            let (sun, moon) = (direction()?, direction()?);
+            let elongation = number()?;
+            (elongation.abs() <= 3.142).then_some(SkyClock { sun, moon, elongation })
+        };
+        let value = read();
+        *last = Some((Instant::now(), place.to_owned(), value));
+        value
+    }
+
     fn view(&self) -> Option<Rows> {
         notes::view()
     }
@@ -598,6 +644,11 @@ impl Game for Gmod {
     fn crystal(&self, range: [f32; 2]) -> Option<specter_core::glass::Crystal> {
         let token = crate::crystals::token(range)?;
         self.crystals.lock().ok()?.get(&self.root, token)
+    }
+
+    fn character_pass(&self, range: [f32; 2]) -> bool {
+        // Reserved by the addon's invisible attachment pass. Exact binary fractions.
+        range == [1.0 / 32.0, 31.0 / 32.0]
     }
 
     fn drawing(&self) -> Drawing {

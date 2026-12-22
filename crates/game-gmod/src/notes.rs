@@ -124,8 +124,19 @@ fn read(note: Note) {
                 *view = Some(matrix);
             }
         }
-        Note::Lamps(lamps, flickers) => {
+        Note::Lamps(mut lamps, flickers) => {
             if let Ok(mut last) = LAMPS.lock() {
+                // Multiple views may arrive before the renderer consumes
+                // the frame. Do not lose a point light that already expired.
+                if let Some((earlier, _)) = last.as_ref() {
+                    for (now, before) in lamps.iter_mut().zip(earlier) {
+                        if now.strength == [0.0; 3] && before.strength != [0.0; 3]
+                            && matches!(before.beam, specter_core::scene::Beam::AllRound)
+                        {
+                            *now = before.clone();
+                        }
+                    }
+                }
                 *last = Some((lamps, flickers));
             }
         }

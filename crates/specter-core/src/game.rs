@@ -3,6 +3,15 @@
 
 use crate::scene::{Lamp, Scene};
 
+/// Optional world-space solar and lunar directions and signed lunar
+/// elongation in radians (zero at new moon, pi at full moon).
+#[derive(Clone, Copy, Debug)]
+pub struct SkyClock {
+    pub sun: [f32; 3],
+    pub moon: [f32; 3],
+    pub elongation: f32,
+}
+
 /// Where a game keeps what among its shaders' constants.
 #[derive(Debug, Clone, Copy)]
 pub struct Constants {
@@ -16,6 +25,8 @@ pub struct Constants {
     pub levels: &'static [(usize, usize)],
     /// Four bytes that hold a normal have it the way Source packs one into the first two.
     pub folded_normals: bool,
+    /// Exponent the engine applies to the authored environment coefficient.
+    pub environment_gamma: f32,
 }
 
 /// What a game's draws are, where it can say so.
@@ -38,6 +49,10 @@ pub trait Game: Send + Sync {
     /// The place being played in now, by a name [`Game::scene`] understands.
     fn place(&self) -> Option<String>;
 
+    /// A world named during loading, before the game starts drawing it.
+    fn loading_place(&self) -> Option<String> { None }
+    fn sky_clock(&self, _place: &str) -> Option<SkyClock> { None }
+
     /// From now on Specter draws the game's world, or no longer does. What is out of the eye's sight still throws shadows
     /// and is seen in mirrors, so a game that leaves such things out has to be brought to draw them meanwhile; and what
     /// is in [`Game::scene`] it need not draw at all. Not said when the device goes: the game may be gone by then.
@@ -49,6 +64,11 @@ pub trait Game: Send + Sync {
     /// Optional per-draw optical declaration. Adapters own the transport.
     fn crystal(&self, _range: [f32; 2]) -> Option<crate::glass::Crystal> {
         None
+    }
+
+    /// A game adapter may reserve a viewport depth range for invisible world attachments.
+    fn character_pass(&self, _range: [f32; 2]) -> bool {
+        false
     }
 
     /// What the game is drawing now. Asked at each draw.

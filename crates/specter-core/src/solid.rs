@@ -32,6 +32,14 @@ impl Found {
     pub fn chord(&self) -> f32 {
         if self.area > 0.0 { 4.0 * self.volume.abs() / self.area } else { 0.0 }
     }
+
+    /// Low-volume closed plates and the same sheets without their hidden
+    /// edge caps have the same surface coating. Do not spread an alpha
+    /// coating through a volume just because the model has all its caps.
+    /// 4V/A is approximately twice the thickness of a broad plate.
+    pub fn thin_sheet(&self) -> bool {
+        self.chord().powi(2) < 0.005 * self.area
+    }
 }
 
 /// What the triangles `indices` (three to each, counter-clockwise seen from outside) between `positions` are. Only the

@@ -323,13 +323,15 @@ pub fn photopic(photopic: f32, scotopic: f32) -> f32 {
 /// Lightness above what a screen holds comes nearer and nearer to its white, from here on.
 const KNEE: f32 = 70.0;
 
-/// What the screen is to show for a lightness: as it is up to `KNEE`, then ever nearer to white.
+/// A finite shoulder with unit slope at the knee and zero slope at peak
+/// white. Keep in step with appearance.slang.
 pub fn rolled(lightness: f32) -> f32 {
     if lightness <= KNEE {
         return lightness;
     }
     let room = 100.0 - KNEE;
-    KNEE + room * (1.0 - (-(lightness - KNEE) / room).exp())
+    let t = ((lightness - KNEE) / (2.5 * room)).min(1.0);
+    KNEE + room * t * (2.5 + t * (0.5 * t - 2.0))
 }
 
 /// All a frame needs to be shown as it looks: from light where 1 is the white the eye is used to, to light where 1 is
@@ -367,9 +369,18 @@ pub fn shown(adapting: f32) -> f32 {
 /// it, in candela per square meter), of `adapting` candela per square meter, looking at a screen whose white is
 /// `screen` candela per square meter, in a `room`.
 pub fn look(white: [f32; 3], adapting: f32, screen: f32, room: Room) -> Look {
+    look_with_night_colour(white, adapting, screen, room, 0.0)
+}
+
+/// Retain some cone colour at low illumination for display. At zero this
+/// follows the original mesopic model, including fully scotopic vision.
+pub fn look_with_night_colour(
+    white: [f32; 3], adapting: f32, screen: f32, room: Room, retain: f32,
+) -> Look {
     let bright = dot(LUMINANCE, white).max(1e-12);
     let colour = white.map(|value| value / bright);
     let cones = photopic(adapting, adapting * scotopic(colour));
+    let cones = cones + (1.0 - cones) * retain.clamp(0.0, 1.0);
     // Of the mesopic luminance (CIE 191), the rods' part: 1 - m of the scotopic luminance, which is 1700 / 683 of what
     // they take, times V'(555 nm) 683 / 1699
     let rod_part = (1.0 - cones) * 1700.0 / 1699.0;
@@ -406,8 +417,14 @@ pub fn look(white: [f32; 3], adapting: f32, screen: f32, room: Room) -> Look {
 impl Look {
     /// What the screen shows of light `c`, where 1 is the white the eye is used to: as finish.slang does it.
     pub fn show(&self, c: [f32; 3]) -> [f32; 3] {
+        self.show_with_saturation(c, 1.0)
+    }
+
+    /// The same CAM16 saturation multiplier as the live Picture control.
+    pub fn show_with_saturation(&self, c: [f32; 3], saturation: f32) -> [f32; 3] {
         let c = rods(c, self.cones, self.rods);
         let mut seen = self.scene.look(times(&self.to_cones, c));
+        seen.colourful *= saturation * saturation;
         let lightness = seen.lightness;
         seen.lightness = rolled(lightness);
         // (as saturated as it was: what the screen cannot show of how bright it is, it does not make up for by colour)
@@ -415,7 +432,18 @@ impl Look {
             seen.colourful *= (seen.lightness / lightness).sqrt();
         }
         let adapted = self.screen.unlook(seen);
-        fitted(times(&self.from_cones, adapted).map(|value| value * self.shown))
+        let rgb = fitted(times(&self.from_cones, adapted).map(|value| value * self.shown));
+        // Night adaptation dims diffuse white but cannot cap a bright emitter.
+        let chroma = ((seen.colourful - 3.0) / 18.0).clamp(0.0, 1.0);
+        let daylight = ((self.shown - 0.5) * 2.0).clamp(0.0, 1.0);
+        let neutral = daylight * daylight * (3.0 - 2.0 * daylight)
+            * (1.0 - chroma * chroma * (3.0 - 2.0 * chroma));
+        let shoulder = 100.0 - self.knee;
+        let start = 100.0 - 0.32 * neutral * shoulder;
+        let end = 100.0 + (1.5 - 0.85 * neutral) * shoulder;
+        let t = ((lightness - start) / (end - start)).clamp(0.0, 1.0);
+        let peak = t * t * (3.0 - 2.0 * t);
+        rgb.map(|value| value * (1.0 - peak) + peak)
     }
 }
 
@@ -548,6 +576,12 @@ mod tests {
     #[test]
     fn rolled_keeps_what_fits() {
         assert_eq!(rolled(50.0), 50.0);
-        assert!(rolled(100.0) < 100.0 && rolled(400.0) < 100.0 && rolled(400.0) > rolled(200.0));
+        assert!(rolled(100.0) < 100.0);
+        assert_eq!(rolled(145.0), 100.0);
+        for n in 0..200 {
+            assert!(rolled(n as f32) <= rolled(n as f32 + 1.0));
+        }
+        let dim = look([20.0; 3], 20.0, 200.0, Room::Dim);
+        assert_eq!(dim.show([32.0; 3]), [1.0; 3]);
     }
 }

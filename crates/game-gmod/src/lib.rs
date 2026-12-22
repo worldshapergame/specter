@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod bsp;
 pub mod bytes;
+mod cubemaps;
 pub mod files;
 pub mod keyvalues;
 #[cfg(windows)]
