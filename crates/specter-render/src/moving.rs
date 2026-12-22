@@ -185,7 +185,7 @@ impl Drawn {
             first_vertex: to.first_vertex,
             nearer: to.nearer,
             flags,
-            spare: 0,
+            backing: 0.0,
             size: to.size,
             dye: dye.map_or([0.0; 12], bytemuck::cast),
         }
@@ -293,7 +293,7 @@ pub struct Moved {
     first_vertex: u32,
     nearer: f32,
     flags: u32,
-    spare: u32,
+    backing: f32,
     /// Where how large it is gets added up.
     size: u64,
     /// Of one that is dyed: its colour where its vertices' red, green and blue are nothing, then where each is full.

@@ -53,6 +53,13 @@ void settle(uint vertex, float3 normal, bool outwards)
 {
     uint at = moved->firstVertex + vertex;
     moved->to[at].normal = packDirection(normal);
+    if (moved->backing > 0)
+    {
+        Vertex back = moved->to[at];
+        back.position = placeOf(vertex) - normal * moved->backing;
+        back.normal = packDirection(-normal);
+        moved->to[at + moved->vertices] = back;
+    }
     if (outwards)
     {
         float3 place = placeOf(vertex);
@@ -90,6 +97,17 @@ void main(uint3 id : SV_DispatchThreadID)
     if (twice)
         for (uint i = 0; i < 3; i++)
             moved->toIndices[(put + 1) * 3 + i] = first + v[(3 - i) % 3];
+
+    if (moved->backing > 0)
+    {
+        // The second interface faces the other way. Keep even/odd pairs intact.
+        uint back = (2 * moved->triangles + put) * 3;
+        for (uint j = 0; j < 3; j++)
+        {
+            moved->toIndices[back + j] = first + moved->vertices + v[(3-j)%3];
+            moved->toIndices[back + 3 + j] = first + moved->vertices + v[j];
+        }
+    }
 
     bool outwards = moved->nearer > 0 && (moved->flags & MOVED_TWO_SIDED) == 0;
     // (not from where a neighbour may have moved them to)

@@ -50,7 +50,7 @@ struct Moved
     uint firstVertex;
     float nearer; // moved out of what it lies on by this share of how far it is from the eye
     uint flags;
-    uint spare;
+    float backing; // thickness for explicit crystal on an open sheet, otherwise zero
     uint* size; // how large it is: as in Instance
     // Of one that is dyed, as shares of its tint: its colour where its vertices' red, green and blue are nothing, then
     // where each of them is full
