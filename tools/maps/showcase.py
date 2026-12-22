@@ -28,7 +28,7 @@ What stands where (the sun is up 45 degrees in the south-south-west, its light g
   lens, cubes, to pick up and change.
 - West, a burning glass: a lens 96 across, facing the sun, bringing it to a point on a stone plate; and a glass ball.
   East of it, the same of Specter glass, smooth and held still (the physics gun frees it).
-- Beside the way in, six buttons that say what they do: midnight, noon, morning and evening (Specter glass's day and
+- Beside the way in, eight moon phase buttons, plus six buttons that say what they do: midnight, noon, morning and evening (Specter glass's day and
   night), and a day in 1 real minute or in 1 hour.
 - North-east, a pitch dark room, in by a black passage that turns three times: glass on a table, for the flashlight.
 - North-east, an aquarium in the sun: water in a glass tank, stones on its floor.
@@ -49,9 +49,9 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from . import showcase_signs, showcase_quay, showcase_echo, showcase_flight, showcase_materials
+    from . import showcase_signs, showcase_optics, showcase_quay, showcase_echo, showcase_flight, showcase_materials
 else:
-    import showcase_signs, showcase_quay, showcase_echo, showcase_flight, showcase_materials
+    import showcase_signs, showcase_optics, showcase_quay, showcase_echo, showcase_flight, showcase_materials
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "runs/maps/showcase"
@@ -95,6 +95,17 @@ BUTTONS = [
     ("minute", ("1 DAY =", "1 MINUTE"), [0.12, 0.30, 0.18], 0.85, "SetMinutes,1", (-818, 20)),
     ("hour", ("1 DAY =", "1 HOUR"), [0.62, 0.64, 0.66], 0.02, "SetMinutes,60", (-884, 20)),
 ]
+# Separate bank beside the clock. Phase inputs leave the time and pause state alone.
+for i, (phase, words) in enumerate([
+    ("new", ("NEW", "MOON")), ("crescent", ("WAXING", "CRESCENT")),
+    ("first", ("FIRST", "QUARTER")), ("gibbous", ("WAXING", "GIBBOUS")),
+    ("full", ("FULL", "MOON")), ("waninggibbous", ("WANING", "GIBBOUS")),
+    ("last", ("LAST", "QUARTER")), ("waningcrescent", ("WANING", "CRESCENT")),
+]):
+    fraction = min(i, 8-i) / 4
+    colour = [0.035 + 0.62*fraction, 0.065 + 0.65*fraction, 0.18 + 0.67*fraction]
+    BUTTONS.append(("moon_" + phase, words, colour, 0.95 if fraction < 0.5 else 0.01,
+                    "SetPhase," + phase, (-900 - 62 - 66*(i % 4), 76 - 28*(i // 4))))
 BUTTON_W, BUTTON_H = 62, 24
 
 
@@ -902,16 +913,7 @@ def build():
         m.entity({"classname": "func_detail"}, [m.solid(box(*b), stone)])
 
     # South-east, two mirrors face each other: the sun, thrown back and forth between them, and a glass gem between
-    def mirror(x0, x1, facing):
-        keys = {"classname": "func_reflective_glass", "rendermode": "0", "renderamt": "255",
-                "rendercolor": "255 255 255", "disableshadows": "0", "StartDisabled": "0", "Solidity": "2",
-                "solidbsp": "0"}
-        m.entity(keys, [m.solid(box(x0, -572, 8, x1, -428, 168), faced(**{facing: own("mirror")}, other=nodraw))])
-
-    W(m.solid(box(784, -580, 0, 800, -420, 176), plaster))
-    mirror(800, 802, "east")
-    W(m.solid(box(1000, -580, 0, 1016, -420, 176), plaster))
-    mirror(998, 1000, "west")
+    showcase_optics.exhibits(m, box, faced, own, glass, upright_prism, plaster)
     W(m.solid(box(892, -508, 0, 908, -492, 40), plaster))
     glass(octahedron(900, -500, 72, 24, 30))
 
@@ -948,14 +950,6 @@ def build():
     W(m.solid(box(-1200, LY1 - 16, 112, -1140, LY1, LH), plaster))
     W(m.solid(box(LX0, LY0, LH, LX1, LY1, LH + 16), plaster))
     W(m.solid(box(-1260, -560, 0, -1040, -544, 160), plaster))
-    W(m.solid(box(-1340, -840, 2, -1260, -760, 40), plaster))
-    glass(ball(-1300, -800, 61, 20))
-    m.entity({"classname": "light", "origin": "-1300 -800 170", "_light": "255 214 170 260",
-              "_lightHDR": "-1 -1 -1 1", "_lightscaleHDR": "1", "_quadratic_attn": "1"})
-    glass(upright_prism(-1250, -690, 48, 3, 99, 90))
-    m.entity({"classname": "light_spot", "origin": "-1420 -690 51", "angles": "0 0 0", "pitch": "0",
-              "_light": "255 250 240 1400", "_lightHDR": "-1 -1 -1 1", "_lightscaleHDR": "1", "_inner_cone": "5",
-              "_cone": "9", "_exponent": "1", "_quadratic_attn": "1"})
 
     # Before the garden, a bench of Specter glass (the add-on's shapes): prisms of glass that bend more and more,
     # balls, a lens, cubes; to pick up and change (hold C, right-click one, Edit Properties). They stand still where
@@ -990,11 +984,14 @@ def build():
     # specter_daytime the time, or the real minutes a day takes)
     m.entity({"classname": "specter_daytime", "targetname": "daytime", "origin": "128 -820 120"})
     W(m.solid(box(120, -884, 0, 136, -756, 104), plaster))
+    W(m.solid(box(120, -1160, 0, 136, -900, 104), plaster))
     keys = {"classname": "func_button", "spawnflags": "1025", "speed": "5", "wait": "1", "lip": "0",
             "movedir": "0 0 0", "sounds": "0", "rendercolor": "255 255 255", "renderamt": "255"}
     for name, _, _, _, said, (y0, z0) in BUTTONS:
         m.entity(dict(keys), [m.solid(box(116, y0, z0, 120, y0 + BUTTON_W, z0 + BUTTON_H), own("button_" + name))],
                  [("OnPressed", f"daytime,{said},0,-1")])
+
+    showcase_optics.controls(m, box, plaster, keys)
 
     # North-east, a pitch dark room: no lamp, no window, white inside; in by a passage painted black that turns three
     # times, so no light from outside gets in (what does is under a hundred-thousandth of it). Glass on a table in the

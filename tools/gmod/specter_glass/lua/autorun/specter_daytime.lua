@@ -1,8 +1,8 @@
 -- Specter glass: day and night. The sun goes round over any map, and the time of day goes on by itself. Two things are
 -- set: the time, and how many real minutes a whole day takes. In the spawn menu (Q, Utilities, Specter, Time of day),
 -- from the console:
---   specter_time 18:30          (or 18.5, or midnight, morning, noon, evening)
---   specter_day_minutes 10      (a whole day in 10 real minutes; 0: the time stands still)
+--   time 18:30          (or 18.5, or midnight, morning, noon, evening)
+--   day_minutes 10      (a whole day in 10 real minutes; 0: the time stands still)
 -- or by the map itself, through the specter_daytime entity (its inputs SetTime and SetMinutes; its outputs OnDawn,
 -- OnDay, OnDusk and OnNight).
 --
@@ -23,7 +23,7 @@ local on = CreateConVar("specter_daytime", "1", SHARED, "Day and night go round 
 local minutes = CreateConVar("specter_day_minutes", "24", SHARED, "1 day = so many real minutes (0: the time stands still)", 0, 10080)
 local painted = CreateConVar("specter_daytime_sky", "1", SHARED, "Paint the sky by the time of day", 0, 1)
 local shining = CreateConVar("specter_daytime_sun", "1", SHARED, "The sun shines (0: it is not drawn, as if behind clouds)", 0, 1)
-local baked = CreateConVar("specter_daytime_baked", "0", SHARED, "Dim the map's baked light by night (stutters as it changes)", 0, 1)
+local baked = CreateConVar("specter_daytime_baked", "0", SHARED, "Dim baked map light at night (static props keep their lighting)", 0, 1)
 
 -- The time of day, in hours from midnight: where it stood at a moment, and whether it stands still
 local function hour_at(per)
@@ -38,15 +38,39 @@ function D.Hour()
 end
 
 -- Times of day by name, as the buttons have them
-D.NAMED = { midnight = 0, morning = 8, noon = 12, evening = 17 }
+D.NAMED = { midnight = 0, sunrise = 6, morning = 8, noon = 12, evening = 17, sunset = 18 }
+-- Eighths of a synodic month. Positive elongation trails the sun.
+D.PHASES = { new = 0, crescent = 1, waxingcrescent = 1, first = 2, quarter = 2,
+    firstquarter = 2, gibbous = 3, waxinggibbous = 3, full = 4,
+    waninggibbous = 5, last = 6, lastquarter = 6, waningcrescent = 7 }
+
+function D.Phase()
+    local n = GetGlobal2Int("specter_moon_phase", 0)
+    return (n > 4 and n - 8 or n) * math.pi / 4
+end
+
+function D.MoonAt(hour)
+    return D.SunAt(hour - D.Phase() * 12 / math.pi)
+end
 
 -- A time of day as people write it: 18:30, 18.5, 6:15pm, or a name above. `nil`: none
 function D.Parse(text)
     text = tostring(text or ""):lower():gsub("%s", "")
+    -- Day is the first exact alignment of the full direction (including
+    -- azimuth), not the earlier crossing of the same elevation. Without
+    -- a designed sun use the first full daylight on the painted sky curve.
+    local latitude = math.rad(GetGlobal2Float("specter_daytime_latitude", 40))
+    local function crossing(degrees)
+        return math.deg(math.acos(math.Clamp(math.sin(math.rad(degrees)) / math.cos(latitude), -1, 1))) / 15
+    end
+    if text == "day" then return GetGlobal2Float("specter_daytime_alignment", 12 - crossing(30)) end
+    if text == "night" then return 12 + crossing(-18) end
     if D.NAMED[text] then return D.NAMED[text] end
     local h, m, half = text:match("^(%d+):?(%d*)([ap]?)m?$")
     if not h then return tonumber(text) end
     h, m = tonumber(h), tonumber(m) or 0
+    if m >= 60 or h > 24 or (h == 24 and m ~= 0)
+        or (half ~= "" and (h == 0 or h > 12)) then return nil end
     if half == "p" and h < 12 then h = h + 12 elseif half == "a" and h == 12 then h = 0 end
     return h + m / 60
 end
@@ -225,9 +249,23 @@ if SERVER then
         D.Apply(true)
     end
 
+    -- A precision stop must stay aligned long enough to visit the exhibit.
+    -- Remember only pauses made by a cue. Manual pause and day length win.
+    local heldByCue = false
+    function D.Visit(text, hour)
+        local cue = text == "day" or text == "night"
+        if heldByCue or not GetGlobal2Bool("specter_daytime_still", false) then
+            SetGlobal2Bool("specter_daytime_still", cue)
+            heldByCue = cue
+        end
+        D.Set(hour)
+    end
+
     function D.Still(still)
+        heldByCue = false
         D.Set(D.Hour())
         SetGlobal2Bool("specter_daytime_still", still and true or false)
+        if not still and minutes:GetFloat() <= 0 then D.SetMinutes(24) end
     end
 
     -- How fast the day goes: 1 day = so many real minutes (0: it stands still). It goes on from where it is
@@ -378,6 +416,7 @@ if SERVER then
         local latitude, turn, hour = fit(sun)
         SetGlobal2Float("specter_daytime_latitude", latitude)
         SetGlobal2Float("specter_daytime_turn", turn)
+        if sun and sun.z > 0.02 then SetGlobal2Float("specter_daytime_alignment", hour) end
         -- (a map that says what time it starts at has said so by now, through its specter_daytime)
         if not D.started then D.Set(hour) end
         -- (in every tick, so the sun and the sky go on as smoothly as the game goes)
@@ -385,6 +424,7 @@ if SERVER then
     end)
 
     cvars.AddChangeCallback("specter_day_minutes", function(_, old, new)
+        heldByCue = false
         -- (the time goes on from where it was)
         local was = hour_at(tonumber(old) or 0)
         SetGlobal2Float("specter_daytime_h0", was)
@@ -399,21 +439,79 @@ if SERVER then
         return not IsValid(ply) or ply:IsAdmin() or game.SinglePlayer()
     end
 
-    concommand.Add("specter_time", function(ply, _, _, text)
+    local function setTime(ply, command, args)
         if not allowed(ply) then return end
-        local hour = D.Parse(text)
-        if not hour then
-            if IsValid(ply) then ply:PrintMessage(HUD_PRINTCONSOLE, "specter_time: a time such as 18:30, 18.5, midnight, morning, noon or evening\n") end
+        -- RunConsoleCommand quotes its arguments. The parsed words also work
+        -- for console input such as time 6:15 pm.
+        local text = table.concat(args, ""):lower()
+        local phase
+        for first = 2, #args do
+            local suffix = table.concat(args, "", first):lower():gsub("[-_]", "")
+            if D.PHASES[suffix] then
+                phase = D.PHASES[suffix]
+                text = table.concat(args, "", 1, first-1):lower()
+                break
+            end
+        end
+        if text == "pause" or text == "resume" then
+            D.Still(text == "pause")
             return
         end
-        D.Set(hour)
-    end, function() return { "specter_time midnight", "specter_time morning", "specter_time noon", "specter_time evening" } end,
-        "Sets the time of day: 18:30, 18.5, midnight, morning, noon or evening")
+        local hour = D.Parse(text)
+        if not hour or not (hour >= 0 and hour <= 24) then
+            if IsValid(ply) then ply:PrintMessage(HUD_PRINTCONSOLE, command .. " day, night full, sunrise, morning, noon, evening, sunset, midnight full, 18:30, pause or resume\n") end
+            return
+        end
+        if phase then SetGlobal2Int("specter_moon_phase", phase) end
+        D.Visit(text, hour)
+    end
+    for _, name in ipairs({"specter_time", "time"}) do
+        concommand.Add(name, setTime, function(command)
+            local choices = {}
+            for _, word in ipairs({"day","night","sunrise","morning","noon","evening","sunset","midnight full","night new","pause","resume"}) do
+                choices[#choices + 1] = command .. " " .. word
+            end
+            return choices
+        end, "Set the time of day or pause and resume the clock")
+    end
+    concommand.Add("day_minutes", function(ply, _, args)
+        if not allowed(ply) then return end
+        local value = tonumber(args[1])
+        if value and value >= 0 and value <= 10080 then D.SetMinutes(value) end
+    end, nil, "Real minutes per day, 0 to pause")
 end
 
 if CLIENT then
+    -- Publish the actual direction rather than asking the renderer to
+    -- infer time from an animated or paused painted sky. No disk traffic
+    -- per frame. Expiry protects the next map if the game stops abruptly.
+    local skyFile = "specter_sky.txt"
+    local lastSky, refreshed
+    local function clearSky()
+        lastSky = nil
+        if file.Exists(skyFile,"DATA") then file.Delete(skyFile) end
+    end
+    hook.Add("ShutDown", "specter_sky", clearSky)
+    timer.Create("specter_sky", 0.2, 0, function()
+        if not (on:GetBool() and painted:GetBool() and shining:GetBool()) then
+            clearSky()
+            return
+        end
+        local hour = D.Hour()
+        local s, m = D.SunAt(hour), D.MoonAt(hour)
+        local sky = string.format("%s %.7f %.7f %.7f %.7f %.7f %.7f %.7f",
+            game.GetMap(), s.x,s.y,s.z,m.x,m.y,m.z,D.Phase())
+        if sky == lastSky and RealTime() - refreshed < 1 then return end
+        file.Write(skyFile, sky)
+        lastSky, refreshed = sky, RealTime()
+    end)
+
     net.Receive("specter_daytime_baked", function()
-        render.RedownloadAllLightmaps(true)
+        -- One rebuild for a burst of time changes. Updating every static
+        -- prop synchronously was the costly part on large maps.
+        timer.Create("specter_refresh_baked", 0.25, 1, function()
+            render.RedownloadAllLightmaps(false, false)
+        end)
     end)
 
     hook.Add("PopulateToolMenu", "specter_daytime", function()
@@ -466,6 +564,7 @@ if CLIENT then
                     function() RunConsoleCommand("specter_time", name) end }
             end
             buttons({ at("midnight"), at("morning"), at("noon"), at("evening") })
+            buttons({ at("sunrise"), at("sunset") })
 
             panel:NumSlider("1 day = real minutes (0: stands still)", "specter_day_minutes", 0, 1440, 1)
             buttons({
@@ -474,8 +573,8 @@ if CLIENT then
             })
             panel:CheckBox("The sun shines", "specter_daytime_sun")
             panel:CheckBox("Paint the sky by the time of day", "specter_daytime_sky")
-            panel:CheckBox("Dim the map's baked light by night (stutters as it changes)", "specter_daytime_baked")
-            panel:Help("Console: specter_time 18:30 (or midnight, morning, noon, evening), specter_day_minutes 10. Maps: a button's output to a specter_daytime entity, input SetTime 18:30 or SetMinutes 10.")
+            panel:CheckBox("Dim baked map light at night (static props keep their lighting)", "specter_daytime_baked")
+            panel:Help("Use time day to align the sun, time night full for darkness with a full moon, time resume to continue, time sunrise, time sunset, time midnight full, time evening new, time 18:30, time pause, time resume or day_minutes 10. Phases: new, crescent, first, gibbous, full, waninggibbous, last, waningcrescent. Maps: a button's output to a specter_daytime entity, input SetTime 18:30 or SetMinutes 10.")
         end)
     end)
 end

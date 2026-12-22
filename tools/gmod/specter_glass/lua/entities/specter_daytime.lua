@@ -1,7 +1,7 @@
 -- Specter glass: what a map says to the time of day, and is told by it. Place a point entity of class
 -- "specter_daytime" in the map (Hammer: type the class name in by hand; it needs no FGD), give it a name, and:
 --
---   inputs   SetTime <time>       the time of day: 18:30, 18.5, midnight, morning, noon or evening
+--   inputs   SetTime <time>       the time of day: 18:30, 18.5, midnight, morning, noon, evening, day or night
 --            SetMinutes <minutes> 1 day = so many real minutes (0: the time stands still)
 --            (also Advance <hours>, and Stop and Go: the time stands still, or goes on)
 --   outputs  OnDawn, OnDay, OnDusk, OnNight   as the part of the day changes (and once when the map starts)
@@ -46,7 +46,18 @@ function ENT:AcceptInput(name, activator, caller, data)
     if not D then return false end
     name = name:lower()
     if name == "settime" then
-        D.Set(D.Parse(data) or 12)
+        local hour = D.Parse(data)
+        if not hour then return false end
+        D.Visit(tostring(data):lower(), hour)
+    elseif name == "setphase" then
+        local phase = D.PHASES[tostring(data):lower()]
+        if not phase then return false end
+        SetGlobal2Int("specter_moon_phase", phase)
+        D.Apply(true)
+        if IsValid(activator) and activator:IsPlayer() then
+            activator:ChatPrint("Moon phase: " .. data)
+        end
+        return true
     elseif name == "advance" then
         D.Set(D.Hour() + (tonumber(data) or 1))
     elseif name == "setminutes" and D.SetMinutes then
