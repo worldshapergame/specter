@@ -28,6 +28,18 @@ pub unsafe extern "C" fn specter_gmod_audio_v2(state: *mut c_void) -> i32 {
     unsafe { game_gmod::audio::open(state) }
 }
 
+// Only local file I/O under the loader lock. The shell, panic hook and crash watcher
+// wait for the first Direct3D call, before even loading DXVK.
+#[unsafe(no_mangle)]
+extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i32 {
+    match reason {
+        1 => specter_core::log::attach(),
+        0 => specter_core::log::detach(),
+        _ => {}
+    }
+    1
+}
+
 const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 const D3DERR_NOTAVAILABLE: i32 = 0x8876_086A_u32 as i32;
 

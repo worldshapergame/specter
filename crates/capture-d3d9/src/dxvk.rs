@@ -28,8 +28,7 @@ fn library() -> Option<*mut c_void> {
 }
 
 fn load() -> Option<Library> {
-    say!("Specter {} in {}", specter_core::VERSION, home::dir().display());
-    std::panic::set_hook(Box::new(|what| say!("Specter broke: {what}")));
+    specter_core::log::start();
     // Install Windows audio capture before games open their menu and world streams.
     specter_audio::start();
     if std::env::var_os("DXVK_LOG_PATH").is_none() {
