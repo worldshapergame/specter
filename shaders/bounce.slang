@@ -30,6 +30,15 @@ void main(uint3 id : SV_DispatchThreadID)
     uint cell = wantCell(lit);
     frame->seen[number].layer = seen.layer & 0xff | (cell + 1) << 8;
     Random random = Random(pixel, frame->number, 1);
+    if ((frame->flags & FRAME_DIRECT_ONLY) != 0)
+    {
+        // offer() already removed the specular share from the diffuse colour.
+        if ((seen.layer & SEEN_DENTED) != 0)
+            lit.dent = Dent.unpack(frame->dents[number]);
+        Bands matt = unpackBands(seen.color) * (1 / PI);
+        lighten(pixel, exposed(visibleSky(lit, matt, random)));
+        return;
+    }
     // Now and then as if from a mirror, as often as that matters
     Bands even = unpackBands(seen.color) * (1 / PI);
     Bands clear = unpackBands(seen.clear);
@@ -45,7 +54,8 @@ void main(uint3 id : SV_DispatchThreadID)
     float likely = (1 - glance) * upright / PI + (glance > 0 ? glance * skin.chance(along) : 0);
     Way way = Way.on(lit, above(along, lit.flat));
     way.within = lit.medium;
-    way.carried = (even + clear * skin.mirrors(along, 0)) * (upright / max(likely, 1e-9));
+    float specular = skin.mirrors(along, 0);
+    way.carried = (even + clear * specular) * (upright / max(likely, 1e-9));
     if ((seen.layer & SEEN_DENTED) != 0
         && random.next() >= Dent.unpack(frame->dents[number]).lets(along, lit.flat))
     {
@@ -99,6 +109,19 @@ void main(uint3 id : SV_DispatchThreadID)
             later.gloss = gloss.pack();
             if (any(later.color != 0) || gloss.reflects > 0)
                 frame->later[Count.add(frame->counts + 1)] = later;
+        }
+    }
+    else if (way.missedScreen && frame->probeCount != 0 && specular > 0 && any(seen.clear != 0))
+    {
+        // This estimator carries diffuse and glossy energy on the same ray.
+        // Replace the specular share of the old sky fallback only.
+        Hit miss = {};
+        Bands fill;
+        if (filledGap(miss, way.from, way.along, 0, fill) > 0)
+        {
+            Bands prior = way.along.z > 0 ? skyBands(way.along) : Bands(0);
+            Bands reflected = unpackBands(seen.clear) * (specular * upright / max(likely, 1e-9));
+            way.found = way.found + reflected * (fill + prior * -1);
         }
     }
     lighten(pixel, exposed(way.found));

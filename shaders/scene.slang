@@ -32,6 +32,7 @@ struct Instance
     uint sizedTriangles; // 1: there is a size for each triangle, a number; 0: for each part, in sixteenths
     uint* sizes;
     float3x4 before;
+    float3x4 now;
 };
 
 static const uint MATERIAL_OPENING = 1;
@@ -61,6 +62,9 @@ float frostOf(Material m)
     return float(m.gloss >> 24) * (FROST_MOST / 255);
 }
 static const uint MATERIAL_FOUND = 16384;       // where its own light falls is found otherwise than by rays that meet it
+static const uint MATERIAL_WIRE = 131072;
+static const uint MATERIAL_FEEDBACK = 262144;
+static const uint MATERIAL_DISPLAY = 524288;
 static const uint MATERIAL_SHAPE = 65536;       // the texture's colours say nothing
 static const uint MATERIAL_DRIFTS = 32768;      // where it is turned straight to the eye, it is no light but takes it
 
@@ -131,6 +135,8 @@ struct Eye
 
     float2 findAlong(float3 way, float2 size)
     {
+        if (frame->lens != 0)
+            return (panorama(this, way) * 0.5 + 0.5) * size;
         // (what is behind the eye is seen nowhere: somewhere far outside will do)
         float away = max(dot(way, forward), 1e-3);
         float2 at = float2(dot(way, right) / dot(right, right), -dot(way, up) / dot(up, up)) / away;
@@ -401,11 +407,20 @@ struct Optics
                         // the share of the light it holds
 };
 
+// Keep the temporal estimate independent of its spatial reconstruction.
+// Only the reader uses resolved, so diffusion cannot accumulate over time.
+struct CausticReceiver
+{
+    Bands mean;
+    Bands resolved;
+    int4 grid; // cell xyz, side | level << 3 | source << 9
+};
+
 struct Caustics
 {
     uint* keys;    // for each place: 0, or what the patch kept there is known by
     uint* sums;    // what came to it in this frame of each wavelength, in steps
-    Bands* held;   // what is known of the light that falls on each unit of its surface
+    CausticReceiver* held;   // what is known of the light that falls on each unit of its surface
     uint* states;  // in how many frames that was found, CAUSTIC_MOVING, CAUSTIC_ROSE and CAUSTIC_FELL
     uint* reached; // the frame the eye last looked for light on it
     float* squared; // what is known of the square of how bright what comes to it is, all wavelengths together
@@ -588,7 +603,7 @@ struct Frame
     float outdoor;   // how bright the light outside is, in lux: the sun's on what faces it, and the sky's on the ground
     float3 skySunWas; // where the brightest of the sky's picture was last seen
     float skySunHalf; // and half its brightness there: 0 where the middle of what is that bright is not looked for
-    uint skySpare;    // (so what follows stays on eight bytes)
+    float saturation;
     float exposure; // what light is multiplied by to be shown, where 1 is white
     float held;     // and what it is multiplied by in the traced picture
     uint glareCount; // how many triangles all glares have together
@@ -615,7 +630,7 @@ struct Frame
     // For each texture, how often it was seen larger than it is, where drawing it finer shows: if FRAME_LOOKING says so
     uint* looked;
     float deeper; // how much deeper the reliefs of surfaces are than found: 1 as found, 0 flat
-    uint unused;
+    uint network; // actual neural grid in pixels, packed x/y, zero for full size
     Caustics caustics; // read where FRAME_CAUSTICS says so
     // For how many frames back light is gathered into this picture, 0: none; and what gathers it, BLUR_EYE or BLUR_CAMERA
     float blur;
@@ -633,7 +648,7 @@ struct Frame
     float3 airUp;
     float airFit;
     float3 airSun;
-    uint airUnused;
+    uint lens;
     // The stars (specter_core::stars), or nothing; the cells of the sky they are listed in, then the lists; the three
     // ways in the world toward the equinox, toward right ascension 6 hours and toward the north celestial pole; how much
     // they show (0 in the day); how wide each is seen, in radians; and what the air takes of starlight from straight up
@@ -644,10 +659,13 @@ struct Frame
     float3 starsY;
     float starsWide;
     float3 starsZ;
-    uint starsUnused;
+    float lensWidth;
     Bands starsDepth;
     Optics* optics;    // what the eye or the camera does to the picture; read where FRAME_OPTICS says so
     Seeing seeing;     // how light looks, in the scene and then on the screen (appearance.slang)
+    uint4* probes;      // xyz world position as floats, w texture slot
+    uint probeCount;
+    float probeWhite;
 
     // A game adds flames to its picture, and each is as bright as its picture says. Real ones are the brighter the deeper
     // they are, up to where nothing gets through any more; and what is dim on a screen is far dimmer in the world. Of what
@@ -670,6 +688,16 @@ static const uint FRAME_CAUSTICS = 8;
 static const uint FRAME_AS_IT_IS = 32;
 // The colours are shown without the tables of the screen (shaders/screen.slang)
 static const uint FRAME_NO_TABLES = 64;
+// What was made of the frame before is not to be mixed with this one: the view jumped, or light is held to another scale.
+static const uint FRAME_CUT = 128;
+static const uint FRAME_DIRECT_ONLY = 256;
+static const uint FRAME_SCREEN_PATHS = 1024;
+static const uint FRAME_SCREEN_REFLECTIONS = 2048;
+static const uint FRAME_WORLD_SUN = 0x40000000u; // bit 30, above the six layer bits
+static const uint FRAME_FILL = 0x80000000u; // enabled even on maps with no usable probes
+static const uint FRAME_MOON_LIGHT = 4096; // directional slot currently carries reflected moonlight
+static const uint FRAME_NIGHT_STARS = 16384; // clock-driven sky resolved at output resolution
+static const uint FRAME_MOON_VISIBLE = 8192; // real sky body, including in daylight
 // The wavelengths of what is seen part where they go out of what bends them unlike each other (rays.slang's Parting).
 static const uint FRAME_PARTS = 16;
 // And whether they part in the eye's own picture too, frame by frame. Not yet: what a pixel holds of one group of them in
@@ -706,6 +734,74 @@ static const uint LAYER_GLARE = 32; // what is nowhere but in the eye
 [[vk::binding(0, 1)]] Texture2D textures[];
 
 [[vk::push_constant]] ConstantBuffer<Frame*> frame;
+
+static const uint STAR_CELLS = 16; // specter_core::stars::CELLS
+
+// The cell of the sky a way among the stars lies in, as specter_core::stars::cell.
+uint starCell(float3 way)
+{
+    float3 size = abs(way);
+    uint axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+    uint face = axis * 2 + (way[axis] < 0 ? 1 : 0);
+    float u = way[(axis + 1) % 3] / size[axis], v = way[(axis + 2) % 3] / size[axis];
+    uint x = min(uint((u + 1) * 0.5 * STAR_CELLS), STAR_CELLS - 1);
+    uint y = min(uint((v + 1) * 0.5 * STAR_CELLS), STAR_CELLS - 1);
+    return (face * STAR_CELLS + y) * STAR_CELLS + x;
+}
+
+// Map pixels to rays directly. No oversized rectilinear image, missing
+// corners or resampling of the HUD. The inverse below also applies to the
+// previous camera, reflected motion and intermediate shutter positions.
+float2 lensScale()
+{
+    return frame->lensWidth * float2(1, float(frame->shown.y) / frame->shown.x);
+}
+
+float3 cameraRay(Eye eye, float2 at)
+{
+    if (frame->lens == 0)
+        return eye.forward + eye.right * at.x - eye.up * at.y;
+    float2 p = at * lensScale();
+    float3 right = normalize(eye.right), down = -normalize(eye.up);
+    if (frame->lens == 4)
+        return eye.forward * (1 - 0.25 * dot(p, p)) + right * p.x + down * p.y;
+    if (frame->lens == 3)
+        return eye.forward * cos(p.x) + right * sin(p.x) + down * p.y;
+    // Panini D=1. Natural uses the same horizontal half-angle mapping,
+    // a gentler vertical squeeze and a separate half-angle for elevation.
+    float q = 0.25 * p.x * p.x;
+    float3 horizontal = (eye.forward * (1 - q) + right * p.x) / (1 + q);
+    if (frame->lens == 2)
+        return horizontal + down * (p.y / (1 + q));
+    float v = p.y / (1 + 0.35 * q);
+    return horizontal * max(1 - 0.25 * v * v, 0.001) + down * v;
+}
+
+float2 panorama(Eye eye, float3 direction)
+{
+    float3 d = normalize(direction);
+    float x = dot(d, normalize(eye.right)), y = -dot(d, normalize(eye.up)), z = dot(d, eye.forward);
+    float h = max(length(float2(x, z)), 1e-6);
+    float2 p;
+    if (frame->lens == 4)
+        p = 2 * float2(x, y) / max(1 + z, 1e-6);
+    else if (frame->lens == 3)
+        p = float2(atan2(x, z), y / h);
+    else
+    {
+        p.x = 2 * x / max(h + z, 1e-6);
+        float q = 0.25 * p.x * p.x;
+        p.y = frame->lens == 2 ? y * (1 + q) / h : 2 * y * (1 + 0.35 * q) / (1 + h);
+    }
+    return clamp(p / lensScale(), -16, 16);
+}
+
+// Forward Z changes sign at 90 degrees. Use radial distance consistently
+// for the depth guide and the previous frame visibility check in wide mode.
+float lensDepth(Eye eye, float3 delta)
+{
+    return frame->lens != 0 ? length(delta) : dot(delta, eye.forward);
+}
 
 // The traced picture and its guides tell colours by a red, green and blue that are purer than a screen's (ITU-R BT.2020):
 // so even those that a screen can not show, as of red paper under a candle, have some of each and none below 0. What
@@ -846,6 +942,22 @@ struct Veil
         veil.uv = a.uv * w.x + b.uv * w.y + c.uv * w.z;
         veil.second = a.second * w.x + b.second * w.y + c.second * w.z;
         veil.paint = dot(w, float3(a.paint >> 24, b.paint >> 24, c.paint >> 24)) / 255;
+        // A wire draw is a cutout. Convert the barycentric weights to
+        // distances to the three projected edges. Use the same footprint
+        // for the original ray, shadow tests and reflected views.
+        if ((frame->materials[materialOf(instance, part)].flags & MATERIAL_WIRE) != 0)
+        {
+            float3 point = a.position * w.x + b.position * w.y + c.position * w.z;
+            float3 eye = mul(toWorld, float4(point, 1)) - frame->eye.position;
+            float3 ab = mul((float3x3)toWorld, b.position - a.position);
+            float3 ac = mul((float3x3)toWorld, c.position - a.position);
+            float3 lengths = float3(length(cross(ac - ab, eye)), length(cross(ac, eye)), length(cross(ab, eye)));
+            float3 edge = w * abs(dot(across, eye)) / max(lengths, 1e-10);
+            // The texture LOD bias can make frame.spread zero. Line
+            // coverage depends on the ray grid, independently of filtering.
+            float pixel = 2.0 * frame->lensWidth / frame->size.x;
+            veil.paint = min(edge.x, min(edge.y, edge.z)) <= pixel * length(eye) ? 1 : 0;
+        }
         float2 u = b.uv - a.uv, v = c.uv - a.uv;
         veil.texelSpread = sqrt(abs(u.x * v.y - u.y * v.x) / max(area, 1e-20));
         return veil;
@@ -1384,16 +1496,21 @@ void bend<P : Print>(Material m, uint instance, uint part, uint triangle, float3
 
 // The light from behind everything. The six pictures look along +x, +y, +z above and -x, -y, -z below; in each the next
 // axis goes right and the one after it up, with a texel to spare all round.
-float3 skyAt(float3 along)
+float3 environmentAt(uint slot, float3 along)
 {
-    if (frame.sky < 0)
-        return 0;
     float3 size = abs(along);
     uint axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
-    Texture2D t = textures[NonUniformResourceIndex(frame.sky)];
+    Texture2D t = textures[NonUniformResourceIndex(slot)];
     uint width, height;
     t.GetDimensions(width, height);
     float inner = 1 - 6.0 / width;
     float2 at = float2(along[(axis + 1) % 3], -along[(axis + 2) % 3]) / size[axis] * inner * 0.5 + 0.5;
     return t.SampleLevel(smooth, (at + float2(axis, along[axis] < 0 ? 1 : 0)) / float2(3, 2), 0).rgb;
+}
+
+float3 skyAt(float3 along)
+{
+    if (frame.sky < 0)
+        return 0;
+    return environmentAt(uint(frame.sky), along);
 }

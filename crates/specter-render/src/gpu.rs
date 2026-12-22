@@ -38,6 +38,8 @@ impl Default for QueueLock {
 }
 
 pub struct Gpu {
+    #[cfg(windows)]
+    pub(crate) instance: ash::Instance,
     pub device: ash::Device,
     pub acceleration: khr::acceleration_structure::Device,
     pub family: u32,
@@ -155,6 +157,8 @@ impl Gpu {
                 get_device: instance.fp_v1_0().get_device_proc_addr,
             });
             Ok(Gpu {
+                #[cfg(windows)]
+                instance: instance.clone(),
                 acceleration: khr::acceleration_structure::Device::new(&instance, &device),
                 device,
                 family,
@@ -372,6 +376,8 @@ impl Drop for Gpu {
 /// What the card may still be using; freed when it is done.
 #[derive(Default)]
 pub struct Held {
+    #[cfg(windows)]
+    pub(crate) shared: Vec<crate::shared::Pictures>,
     pub buffers: Vec<Buffer>,
     pub images: Vec<Image>,
     pub structures: Vec<vk::AccelerationStructureKHR>,
@@ -384,6 +390,8 @@ pub struct Held {
 
 impl Held {
     pub fn free(&mut self, gpu: &Gpu) {
+        #[cfg(windows)]
+        self.shared.clear();
         for structure in self.structures.drain(..) {
             // SAFETY: the caller knows the card is done with everything held here.
             unsafe { gpu.acceleration.destroy_acceleration_structure(structure, None) };
@@ -476,6 +484,22 @@ pub fn full_barrier(device: &ash::Device, commands: vk::CommandBuffer) {
     }
 }
 
+/// Waits for everything before to be written where the CPU reads it, once it has waited for the card.
+pub fn to_the_cpu(device: &ash::Device, commands: vk::CommandBuffer) {
+    let barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(vk::AccessFlags2::HOST_READ);
+    // SAFETY: the caller records `commands` now.
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            commands,
+            &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier)),
+        );
+    }
+}
+
 /// Moves an image from one use to another.
 pub fn transition(
     device: &ash::Device,
@@ -489,27 +513,24 @@ pub fn transition(
 }
 
 /// Moves images, each with its number of levels, from one use to another.
-pub fn transitions(
+pub fn transitions<const N: usize>(
     device: &ash::Device,
     commands: vk::CommandBuffer,
-    images: &[(vk::Image, u32)],
+    images: &[(vk::Image, u32); N],
     from: vk::ImageLayout,
     to: vk::ImageLayout,
 ) {
-    let barriers: Vec<_> = images
-        .iter()
-        .map(|(image, mips)| {
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-                .old_layout(from)
-                .new_layout(to)
-                .image(*image)
-                .subresource_range(whole(*mips))
-        })
-        .collect();
+    let barriers = images.map(|(image, mips)| {
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(from)
+            .new_layout(to)
+            .image(image)
+            .subresource_range(whole(mips))
+    });
     // SAFETY: the caller records `commands` now and owns the images.
     unsafe {
         device.cmd_pipeline_barrier2(

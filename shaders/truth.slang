@@ -105,7 +105,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 at = (pixel + random.both()) / float2(frame->size) * 2 - 1;
     Way way = {};
     way.from = frame->state->eyeFrom;
-    way.along = normalize(eye.forward + at.x * eye.right - at.y * eye.up);
+    way.along = normalize(cameraRay(eye, at));
     way.spread = frame->spread;
     way.layers = LAYER_HELD;
     way.own = 0;

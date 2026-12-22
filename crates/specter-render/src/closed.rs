@@ -14,10 +14,12 @@ use std::collections::{HashMap, HashSet};
 
 /// What tells one thing the game draws from others from frame to frame: its surest name and its size, as the trail of
 /// moving things has it.
-pub type Key = (u64, u32, u32);
+// Include the optical mode. A mesh can be repainted from a sheet
+// coating to a true refractor without a vertex buffer change.
+pub type Key = (u64, u32, u32, bool);
 
 pub fn key(draw: &Drawn) -> Key {
-    (draw.names[0], draw.captured.vertices, draw.captured.index_count)
+    (draw.names[0], draw.captured.vertices, draw.captured.index_count, draw.clear() || draw.finish.glass_base.is_some())
 }
 
 /// At most so many things are asked about in one frame,
@@ -67,10 +69,10 @@ impl Closed {
         let finish = &draw.finish;
         let glass = draw.blend == Blend::Alpha
             && finish.even
-            && (finish.mirror || finish.gloss.reflects > 0.0)
+            && !finish.mirror && finish.gloss.reflects > 0.0
             && finish.gloss.metal == 0.0;
         draw.layer == Layer::World
-            && !draw.glare
+            && !draw.glare && !finish.mirror && !finish.display && !finish.wire
             && draw.medium().is_none()
             && !draw.shines()
             && (draw.clear() || glass)
@@ -81,7 +83,12 @@ impl Closed {
     // must be made universal: what is known of one thing is the first of its kind's that was asked about, whatever size
     // the others of that kind are drawn at, for the CPU is told nothing of their sizes
     pub fn chord(&self, draw: &Drawn) -> Option<f32> {
-        Self::may_be(draw).then(|| self.solid(&key(draw))).flatten()
+        if !Self::may_be(draw) { return None }
+        match self.known.get(&key(draw)) {
+            // Zero distinguishes a measured open painted sheet from a pending query.
+            Some(None) if draw.finish.crystal.is_some() => Some(0.0),
+            found => found.copied().flatten(),
+        }
     }
 
     /// As [`Self::chord`], by what tells it from others.
@@ -107,6 +114,11 @@ impl Closed {
             let triangles = &bytes[one.indices as usize..][..one.triangles as usize * 12];
             self.asking.remove(&one.key);
             let found = found_in(corners, triangles, one.first, one.every);
+            let refractive = one.key.3;
+            if !refractive && found.thin_sheet() {
+                self.known.insert(one.key, None);
+                continue;
+            }
             let chord = chord_of(&found);
             match chord {
                 Some(chord) => say!(

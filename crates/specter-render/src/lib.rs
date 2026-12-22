@@ -20,6 +20,8 @@ mod options;
 mod reload;
 mod renderer;
 pub mod screen;
+#[cfg(windows)]
+mod shared;
 mod shelf;
 mod sight;
 mod sky_sun;
@@ -33,7 +35,7 @@ pub use gpu::{Device, Gpu, QueueLock};
 pub use kept::Kept;
 pub use learned::{Answers, Net};
 pub use moving::{BASES, Captured, Drawn, FOLDED, Shape, TEXTURES};
-pub use options::{Light, Options};
+pub use options::{Light, Options, Volume};
 pub use renderer::{Game, Keep, Keeper, Renderer, Shot, Target, View};
 pub use specter_core::eye::Viewer;
 pub use specter_vendor::reconstruction::Model;

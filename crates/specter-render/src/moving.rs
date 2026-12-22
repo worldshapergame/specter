@@ -87,6 +87,9 @@ pub struct Drawn {
     pub clockwise: Option<bool>,
     /// It lies on something else, and is meant to be seen over it.
     pub on_top: bool,
+    pub biased: bool,
+    /// A texture layer over the identical vertices. Plane ordering works from any viewpoint.
+    pub same_surface: bool,
     /// It is seen through everything: light that is strewn in the eye, and no thing in the world.
     pub glare: bool,
     /// The mean length of a line through the solid of clear matter it closes round, in the world's units, where that is
@@ -100,7 +103,11 @@ impl Drawn {
     pub fn shines(&self) -> bool {
         let Finish { glow, glow_by_alpha, .. } = &self.finish;
         let some = glow.iter().zip(glow_by_alpha).any(|(a, b)| *a > 0.0 || a + b > 0.0);
-        some && !matches!(self.blend, Blend::Multiply(_))
+        // The game can draw a reflected camera as an unlit texture.
+        // Its radiance is already supplied by tracing the reflected ray.
+        // An edge has no luminous triangle area.
+        some && !self.finish.mirror && !self.finish.wire
+            && !matches!(self.blend, Blend::Multiply(_))
             && self.medium().is_none()
             && !self.clear()
     }
@@ -108,13 +115,22 @@ impl Drawn {
     /// Whether it is clear matter, as glass is: the game draws what lies behind it there ([`crate::Behind`]), and it is
     /// no face of a medium. It shows nothing of its own, and its colours are what gets through it.
     pub(crate) fn clear(&self) -> bool {
-        self.finish.through.behind.is_some() && self.medium().is_none()
+        (self.finish.crystal.is_some() || self.finish.through.behind.is_some()) && self.medium().is_none()
     }
 
     /// The medium it is the face of, as the way it is drawn says ([`crate::Through::medium`]): only in the world.
     // must be made universal: water in the surroundings far away is no medium yet, for its fog is in their own units
     pub(crate) fn medium(&self) -> Option<Medium> {
         (self.layer == Layer::World).then(|| self.finish.through.medium()).flatten()
+    }
+
+    /// Only explicit crystal paint gives a measured open surface a back interface.
+    fn sheet(&self) -> bool {
+        self.finish.crystal.is_some() && self.solid == Some(0.0)
+    }
+
+    fn output_vertices(&self) -> u32 {
+        self.captured.vertices * if self.sheet() { 2 } else { 1 }
     }
 
     /// Whether its triangles are written twice, once each way round: where it has no outside, and where it is the face
@@ -207,7 +223,7 @@ pub struct To {
 
 /// How often its triangles are written.
 pub fn sides(draw: &Drawn) -> u32 {
-    if draw.two_sided() { 2 } else { 1 }
+    if draw.sheet() { 4 } else if draw.two_sided() { 2 } else { 1 }
 }
 
 /// Records the making of the vertices and triangles of draws, whose records are at this address.
@@ -260,7 +276,7 @@ pub fn geometry(
 
 /// And which of those are its own, after `first` triangles of others.
 pub fn range(record: &Moved, first: &mut u32) -> vk::AccelerationStructureBuildRangeInfoKHR {
-    let count = record.triangles * if record.flags & TWO_SIDED != 0 { 2 } else { 1 };
+    let count = record.triangles * if record.backing > 0.0 { 4 } else if record.flags & TWO_SIDED != 0 { 2 } else { 1 };
     let range = vk::AccelerationStructureBuildRangeInfoKHR::default()
         .primitive_count(count)
         .primitive_offset(*first * 12);
@@ -372,6 +388,8 @@ pub struct Trail {
     vertices: u64,
     draws: HashMap<Name, Vec<Left>>,
     found: HashSet<u32>,
+    // Persistent screen glows versus additive particle bursts.
+    overlays: HashSet<u64>,
     /// How many things there have been in all frames so far.
     things: u32,
 }
@@ -451,13 +469,17 @@ fn structure_of(draw: &Drawn) -> usize {
 }
 
 /// Where a layer stands in a frame: its eye, and by how much it is enlarged around it.
-pub struct Around {
+pub struct Around<'a> {
+    /// Scene-owned maps are valid until the renderer changes world.
+    pub coatings: &'a [Worn],
     /// The camera of the frame's world.
     pub camera: Camera,
     /// The surroundings are this much larger here than where the game draws them.
     pub far_scale: f32,
     /// How many of the world's units make a metre.
     pub units_per_meter: f32,
+    /// To map first-person markings to display white as the eye adapts.
+    pub exposure: f32,
 }
 
 /// How far the `number`th draw that lies on something else is moved out of it, as a share of how far it is from the eye,
@@ -530,12 +552,28 @@ impl Moving {
         trail: &mut Trail,
     ) -> Result<Vec<Placed>> {
         let gpu = work.gpu;
-        let drawn: Vec<Drawn> =
+        let mut drawn: Vec<Drawn> =
             drawn.iter().map(|draw| Drawn { solid: closed.chord(draw), ..*draw }).collect();
         self.shiners.clear();
         self.glares.clear();
         self.worn.clear();
         let mut before = std::mem::take(trail);
+        // A group of newly appearing small additive sheets can be the
+        // actual emitter. Keep persistent halos in the optical glare path.
+        let particle = |draw: &Drawn| draw.glare && draw.layer == Layer::World
+            && draw.shines() && draw.triangles() <= 32 && draw.captured.images[0] != 0;
+        for draw in drawn.iter().filter(|draw| particle(draw)) {
+            trail.overlays.insert(draw.captured.images[0]);
+        }
+        if before.vertices != 0 && trail.overlays.difference(&before.overlays).take(2).count() == 2 {
+            for draw in &mut drawn {
+                if particle(draw) && !before.overlays.contains(&draw.captured.images[0]) {
+                    draw.glare = false;
+                }
+            }
+        }
+        // The camera rig has no valid third-person pose. Only draw an
+        // actual world attachment supplied with the character in Layer::Own.
         // Layer by layer, and in the game's order within each
         let mut draws: Vec<&Drawn> = drawn
             .iter()
@@ -546,7 +584,7 @@ impl Moving {
         if draws.is_empty() {
             return Ok(Vec::new());
         }
-        let all_vertices: u32 = draws.iter().map(|draw| draw.captured.vertices).sum();
+        let all_vertices: u32 = draws.iter().map(|draw| draw.output_vertices()).sum();
         let all_triangles: u32 = draws.iter().map(|draw| draw.triangles() * sides(draw)).sum();
         // (and copied from, to see whether they close round a solid)
         let read = vk::BufferUsageFlags::STORAGE_BUFFER
@@ -580,7 +618,7 @@ impl Moving {
                 _ => (seen.position, 1.0),
             };
             let count = draw.triangles();
-            records.push(draw.moved(
+            let mut record = draw.moved(
                 (seen, eye, scale),
                 &To {
                     vertices: self.vertices.address,
@@ -588,10 +626,15 @@ impl Moving {
                     first_vertex,
                     // (not the faces of what may be a solid of clear matter: they hide nothing they lie on, and moved
                     // out each along its own way they would part where they meet at an edge, and the solid be open)
-                    nearer: if draw.on_top && !Closed::may_be(draw) { lift(number) } else { 0.0 },
+                    nearer: if draw.on_top && !draw.same_surface && !Closed::may_be(draw) { lift(number) } else { 0.0 },
                     size: self.sizes.address + number as u64 * 4,
                 },
-            ));
+            );
+            if draw.sheet() {
+                // No thickness was supplied by this mesh. Model a 10 mm pane.
+                record.backing = 0.01 * around.units_per_meter;
+            }
+            records.push(record);
             let shown: [_; BASES] = std::array::from_fn(|i| match captured.textures[i] {
                 view if view == vk::ImageView::null() => None,
                 view => numbers.get(&view).copied().or_else(|| {
@@ -604,15 +647,34 @@ impl Moving {
                 }),
             });
             let shown = shown.map(|one| one.map(|number| Store::moving_texture(slot, number)));
-            let wish = Wish::of(draw);
+            // The live frame follows the scene's recognition results and
+            // fades. Lasting captures own their textures across frames.
+            let shared = draw.finish.coating.filter(|_| slot < SLOTS as u32)
+                .and_then(|id| around.coatings.get(id as usize));
+            // A display is a render target for this draw, never a still material.
+            let wish = if shared.is_none() && !draw.finish.display && draw.finish.crystal.is_none() { Wish::of(draw) } else { None };
             if let (Some(number), Some(wish)) = (shown[0], &wish) {
                 // (what is drawn once stays as long as the frame's part of the lists that has it)
                 cache.shown_as(number, wish, slot >= SLOTS as u32);
             }
             let worn = wish.and_then(|wish| cache.ask(&wish).0);
-            let bare = worn.as_deref().unwrap_or(&Worn::BARE);
-            let material =
+            let bare = shared.or(worn.as_deref()).unwrap_or(&Worn::BARE);
+            let mut material =
                 GpuMaterial::moving(shown, bare, draw, store.levels, around.units_per_meter);
+            // The camera and the feedback screen both carry display RGB.
+            // Limit adaptive panel white to a daylight-readable display,
+            // retaining the ordinary emissive level at low light.
+            if draw.finish.display {
+                material.bright = material.bright.max((0.7 / around.exposure.max(1e-6)).min(8000.0));
+            }
+            // Masked self-lit paint can be visible in darkness without being
+            // as bright as a screen. Leave additive flashes and lamps alone.
+            if draw.layer == Layer::Held && draw.blend == Blend::None
+                && draw.finish.tint.iter().any(|&v| v > 0.0)
+                && draw.finish.glow_by_alpha.iter().any(|&v| v != 0.0)
+            {
+                material.bright = material.bright.min(2.0 / around.exposure.max(1e-6));
+            }
             materials.push(material);
             self.worn.extend(worn);
             let material = Store::moving_material(slot, number as u32);
@@ -655,7 +717,7 @@ impl Moving {
             trail.leave(draw, first_vertex, thing);
             let at = u64::from(first_vertex) * vertex_size;
             asks.push((*draw, at, first_vertex, u64::from(first_triangle) * 12));
-            first_vertex += captured.vertices;
+            first_vertex += draw.output_vertices();
             first_triangle += count * sides(draw);
         }
         store.name_moving(slot, &materials, &textures)?;

@@ -18,7 +18,7 @@ use specter_core::clues::{Clue, Clues, Shape};
 use specter_core::levels::Levels;
 use specter_core::say;
 use specter_core::scene::{
-    Blend, Gloss, Glow, Layer, Leans, Material, Polish, Says, Scene, Texture,
+    Blend, Gloss, Glow, Layer, Leans, Material, Mesh, Part, Polish, Says, Scene, Texture,
 };
 use specter_core::spectral::Bands;
 use specter_core::{glass, optics, solid};
@@ -50,7 +50,7 @@ pub struct GpuMaterial {
     /// What is known of each place on it, and on its second texture.
     maps: Maps,
     /// How bright its own light is where that is white.
-    bright: f32,
+    pub(crate) bright: f32,
     maps2: Maps,
     /// The texture that says where the second begins, or -1.
     mixed: i32,
@@ -120,6 +120,10 @@ pub type Shown = (vk::ImageView, vk::ImageLayout);
 /// What a surface does with its texture, as far as the game's own shader says.
 #[derive(Debug, Clone, Copy)]
 pub struct Finish {
+    /// Explicit physical material, independent of the game's fallback blending.
+    pub crystal: Option<glass::Crystal>,
+    /// Mean linear base colour of a uniform transparent coating, only used for volume absorption.
+    pub glass_base: Option<[f32; 3]>,
     /// Its share of the light that falls on it, over the texture's colour; all of these as light, not on a curve.
     pub tint: [f32; 3],
     /// The light it gives itself, over the texture's colour.
@@ -132,6 +136,14 @@ pub struct Finish {
     pub even: bool,
     /// Its colours say nothing: it is all white.
     pub shape: bool,
+    /// Raster fill mode requests just the triangle edges.
+    pub wire: bool,
+    /// Display the completed frame on a surface with ordinary model UVs.
+    pub feedback: bool,
+    /// An emissive display with a glass cover, including independent cameras.
+    pub display: bool,
+    /// Matching scene material for the inferred surface maps only.
+    pub coating: Option<u32>,
     /// Its second texture shows as much over the first as one part of its vertices' alpha says: this one.
     pub second: Option<u8>,
     /// Across and down, the texture's edge goes on for ever instead of the texture starting again.
@@ -197,16 +209,22 @@ impl Finish {
         let [u, v] = self.clamped;
         let yes = [self.even, self.shape, u, v, self.linear_paint, self.mirror, self.dye.is_some()];
         let yes = yes.into_iter().fold(0, |all, one| all << 1 | u32::from(one));
-        let yes = yes | self.second.map_or(0, |part| 1 + u32::from(part)) << 8;
+        let yes = yes | self.second.map_or(0, |part| 1 + u32::from(part)) << 8
+            | u32::from(self.wire) << 18 | u32::from(self.feedback) << 19 | u32::from(self.display) << 20;
         let rest = [alpha, gloss.reflects, gloss.rough, gloss.metal];
-        let numbers = colors.chain(rest).map(f32::to_bits).chain([yes]);
-        numbers.chain(self.told.numbers()).chain(self.through.numbers())
+        let optical = self.crystal.map(|c| [u32::from(c.ior), c.dispersion.to_bits(), c.saturation.to_bits(),
+            c.depth.to_bits(), c.roughness.to_bits(), c.tint[0].to_bits(), c.tint[1].to_bits(), c.tint[2].to_bits()]);
+        let numbers = colors.chain(rest).map(f32::to_bits).chain([yes]).chain(optical.into_iter().flatten());
+        numbers.chain(self.glass_base.into_iter().flatten().map(f32::to_bits))
+            .chain([self.coating.unwrap_or(u32::MAX)]).chain(self.told.numbers()).chain(self.through.numbers())
     }
 }
 
 impl Default for Finish {
     fn default() -> Self {
         Finish {
+            crystal: None,
+            glass_base: None,
             tint: [1.0; 3],
             glow: [0.0; 3],
             tint_by_alpha: [0.0; 3],
@@ -214,6 +232,10 @@ impl Default for Finish {
             alpha: 1.0,
             even: false,
             shape: false,
+            wire: false,
+            feedback: false,
+            display: false,
+            coating: None,
             second: None,
             clamped: [false; 2],
             linear_paint: false,
@@ -246,6 +268,9 @@ mod flag {
     pub const FOUND: u32 = 16384;
     pub const DRIFTS: u32 = 32768;
     pub const SHAPE: u32 = 65536;
+    pub const WIRE: u32 = 131072;
+    pub const FEEDBACK: u32 = 262144;
+    pub const DISPLAY: u32 = 524288;
 }
 
 /// A colour from the screen's curve to light.
@@ -288,6 +313,10 @@ fn frost(draw: &Drawn) -> u32 {
 fn strength(blend: Blend) -> f32 {
     match blend {
         Blend::Cutout(least) => least,
+        // Compressed half-grey in a double-modulate decal can decode
+        // slightly below neutral. Normalize once at material upload so
+        // the clear border cannot darken every path crossing the quad.
+        Blend::Multiply(by) if by >= 2.0 => by / 0.935,
         Blend::Multiply(by) => by,
         _ => 0.0,
     }
@@ -309,6 +338,9 @@ impl GpuMaterial {
         for (on, bit) in [
             (finish.even, flag::EVEN),
             (finish.shape, flag::SHAPE),
+            (finish.wire, flag::WIRE),
+            (finish.feedback, flag::FEEDBACK),
+            (finish.display, flag::DISPLAY),
             (finish.clamped[0], flag::CLAMPED_U),
             (finish.clamped[1], flag::CLAMPED_V),
             // (the face of a medium mirrors as such a face does)
@@ -329,7 +361,18 @@ impl GpuMaterial {
         let (tint, glow, tint_by_alpha, glow_by_alpha) = match medium {
             Some(medium) => (none, medium.color, medium.inward, none),
             // (clear matter has no light of its own)
-            None if clear => (finish.tint, none, finish.tint_by_alpha, none),
+            None if clear || finish.mirror => (finish.tint, none, finish.tint_by_alpha, none),
+            // In a filtered self-illumination mask the low tail bleeds into
+            // unlit metal. Remove that pedestal only for opaque masked paint.
+            // Keep the fully lit endpoint and leave lamps, glass and decals alone.
+            None if draw.layer == Layer::Held && *blend == Blend::None
+                && finish.tint.iter().any(|&v| v > 0.0)
+                && finish.glow == none && finish.glow_by_alpha.iter().any(|&v| v > 0.0) =>
+            {
+                const FLOOR: f32 = 0.125;
+                let slope = finish.glow_by_alpha.map(|v| v / (1.0 - FLOOR));
+                (finish.tint, slope.map(|v| -FLOOR * v), finish.tint_by_alpha, slope)
+            }
             None => (finish.tint, finish.glow, finish.tint_by_alpha, finish.glow_by_alpha),
         };
         // What it is made of is what the game says: the recogniser's maps would take the colours of what gets through
@@ -343,14 +386,25 @@ impl GpuMaterial {
         let made = GpuMaterial {
             tint,
             alpha: if clear { 0.0 } else { finish.alpha },
-            glow,
+            // The feedback panel samples this frame only after its lighting is complete.
+            // Trace the physical cover everywhere, with no emission inside its own source.
+            glow: if finish.feedback { [0.0; 3] } else { glow },
             cutout: strength(*blend),
             base: texture.map_or(-1, |number| number as i32),
             base2: second.filter(|_| finish.second.is_some()).map_or(-1, |number| number as i32),
             flags,
             tint_by_alpha,
             glow_by_alpha,
-            gloss: pack_gloss(&finish.gloss) | if clear { frost(draw) << 24 } else { 0 },
+            // Flat alpha overlays lie on another surface. Its own gloss
+            // already supplies the reflection, including in the clear border.
+            gloss: if (draw.biased || draw.same_surface) && *blend == Blend::Alpha && finish.even
+                && !clear && medium.is_none() && !finish.mirror && finish.gloss.metal == 0.0
+                && finish.gloss.reflects <= 0.04
+            {
+                pack_gloss(&Gloss { reflects: 0.0, ..finish.gloss })
+            } else {
+                pack_gloss(&finish.gloss) | if clear { frost(draw) << 24 } else { 0 }
+            },
             maps,
             // (what is in the eye is as bright as the game has it on the screen)
             bright: if draw.glare { 0.0 } else { levels.glow(*blend) },
@@ -367,11 +421,17 @@ impl GpuMaterial {
         };
         // Where it closes round a solid, what the game shows through it is what is left over the mean chord, as for the
         // still scene's solids (`clear_all_over`)
-        // must be made universal: the colour of its texture is not known here, only what the game tints that with
         let Some(chord) = draw.solid else { return made };
+        if let Some(c) = finish.crystal {
+            told_solid(chord, 0.0, c.tint, c.transmission());
+            return made.crystal(c, units_per_meter);
+        }
         let through = std::array::from_fn(|i| match clear {
             true => finish.tint[i].clamp(0.0, 1.0),
-            false => (1.0 - finish.alpha + finish.alpha * finish.tint[i]).clamp(0.0, 1.0),
+            false => {
+                let base = finish.glass_base.map_or(1.0, |rgb| rgb[i]);
+                (1.0 - finish.alpha + finish.alpha * finish.tint[i] * base).clamp(0.0, 1.0)
+            }
         });
         told_solid(chord, finish.alpha, finish.tint, through);
         made.solid(optics::solid_takes(through, chord, units_per_meter), finish.gloss.reflects)
@@ -395,6 +455,15 @@ fn told_solid(chord: f32, alpha: f32, tint: [f32; 3], through: [f32; 3]) {
 }
 
 impl GpuMaterial {
+    fn crystal(self, c: glass::Crystal, units_per_meter: f32) -> Self {
+        let takes = optics::solid_takes(c.transmission(), c.depth, units_per_meter);
+        let mut volume = self.solid(takes, c.gloss().reflects);
+        volume.eta = c.index();
+        volume.alpha = c.dispersion;
+        volume.gloss = pack_gloss(&c.gloss());
+        volume
+    }
+
     /// The same, as the medium inside a solid of glass a part of a mesh closes round, which takes so much of light of each
     /// wavelength over each unit of length (`optics::solid_takes`). Such a medium has no tint, cutout or light of its own
     /// by alpha, nor more than pure water: those hold what it takes instead, the first four wavelengths in `tint` and
@@ -403,6 +472,8 @@ impl GpuMaterial {
     fn solid(self, takes: Bands, reflects: f32) -> Self {
         GpuMaterial {
             flags: self.flags & !(flag::ALPHA | flag::CLEAR) | flag::MEDIUM | flag::SOLID,
+            // Coverage has no meaning in a closed dielectric. Store the spectral spread here.
+            alpha: 1.0,
             tint: [takes[0], takes[1], takes[2]],
             cutout: takes[3],
             glow: [0.0; 3],
@@ -422,7 +493,7 @@ fn clear_all_over(scene: &Scene, material: &Material) -> Option<[f32; 3]> {
     let Material { blend, gloss, glow, .. } = *material;
     let lets =
         blend == Blend::Alpha && gloss.reflects > 0.0 && gloss.metal == 0.0 && glow == Glow::None;
-    if !lets || material.medium.is_some() || material.opening {
+    if !lets || material.medium.is_some() || material.opening || material.mirror {
         return None;
     }
     let texture = match material.base {
@@ -441,6 +512,7 @@ fn flags(material: &Material) -> u32 {
     let mut flags = blend_flags(material.blend);
     for (on, bit) in [
         (material.opening, flag::OPENING),
+        (material.mirror && material.medium.is_none(), flag::MIRROR),
         (material.medium.is_some(), flag::MEDIUM),
         (material.medium.is_some_and(|medium| medium.leaving), flag::LEAVING),
     ] {
@@ -528,6 +600,10 @@ pub struct Store {
 
 /// A scene that stands still, on the card.
 pub struct Still {
+    /// World-space centres and resident texture indices, built once per scene.
+    pub(crate) probes: Option<(Buffer, u32)>,
+    /// Dominant material class by scene material. 255 until the recognizer finishes.
+    pub acoustic_kinds: std::sync::Arc<[std::sync::atomic::AtomicU8]>,
     pub(crate) units_per_meter: f32,
     pub(crate) far_scale: f32,
     pub(crate) placed: Vec<Placed>,
@@ -541,6 +617,8 @@ pub struct Still {
     meshes: Vec<Geometry>,
     /// What each material wears on its two textures.
     maps: Vec<[Maps; 2]>,
+    /// Current primary detail and fade, for models using the same finish.
+    pub(crate) coatings: Vec<Worn>,
     /// What the network is still to look at, the largest first.
     pub(crate) wants: VecDeque<Want>,
     /// What SPAN drew finer, for DAT to draw finer still.
@@ -727,15 +805,20 @@ impl Store {
         number
     }
 
-    /// Which parts of a scene's meshes are solids of glass, each by its mesh's number and its own: those of glass that is
-    /// the same all over (`made` has each material of the scene as sent), that close round what they hold. A mesh's parts
-    /// of such glass are looked at together, in the pieces they make (a game may keep one thing in many parts, of more
-    /// than one material, and many things in one): a part is of a solid where every piece it has a share in closes round
-    /// one. Found once for each mesh, as it is first sent, and kept with it as the material of those parts.
-    fn solids(&self, scene: &Scene, made: &[GpuMaterial]) -> Result<HashMap<(usize, usize), u32>> {
+    /// Classify each connected component independently. A batch sharing one
+    /// material can contain both an open sheet and several closed objects.
+    /// Split only mixed batches, in the GPU upload copy, never the game scene.
+    fn solids(
+        &self,
+        scene: &Scene,
+        made: &[GpuMaterial],
+        split: &mut HashMap<usize, Mesh>,
+    ) -> Result<HashMap<(usize, usize), u32>> {
         let started = std::time::Instant::now();
-        let clear: Vec<_> =
-            scene.materials.iter().map(|material| clear_all_over(scene, material)).collect();
+        let declared = |index: usize| scene.crystals.get(&(index as u32)).copied().and_then(glass::Crystal::checked);
+        let clear: Vec<_> = scene.materials.iter().enumerate().map(|(i, m)| {
+            declared(i).map(glass::Crystal::transmission).or_else(|| clear_all_over(scene, m))
+        }).collect();
         let (mut solids, mut asked) = (HashMap::new(), 0);
         for (number, mesh) in scene.meshes.iter().enumerate() {
             let parts: Vec<usize> = (mesh.parts.iter().enumerate())
@@ -758,33 +841,51 @@ impl Store {
                 indices.extend(own.chunks_exact(3).flatten().copied());
                 spans.push((at, begins..indices.len() / 3));
             }
-            asked += spans.len();
             let (piece_of, found) = solid::pieces(&positions, &indices);
             for (at, span) in spans {
-                let mut shares: Vec<usize> = piece_of[span].to_vec();
-                shares.sort_unstable();
-                shares.dedup();
-                let closed = !shares.is_empty()
-                    && shares.iter().all(|&piece| {
-                        found.get(piece).is_some_and(|found| found.shape == solid::Shape::Solid)
-                    });
-                if !closed {
-                    continue;
-                }
-                // (over all it has a share in: a line through any of them, on the whole)
-                let (volume, area) = shares.iter().fold((0.0, 0.0), |(volume, area), &piece| {
-                    (volume + found[piece].volume.abs(), area + found[piece].area)
-                });
-                let chord = if area > 0.0 { 4.0 * volume / area } else { 0.0 };
-                if !(chord > 0.0 && chord.is_finite()) {
-                    continue;
-                }
-                let material = mesh.parts[at].material as usize;
+                let part = mesh.parts[at];
+                let material = part.material as usize;
                 let Some(Some(through)) = clear.get(material) else { continue };
-                let takes = optics::solid_takes(*through, chord, scene.units_per_meter);
-                let material =
-                    made[material].solid(takes, scene.materials[material].gloss.reflects);
-                solids.insert((number, at), self.name_material(material)?);
+                let mut groups = std::collections::BTreeMap::<usize, Vec<u32>>::new();
+                for triangle in span {
+                    let piece = piece_of[triangle];
+                    // Open components can still share the same sheet material.
+                    let key = if found.get(piece).is_some_and(|s| s.shape == solid::Shape::Solid) {
+                        piece
+                    } else {
+                        usize::MAX
+                    };
+                    groups.entry(key).or_default().extend_from_slice(&indices[3 * triangle..3 * triangle + 3]);
+                }
+                asked += groups.len();
+                let mixed = groups.len() > 1;
+                for (i, (piece, triangles)) in groups.into_iter().enumerate() {
+                    let mut batch = at;
+                    if mixed {
+                        let copy = split.entry(number).or_insert_with(|| mesh.clone());
+                        let chunk = Part {
+                            first_index: copy.indices.len() as u32,
+                            indices: triangles.len() as u32,
+                            ..part
+                        };
+                        copy.indices.extend_from_slice(&triangles);
+                        if i == 0 {
+                            copy.parts[at] = chunk;
+                        } else {
+                            batch = copy.parts.len();
+                            copy.parts.push(chunk);
+                        }
+                    }
+                    if let Some(shape) = found.get(piece).filter(|shape| shape.chord() > 0.0) {
+                        let volume = if let Some(c) = declared(material) {
+                            made[material].crystal(c, scene.units_per_meter)
+                        } else {
+                            let takes = optics::solid_takes(*through, shape.chord(), scene.units_per_meter);
+                            made[material].solid(takes, scene.materials[material].gloss.reflects)
+                        };
+                        solids.insert((number, batch), self.name_material(volume)?);
+                    }
+                }
             }
         }
         if asked > 0 {
@@ -995,6 +1096,8 @@ impl Store {
         static NUMBER: AtomicU64 = AtomicU64::new(1);
         let gpu = &self.gpu;
         let mut still = Still {
+            probes: None,
+            acoustic_kinds: (0..scene.materials.len()).map(|_| std::sync::atomic::AtomicU8::new(255)).collect(),
             units_per_meter: scene.units_per_meter,
             far_scale: scene.far.scale,
             placed: Vec::new(),
@@ -1005,6 +1108,7 @@ impl Store {
             solids: Vec::new(),
             meshes: Vec::new(),
             maps: Vec::new(),
+            coatings: Vec::new(),
             wants: VecDeque::new(),
             finer: Vec::new(),
             coming: VecDeque::new(),
@@ -1039,6 +1143,23 @@ impl Store {
         let place = |texture: Option<u32>| {
             texture.and_then(|number| places.get(number as usize)).copied().unwrap_or(-1)
         };
+        let probes: Vec<[u32; 4]> = scene.reflection_probes.iter().filter_map(|probe| {
+            let texture = u32::try_from(place(Some(probe.texture))).ok()?;
+            let [x, y, z] = probe.position.map(f32::to_bits);
+            Some([x, y, z, texture])
+        }).collect();
+        if !probes.is_empty() {
+            let upload = gpu.once(|work| {
+                let table = work.filled("reflection probes", bytemuck::cast_slice(&probes),
+                    vk::BufferUsageFlags::STORAGE_BUFFER)?;
+                gpu::full_barrier(&gpu.device, work.commands);
+                Ok(table)
+            });
+            match upload {
+                Ok(table) => still.probes = Some((table, probes.len() as u32)),
+                Err(error) => say!("cubemap fill unavailable: {error}"),
+            }
+        }
         let maps = self.make_maps(scene, &places, &mut still)?;
         let mut made = Vec::with_capacity(scene.materials.len());
         for (material, [maps, maps2]) in scene.materials.iter().zip(maps) {
@@ -1081,17 +1202,20 @@ impl Store {
             made.push(made_one);
             still.materials.push(self.name_material(made_one)?);
             still.maps.push([maps, maps2]);
+            still.coatings.push(Worn { maps, ..Worn::BARE });
         }
-        let solids = self.solids(scene, &made)?;
+        let mut split = HashMap::new();
+        let solids = self.solids(scene, &made, &mut split)?;
+        let uploaded = |mesh: usize| split.get(&mesh).unwrap_or(&scene.meshes[mesh]);
         still.solids = (solids.iter())
-            .map(|(&(mesh, part), &number)| (scene.meshes[mesh].parts[part].material, number))
+            .map(|(&(mesh, part), &number)| (uploaded(mesh).parts[part].material, number))
             .collect();
         // (light goes into a medium and out of it again: its faces are met from both sides, and looked at where met)
         let part_material = |mesh: usize, part: usize| {
             if let Some(&number) = solids.get(&(mesh, part)) {
                 return Some(PartMaterial { number, solid: false, two_sided: true });
             }
-            let number = scene.meshes[mesh].parts[part].material;
+            let number = uploaded(mesh).parts[part].material;
             let gpu_number = *still.materials.get(number as usize)?;
             let material = &scene.materials[number as usize];
             Some(PartMaterial {
@@ -1105,7 +1229,8 @@ impl Store {
                 let pending = (meshes.iter().enumerate())
                     .map(|(at, mesh)| {
                         let mesh_number = chunk * 256 + at;
-                        geometry::send(work, mesh, |part| part_material(mesh_number, part))
+                        let source = split.get(&mesh_number).unwrap_or(mesh);
+                        geometry::send(work, source, |part| part_material(mesh_number, part))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 geometry::build(work, pending)
@@ -1147,6 +1272,7 @@ impl Store {
                 if let (Some(shelf), Some(name)) = (&self.shelf, want.name)
                     && let Some(bytes) = kept.bytes()
                 {
+                    matter::classify(&bytes, &still.acoustic_kinds, &want.places);
                     shelf.keep(name, bytes);
                 }
                 self.gpu.free(kept.buffer());
@@ -1198,7 +1324,10 @@ impl Store {
                 };
                 Ok(found.iter().map(&mut make).collect::<Vec<_>>())
             })?;
-            for (want, made) in now.into_iter().zip(made) {
+            for ((want, made), bytes) in now.into_iter().zip(made).zip(found) {
+                if let (Some(_), Some(bytes)) = (&made, bytes) {
+                    matter::classify(&bytes, &still.acoustic_kinds, &want.places);
+                }
                 match made {
                     Some(made) => {
                         still.later(&want, made.0);
@@ -1493,6 +1622,13 @@ impl Still {
             let mut now = *wears;
             now[which] = maps;
             let before = std::mem::replace(wears, now);
+            if which == 0 {
+                self.coatings[material as usize] = Worn {
+                    maps,
+                    before: if since.is_some() { before[0] } else { Maps::NONE },
+                    since: since.unwrap_or(-1.0),
+                };
+            }
             let own =
                 self.solids.iter().filter(|&&(of, _)| of == material).map(|&(_, number)| number);
             for number in std::iter::once(self.materials[material as usize]).chain(own) {
@@ -1523,6 +1659,7 @@ impl Still {
 
     /// Hands everything to a frame that holds it until the card is done.
     pub(crate) fn retire(self, held: &mut Held) {
+        held.buffers.extend(self.probes.map(|(table, _)| table));
         held.textures.extend(self.textures.iter().map(|(number, _)| number));
         held.materials.extend(self.materials);
         held.materials.extend(self.solids.into_iter().map(|(_, number)| number));

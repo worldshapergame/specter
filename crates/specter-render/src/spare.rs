@@ -34,6 +34,10 @@ pub struct Spare {
     count: usize,
     /// What work that waits may have, in milliseconds a frame.
     given: f32,
+    /// Last completed Specter GPU sample, including time on external queues.
+    rendered_ms: f32,
+    /// Intervals from the same window as `lately`, including DXVK.
+    intervals: [f32; KEPT],
     /// Multiplications in a millisecond, as measured.
     rate: f32,
     /// Frames said, the room they left together, in milliseconds, and how many of them stood still.
@@ -49,6 +53,8 @@ impl Default for Spare {
             lately: [0.0; KEPT],
             count: 0,
             given: 0.0,
+            rendered_ms: 0.0,
+            intervals: [0.0; KEPT],
             rate: FIRST_RATE,
             frames: 0,
             all: 0.0,
@@ -66,7 +72,7 @@ impl Spare {
         self.frames += 1;
         if self.frames.is_multiple_of(1024) {
             say!(
-                "spare: {:.2} ms a frame given, {:.2} left ({} frames stood still); {:.0} million multiplications a \
+                "spare: {:.2} ms ceiling before pacing, {:.2} reported ({} frames stood still), {:.0} M multiplications a \
                  millisecond",
                 self.given,
                 self.all / 1024.0,
@@ -81,6 +87,7 @@ impl Spare {
             self.stood += 1;
             return;
         }
+        self.intervals[self.count % KEPT] = took;
         let room = idle.max(1000.0 / KEPT_RATE - took);
         self.all += room;
         self.lately[self.count % KEPT] = room;
@@ -105,9 +112,29 @@ impl Spare {
         self.rate += (rate - self.rate) * 0.1;
     }
 
+    pub fn rendered(&mut self, milliseconds: f32) {
+        self.rendered_ms = milliseconds;
+    }
+
+    /// DXVK may count our entire dispatch as idle on its queue. When our work already
+    /// fills the interval, only advance background DAT in small slices. Leave first-use
+    /// recognition and the eventual texture unchanged. Use the normal budget when capped.
+    pub fn busy(&self) -> bool {
+        self.rendered_ms > 1000.0 / KEPT_RATE
+            // One long Reflex wait is not sustained room for an extra dispatch.
+            && self.intervals[..self.count.min(KEPT)]
+                .iter()
+                .any(|&ms| ms - self.rendered_ms < MOST + MARGIN)
+    }
+
     /// So many multiplications fit into the room frames leave.
     pub fn multiplications(&self) -> u64 {
         (self.given * self.rate) as u64
+    }
+
+    /// Pace background refinements in GPU time at the measured throughput.
+    pub fn limited(&self, milliseconds: f32) -> u64 {
+        (self.given.min(milliseconds) * self.rate) as u64
     }
 
     /// Whether anybody says what the card does nothing in.

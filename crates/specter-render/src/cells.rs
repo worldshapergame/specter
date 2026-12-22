@@ -44,7 +44,7 @@ impl Cells {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let size = EACH.iter().sum::<u64>() * CELLS;
         let buffer = gpu.buffer("cells", size, usage, MemoryLocation::GpuOnly)?;
-        let usage = usage | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let usage = usage | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
         let counts = gpu.buffer("counts", COUNTS * LATER, usage, MemoryLocation::GpuOnly)?;
         Ok(Cells { buffer, counts, stale: true })
     }

@@ -146,6 +146,28 @@ void main(uint3 id : SV_DispatchThreadID)
         allTests += tally[i];
     float usual = allTests.x / max(allTests.y, 1);
 
+    // Direct mode needs the lamp sampling table but no indirect light
+    // estimate. Leave the gist unready so reflections shade the actual hit.
+    if ((frame->flags & FRAME_DIRECT_ONLY) != 0)
+    {
+        uint stored = 0;
+        for (i = 0; i < LAMPS; i++)
+        {
+            if (which[i] == 0)
+                continue;
+            float fraction = tally[i].y > 0 ? tally[i].x / tally[i].y : 1;
+            lamps[stored] = which[i] | uint(round(fraction * 65535)) << 16;
+            tallies[stored++] = tally[i];
+        }
+        for (; stored < LAMPS; stored++)
+            lamps[stored] = 0;
+        known.count = min(known.count + 1, MEMORY);
+        known.outdoor = frame->outdoor;
+        frame->cells.known[cell] = known;
+        frame->cells.gists[cell].told = 0;
+        return;
+    }
+
     // What they bring
     Skin skin = Skin.matt(lit.normal);
     Bands direct = Bands(0);
@@ -193,7 +215,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 from = lit.start();
         Wet wet;
         float through = lit.far ? passage(from, frame->sunTowards, 1e7, LAYER_FAR, wet)
-            : passageOfSky(from, frame->sunTowards, lit.layers(), wet);
+            : sunlightPassage(from, frame->sunTowards, lit.layers(), wet);
         // How often the sun gets there is remembered; what water on the way takes of it, by this ray, as one that gets
         // there has it: so where this one stopped in the water, that way is looked for apart. (Not yet: for a patch out
         // of water that the sun gets to through some, where this one stopped before that water. Must be made universal)

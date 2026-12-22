@@ -69,6 +69,8 @@ struct Thing {
 /// What is known of each place on something.
 #[derive(Default)]
 struct Dress {
+    /// A reused model only needs a write when the source maps change.
+    coating: Option<(u32, Worn)>,
     /// As long as there is more to come.
     wish: Option<Box<Wish>>,
     /// These stay as long as it does.
@@ -178,14 +180,16 @@ impl Resting {
                     }
                 };
             }
-            let wish = Wish::of(drawn);
+            let coating = drawn.finish.coating;
+            let wish = if coating.is_none() { Wish::of(drawn) } else { None };
             if let (Some(number), Some(wish)) = (shown[0], &wish) {
                 cache.shown_as(number, wish, true);
             }
-            let dress = wish.map_or_else(Dress::default, |wish| {
+            let mut dress = wish.map_or_else(Dress::default, |wish| {
                 let (worn, full) = cache.ask(&wish);
-                Dress { wish: (!full).then(|| Box::new(wish)), worn }
+                Dress { wish: (!full).then(|| Box::new(wish)), worn, coating: None }
             });
+            dress.coating = coating.map(|id| (id, Worn::BARE));
             let worn = dress.worn.as_deref().unwrap_or(&Worn::BARE);
             let material = GpuMaterial::moving(shown, worn, drawn, store.levels, units_per_meter);
             wardrobe.push(dress);
@@ -306,6 +310,15 @@ impl Resting {
                 all = false;
                 continue;
             };
+            if let Some((id, previous)) = &mut thing.dress.coating
+                && let Some(next) = around.coatings.get(*id as usize)
+                && *previous != *next
+            {
+                let [before, now] = [next.before, next.maps].map(|maps| [maps, Maps::NONE]);
+                if store.wear(thing.material, before, now, next.since).is_ok() {
+                    *previous = *next;
+                }
+            }
             if let Some(wish) = &thing.dress.wish {
                 let (worn, full) = cache.ask(wish);
                 if let Some(next) = &worn
@@ -349,7 +362,7 @@ mod tests {
             tangent: [1.0; 2],
         };
         let around =
-            Around { camera: eye([100.0, 200.0, 300.0]), far_scale: 16.0, units_per_meter: 40.0 };
+            Around { coatings: &[], camera: eye([100.0, 200.0, 300.0]), far_scale: 16.0, units_per_meter: 40.0, exposure: 1.0 };
         let mut kept = Kept { number: 1, camera: eye([5.0, 6.0, 7.0]), layer: Layer::Far };
         let far = place(&kept, &around);
         let at = |p: [f32; 3]| -> [f32; 3] {

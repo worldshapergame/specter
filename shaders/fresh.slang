@@ -14,8 +14,8 @@ bool stillThere(int2 at, float depth)
 {
     Eye eye = frame->before;
     float2 on = (at + 0.5 + frame->jitterBefore) / float2(frame->size) * 2 - 1;
-    float3 along = normalize(eye.forward + on.x * eye.right - on.y * eye.up);
-    float far = depth > 0 ? 1 / (depth * dot(along, eye.forward)) : 1e7;
+    float3 along = normalize(cameraRay(eye, on));
+    float far = depth > 0 ? 1 / (depth * lensDepth(eye, along)) : 1e7;
     float least = far * (1 - SAME), most = far * (1 + SAME);
     RayDesc ray;
     ray.Origin = eye.position;

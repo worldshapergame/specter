@@ -40,6 +40,7 @@ const SUN: u32 = 32;
 const CORONA: u32 = 64;
 const NIGHT: u32 = 128;
 const GHOSTS: u32 = 256;
+const VIGNETTE: u32 = 512;
 const NEAR: [u32; 2] = [1024, 512];
 const FAR: [u32; 2] = [512, 512];
 /// Pixels a point is blurred over at most (radius): `dof` looks two 16 pixel squares around each.
@@ -108,6 +109,9 @@ struct For {
     viewer: Viewer,
     /// The pupil's width (m), or the lens's f-number.
     opening: f64,
+    pupil: f64,
+    shape: u32,
+    corona: bool,
     cell: f64,
     age: f32,
     pigment: f32,
@@ -124,6 +128,8 @@ impl For {
         let close = |a: f64, b: f64| (a / b - 1.0).abs() < 0.01;
         self.viewer == other.viewer
             && close(self.opening, other.opening)
+            && close(self.pupil, other.pupil)
+            && (self.shape, self.corona) == (other.shape, other.corona)
             && close(self.cell, other.cell)
             && close(self.sun.max(1e-9), other.sun.max(1e-9))
             && (self.age, self.pigment, self.sensor, self.blades, self.halo, self.ghosts)
@@ -138,6 +144,7 @@ type Made = (Spread, Vec<[f32; 4]>);
 pub struct Seen<'a> {
     pub options: &'a Options,
     pub camera: &'a Camera,
+    pub lens_width: f32,
     /// Of the picture the optics work on, and of the traced one.
     pub size: [u32; 2],
     pub traced: [u32; 2],
@@ -276,7 +283,8 @@ impl Sight {
     /// than before for a camera needs room, and what it had is let go with `held`.
     pub fn numbers(&mut self, gpu: &Gpu, seen: &Seen, held: &mut Held) -> Result<Option<Vec<u8>>> {
         let options = seen.options;
-        let camera = options.viewer == Viewer::Camera;
+        let camera = options.viewer != Viewer::Eye;
+        let eye = options.viewer != Viewer::Camera;
         if !camera && !options.glare && !options.night {
             self.off();
             return Ok(None);
@@ -286,7 +294,7 @@ impl Sight {
             width.div_ceil(NEAR[0] - NEAR_ROOM).max(height.div_ceil(NEAR[1] - NEAR_ROOM)).max(1);
         let near_used = seen.size.map(|size| size.div_ceil(cell));
         let far_used = near_used.map(|size| size.div_ceil(4));
-        let pixel = 2.0 * f64::from(seen.camera.tangent[0]) / f64::from(width);
+        let pixel = 2.0 * f64::from(seen.lens_width) / f64::from(width);
         let cell_angle = f64::from(cell) * pixel;
         let tangent = f64::from(seen.camera.tangent[0]);
         let (_, sensor, pixels) = sight::SENSORS[options.sensor.min(sight::SENSORS.len() - 1)];
@@ -311,12 +319,15 @@ impl Sight {
         let wanted = For {
             viewer: options.viewer,
             opening: if camera { lens.f_number } else { f64::from(seen.pupil) },
+            pupil: if eye { f64::from(seen.pupil).max(1e-5) } else { 1.0 },
+            shape: options.glare_shape,
+            corona: eye && options.corona,
             cell: cell_angle,
             age: options.eye_age,
             pigment: options.pigment,
             sensor: options.sensor,
             blades: options.blades,
-            halo: !camera && options.halo,
+            halo: eye && options.halo,
             ghosts: camera && options.ghosts,
             sun: f64::from(seen.sun_radius),
         };
@@ -345,14 +356,14 @@ impl Sight {
             let pigment = f64::from(options.pigment);
             let age = f64::from(options.eye_age);
             let make = move || {
+                let retina = || Spread::eye(
+                    &sight::Eye { pupil: wanted.pupil, age, pigment, halo: wanted.halo }, cell_angle,
+                );
                 let spread = if camera {
-                    Spread::camera(&lens, tangent, focused, cell_angle)
+                    let lens = Spread::camera(&lens, tangent, focused, cell_angle);
+                    if eye { retina().combined(lens, cell_angle) } else { lens }
                 } else {
-                    let halo = wanted.halo;
-                    Spread::eye(
-                        &sight::Eye { pupil: wanted.opening, age, pigment, halo },
-                        cell_angle,
-                    )
+                    retina()
                 };
                 let disc = spread.over_disc(wanted.sun.max(1e-6));
                 (spread, disc)
@@ -377,7 +388,7 @@ impl Sight {
         // An eye adapted to little light sees less finely: the rods see in the dark, and they are pooled
         let adapted = f64::from(specter_core::eye::adapting(seen.exposure));
         let acuity = sight::night_blur(adapted) / pixel;
-        let night = !camera && options.night && acuity > LEAST_BLUR;
+        let night = eye && options.night && acuity > LEAST_BLUR;
         let small = |[wide, high]: [u32; 2]| wide < width || high < height;
         if (camera || night) && self.sized.as_ref().is_none_or(|(_, size)| small(*size)) {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
@@ -433,11 +444,12 @@ impl Sight {
             (CAMERA, camera),
             (REMAKE, remake),
             (FOCUS, camera && options.dof),
-            (GRAIN, camera && options.grain),
+            (GRAIN, camera && options.grain && options.noise_max > 0.0),
             (SUN, options.glare && seen.sun),
-            (CORONA, !camera && options.glare && options.corona),
+            (CORONA, eye && options.glare && options.corona),
             (NIGHT, night),
             (GHOSTS, camera && options.ghosts),
+            (VIGNETTE, camera && options.vignette),
         ]
         .into_iter()
         .filter(|&(_, on)| on)
@@ -477,7 +489,7 @@ impl Sight {
             acuity: acuity as f32,
             adapted: adapted as f32,
             ghost_count: if flags & GHOSTS != 0 { sight::GHOSTS as u32 } else { 0 },
-            unused: [0; 2],
+            unused: [options.glare_shape, options.noise_max.to_bits()],
             own: [own[0], own[1], own[2], 0.0],
             electrons: [0, 1, 2, 0].map(|channel| (grain.electrons[channel] / held_by) as f32),
             read_noise: [0, 1, 2, 0].map(|channel| grain.read[channel] as f32),

@@ -52,6 +52,8 @@ pub struct GpuInstance {
     sizes: u64,
     /// Where it stood a frame ago.
     before: [f32; 12],
+    /// For rays that retrieve a visible triangle without a Vulkan query.
+    now: [f32; 12],
 }
 
 /// A direction in two 16-bit numbers: the octahedron unfolded.
@@ -464,6 +466,7 @@ pub fn mask(layer: Layer) -> u8 {
     match layer {
         Layer::World => 1,
         Layer::Far => 2,
+        // First-person geometry never doubles as the character in a mirror.
         Layer::Held => 4,
         Layer::Own => 8,
         Layer::Opening => 16,
@@ -481,6 +484,11 @@ pub struct Placed {
 }
 
 impl Placed {
+    /// Actual instance visibility after all overrides, including retained objects.
+    pub(crate) fn visibility(&self) -> u8 {
+        self.place.instance_custom_index_and_mask.high_8()
+    }
+
     pub fn new(mesh: &Geometry, now: &Transform, layer: Layer) -> Self {
         let lists = (mesh.data.address, mesh.indices, mesh.parts);
         Self::at(mesh.reference, lists, Sizes::Triangles(mesh.sizes), now, mask(layer))
@@ -521,6 +529,7 @@ impl Placed {
                     Sizes::Triangles(list) | Sizes::Parts(list) => list,
                 },
                 before: matrix,
+                now: matrix,
             },
         }
     }
@@ -530,6 +539,7 @@ impl Placed {
         self.place.transform.matrix.copy_from_slice(now.as_flattened());
         self.place.instance_custom_index_and_mask = vk::Packed24_8::new(0, mask);
         self.record.before.copy_from_slice(before.as_flattened());
+        self.record.now.copy_from_slice(now.as_flattened());
         self
     }
 

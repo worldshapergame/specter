@@ -14,7 +14,12 @@ float4 pathOf(uint2 pixel)
 {
     uint2 at = tracedAt(pixel);
     float2 scale = float2(frame->shown) / float2(frame->size);
-    return frame->paths[at.y * frame->size.x + at.x] * scale.xyxy;
+    float4 path = frame->paths[at.y * frame->size.x + at.x] * scale.xyxy;
+    if (!all(isfinite(path))) return 0;
+    // A projection through the eye plane can cover the whole screen. Keep
+    // valid paths within the two adjacent 16-pixel tiles used by the search.
+    float lengthPx = length(path.xy) + length(path.zw - path.xy);
+    return path * min(1.0, 32.0 / max(lengthPx, 1e-5));
 }
 
 // Where it was at a share of that time ago: on the bend through now, half and all of it.

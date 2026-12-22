@@ -14,6 +14,19 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     uint slot = id.x;
     CausticWork* work = frame->caustics.work;
+    if ((frame->flags & FRAME_SCREEN_PATHS) != 0)
+    {
+        if (slot == 0)
+        {
+            // The camera pass already selected optical surfaces. Keep each
+            // dispatch dimension within Vulkan limits even at 4K.
+            uint groups = (work.squares + 63) / 64;
+            work.cast.x = min(groups, 32768u);
+            work.cast.y = max(1u, (groups + 32767) / 32768);
+            work.keep.x = CAUSTIC_SLOTS / 64;
+        }
+        return;
+    }
     if (slot == 0)
     {
         // (what is kept is to fade where no paths come any more, until it is let go)

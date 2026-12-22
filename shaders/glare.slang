@@ -15,7 +15,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 at = (pixel + 0.5 + (whole ? 0 : frame->jitter)) / float2(size) * 2 - 1;
     RayDesc ray;
     ray.Origin = eye.position;
-    ray.Direction = normalize(eye.forward + at.x * eye.right - at.y * eye.up);
+    ray.Direction = normalize(cameraRay(eye, at));
     ray.TMin = 0;
     ray.TMax = 1e7;
     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;

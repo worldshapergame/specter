@@ -91,8 +91,9 @@ static const float LAYER_DOUBT = 0.001;
 // Light is counted in steps, so many for the light of the sun on a surface that faces it.
 static const float CAUSTIC_STEPS = 4096;
 // Light that comes over still things is found anew over so many frames at most; over what moves, over so many.
-static const float CAUSTIC_MEMORY = 16;
-static const float CAUSTIC_MEMORY_MOVING = 2;
+static const float CAUSTIC_MEMORY = 32;
+static const float CAUSTIC_MEMORY_MOVING = 1;
+static const uint CAUSTIC_MOVED_LAST = 0x400000;
 // What came to a patch is held to be new light, and what was known of it is let go, where in two frames in a row it
 // was further from that the same way than it changed by of late, so many times as much, and than such a share of it
 // besides. (Not where that is so in one frame only: one path more or less by chance where few come would be taken as
@@ -338,7 +339,9 @@ float causticAside(float eta, bool solid)
 // The levels of the patches near a place, by how far it is from the eye: so many times as wide as the least.
 float cellLevel(float3 place)
 {
-    float pixel = 2 * length(frame->eye.up) / max(float(frame->size.y), 1);
+    // Match the primary rays, including wide projections and zoom. The
+    // original game frustum may cover only a fraction of the display.
+    float pixel = 2 * frame->lensWidth / max(float(frame->size.x), 1);
     float wide = CELL_PIXELS * pixel * distance(place, frame->eye.position);
     float least = CELL_LEAST * frame->unitsPerMeter;
     return max(log2(max(wide, least) / least), 0);
@@ -411,6 +414,17 @@ struct CausticCorners
     }
 };
 
+// A receiver is worth reserving only where a path is landing. Unlit
+// receivers do not keep reserving space in the million-entry table.
+// One stamp covers 4 x 4 cells in a single plane. A hash collision can only
+// request extra space. The full key below still decides where light goes.
+// The stamp array follows lampsLit in the allocation in caustics.rs.
+uint landingBlock(int3 at, uint side, uint level, uint from)
+{
+    uint2 key = causticName(int3(at.xy >> 2, at.z), side, level, from);
+    return LAMPS_LIT_SLOTS + (key.y & (CAUSTIC_SLOTS - 1));
+}
+
 // Where a patch is kept, or NONE. (Four places at a time: a row is one line of the card's cache, and four reads of it
 // wait less than sixteen, as each waits for the one before)
 uint causticFind(int3 at, uint side, uint level, uint from)
@@ -433,24 +447,35 @@ uint causticMake(int3 at, uint side, uint level, uint from)
 {
     uint2 name = causticName(at, side, level, from);
     uint free = NONE;
-    for (uint i = 0; i < CAUSTIC_ROW; i++)
+    // The aligned row occupies one cache line. Check four keys per load,
+    // rechecking the first vacancy atomically below in case another lane won.
+    uint4* row = (uint4*)(frame->caustics.keys + name.x);
+    for (uint i = 0; i < CAUSTIC_ROW / 4; i++)
     {
-        uint key = frame->caustics.keys[name.x + i];
-        if (key == name.y)
-            return name.x + i;
-        if (key == 0 && free == NONE)
-            free = name.x + i;
+        uint4 keys = row[i];
+        uint same = (keys.x == name.y ? 1 : 0) | (keys.y == name.y ? 2 : 0) | (keys.z == name.y ? 4 : 0)
+            | (keys.w == name.y ? 8 : 0);
+        if (same != 0)
+            return name.x + 4 * i + firstbitlow(same);
+        uint empty = (keys.x == 0 ? 1 : 0) | (keys.y == 0 ? 2 : 0) | (keys.z == 0 ? 4 : 0) | (keys.w == 0 ? 8 : 0);
+        if (empty != 0 && free == NONE)
+            free = name.x + 4 * i + firstbitlow(empty);
     }
     for (; free < name.x + CAUSTIC_ROW; free++)
     {
         uint key;
         InterlockedCompareExchange(frame->caustics.keys[free], 0, name.y, key);
         if (key == 0)
+        {
+            frame->caustics.held[free].grid = int4(at, side | (level << 3) | (from << 9));
             InterlockedAdd(frame->caustics.work->cells, 1);
+        }
         if (key == 0 || key == name.y)
             return free;
     }
-    InterlockedAdd(frame->caustics.work->lost, 1);
+    uint misses = WaveActiveCountBits(true);
+    if (WaveIsFirstLane())
+        InterlockedAdd(frame->caustics.work->lost, misses);
     return NONE;
 }
 
@@ -490,6 +515,9 @@ bool causticLay(float3 place, float3 flat, Bands flux, uint level, bool one, flo
         float share = corners.shares[k];
         if (share <= 0)
             continue;
+        uint block = landingBlock(corners.at[k], corners.side, level, from);
+        if (frame->caustics.lampsLit[block] != frame->number)
+            frame->caustics.lampsLit[block] = frame->number;
         uint slot = causticFind(corners.at[k], corners.side, level, from);
         if (slot == NONE && corners.beside[k] != 0)
             slot = causticFind(corners.at[k] + int3(0, 0, corners.beside[k]), corners.side, level, from);
@@ -581,7 +609,15 @@ Bands causticOfLevel(float3 place, float3 flat, uint size, bool makes, uint from
     {
         if (corners.shares[k] <= 0)
             continue;
-        uint cell = makes ? causticMake(corners.at[k], corners.side, size, from)
+        bool active = true;
+        if (frame->caustics.truth == 0)
+        {
+            uint stamp = frame->caustics.lampsLit[landingBlock(corners.at[k], corners.side, size, from)];
+            active = stamp == frame->number;
+            if (!active && corners.beside[k] != 0)
+                active = frame->caustics.lampsLit[landingBlock(corners.at[k] + int3(0, 0, corners.beside[k]), corners.side, size, from)] == frame->number;
+        }
+        uint cell = makes && active ? causticMake(corners.at[k], corners.side, size, from)
             : causticFind(corners.at[k], corners.side, size, from);
         uint other = corners.beside[k] != 0
             ? causticFind(corners.at[k] + int3(0, 0, corners.beside[k]), corners.side, size, from) : NONE;
@@ -591,15 +627,16 @@ Bands causticOfLevel(float3 place, float3 flat, uint size, bool makes, uint from
             uint one = n == 0 ? cell : other;
             if (one == NONE)
                 continue;
-            if (makes && frame->caustics.reached[one] != frame->number)
+            if (makes && (active || frame->caustics.squared[one] > 0) && frame->caustics.reached[one] != frame->number)
                 frame->caustics.reached[one] = frame->number;
             // (one made just now, which no path was sent to yet, says nothing)
             if ((frame->caustics.states[one] & 0xffff) == 0)
                 continue;
-            all = all + frame->caustics.held[one] * corners.shares[k];
+            all = all + frame->caustics.held[one].resolved * corners.shares[k];
             known = true;
         }
-        if (known)
+        // Missing energy in a covered but unlit block counts as zero.
+        if (known || !active)
             shares += corners.shares[k];
     }
     return shares > 0 ? all * (1 / shares) : Bands(0);

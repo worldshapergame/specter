@@ -31,6 +31,7 @@ float3 gridAt(float2* grid, uint wide, uint high, uint2 used, float2 at)
 float2 onPicture(float3 way)
 {
     Eye eye = frame->eye;
+    if (frame->lens != 0) return panorama(eye, way);
     float away = dot(way, eye.forward);
     return float2(dot(way, eye.right) / dot(eye.right, eye.right), -dot(way, eye.up) / dot(eye.up, eye.up))
         / (abs(away) > 1e-6 ? away : 1e-6);
@@ -49,6 +50,7 @@ float3 sunGlare(uint2 pixel)
     // (from the chord between the two: acos of their dot is too coarse that near the sun's middle)
     float angle = 2 * asin(clamp(length(way - frame->sunTowards) / 2, 0, 1));
     float2 apart = (float2(pixel) + 0.5) / float2(pictureSize()) * 2 - 1 - onPicture(frame->sunTowards);
+    apart *= float2(pictureSize());
     float towards = atan2(apart.y, apart.x);
     // Near the sun its disc is not a point: its spread is as sight.rs averaged it over the disc, going over into a
     // point's out where the two are the same
@@ -180,7 +182,9 @@ float3 grainOf(float3 c, uint2 pixel)
         float e = counted(max(c[i], 0) * o->electrons[i], random.both());
         float2 u = random.both();
         e += sqrt(o->readNoise[i]) * sqrt(-2 * log(1 - u.x)) * cos(2 * PI * u.y);
-        c[i] = max(e, 0) / o->electrons[i];
+        float noisy = max(e, 0) / max(o->electrons[i], 1e-12);
+        float limit = asfloat(o->unused.y) * o->white;
+        c[i] += clamp(noisy - c[i], -limit, limit);
     }
     return c;
 }
@@ -208,7 +212,8 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         if ((o->flags & OPTICS_GHOSTS) != 0)
             c += ghostsAt(pixel);
-        c *= vignetting(pixel);
+        if ((o->flags & OPTICS_VIGNETTE) != 0)
+            c *= vignetting(pixel);
         if ((o->flags & OPTICS_GRAIN) != 0)
             c = grainOf(c, pixel);
     }

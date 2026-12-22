@@ -14,6 +14,7 @@ static const uint OPTICS_GRAIN = 16;  // the sensor's noise
 static const uint OPTICS_SUN = 32;    // the sun is spread too
 static const uint OPTICS_CORONA = 64; // the eye's lens breaks what it scatters into needles
 static const uint OPTICS_NIGHT = 128; // the eye, adapted to the dark, sees less finely
+static const uint OPTICS_VIGNETTE = 512;
 static const uint OPTICS_GHOSTS = 256; // the lens draws ghosts of what is bright
 
 static const uint NEAR_WIDE = 1024;
@@ -88,7 +89,7 @@ void pictureSet(uint2 pixel, float3 c)
 float3 wayThrough(float2 pixel)
 {
     float2 at = (pixel + 0.5) / float2(pictureSize()) * 2 - 1;
-    return frame->eye.forward + frame->eye.right * at.x - frame->eye.up * at.y;
+    return cameraRay(frame->eye, at);
 }
 
 // 1 over how far (in meters) what a pixel shows is, along the way the eye looks; 0 for the sky.
@@ -205,11 +206,34 @@ float4 spreadTable(float angle)
 float3 shaped(float4 v, float angle, float way, float width)
 {
     Optics* o = optics();
-    if ((o->flags & OPTICS_CAMERA) != 0)
-        return v.rgb * (1 + v.a * (raysOf(way) - 1));
+    uint spikes = o->unused.x;
+    float3 value = v.rgb;
+    if (spikes > 1)
+    {
+        // Equal angular energy for every blade count. Opposing blade
+        // normals coincide on even apertures. Broaden the lobes by the
+        // pixel footprint so narrow diffraction spikes do not shimmer.
+        float a = max(angle, width);
+        // Cast before negation: unsigned wrap would poison the FFT with infinity.
+        float rho = exp(-float(spikes) * max(0.012, width / max(a, 1e-8)));
+        float rays = (1 - rho * rho) / max(1 + rho*rho - 2*rho*cos(spikes*way), 1e-5);
+        value *= 1 + 0.55 * smoothstep(width, 3 * width, angle) * (rays - 1);
+    }
+    else if (spikes == 0 && (o->flags & OPTICS_CAMERA) != 0)
+        value *= 1 + v.a * (raysOf(way) - 1);
     if ((o->flags & OPTICS_CORONA) != 0 && v.a > 0)
-        return v.rgb * (1 + v.a * (needlesOf(angle, way, width) - 1));
-    return v.rgb;
+    {
+        // Preserve the long radial component of the ciliary corona when
+        // a pixel covers many grains. Use a fixed angular pattern with
+        // zero mean and fade frequencies above the pixel footprint.
+        float radius = angle / max(width, 1e-7);
+        float envelope = smoothstep(3, 12, radius) * (1 - smoothstep(0.035, 0.15, angle));
+        float a = way + 0.027 * sin(7 * way) + 0.011 * cos(13 * way);
+        float lines = 0.55 * cos(29 * a) + 0.3 * cos(47 * a + 1.2) + 0.15 * cos(71 * a);
+        float strength = envelope * (0.72 + 0.24 * saturate(4 * v.a));
+        value *= max(0, 1 + v.a * (needlesOf(angle, way, width) - 1) + strength * lines);
+    }
+    return value;
 }
 
 // The light per steradian this far (radians) from where a point lands, this way on the picture, as a share of it, over

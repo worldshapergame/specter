@@ -33,16 +33,15 @@ struct Corners
         return corners;
     }
 
-    // A ray goes in at the place the shares are for, and under the triangle as far as to its `end`. False: before that it
-    // has come out again through another side of the same thing, and that is how far its `end` is then.
-    bool keep(float3 entry, float3 along, float3 flat, uint layers, inout float end)
+    // Guard the recessed part of relief. Raised edges are tested separately.
+    void keep(float3 entry, float3 along, float3 flat, uint layers, inout float end)
     {
         // While it is under its own triangle there is nothing to look for
         float3 falls = -mul(ways, along);
         float3 ends = select(falls > 0, shares / max(falls, 1e-20), 1e20);
         float edge = max(min(ends.x, min(ends.y, ends.z)), 0);
         if (end <= edge)
-            return true;
+            return;
         float3 size = abs(entry);
         float small = 8e-6 * max(size.x, max(size.y, size.z));
         // A wall that stands on the edge goes on below it: from a little over the plane, across the edge
@@ -62,20 +61,22 @@ struct Corners
             // (and short of the wall by as much as rays keep off what they leave: a place on its own plane would be lit
             // past its foot, by what is behind it)
             end = max(edge - 2 * near / max(dot(along, beyond), 1e-3), 0);
-            return true;
+            return;
         }
-        // Else it is in there until it meets a side from within
-        ray.Origin = entry;
-        ray.Direction = along;
-        ray.TMin = max(0.95 * edge - small, small);
-        ray.TMax = max(end, ray.TMin);
-        RayQuery<RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE> sides;
-        sides.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
-        sides.Proceed();
-        if (sides.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-            return true;
-        end = sides.CommittedRayT();
-        return false;
+        // Adjacent coplanar triangles can share the relief. Probe the projected
+        // destination on the original plane. At a border or a hard corner fade
+        // the excursion back towards the entry instead of losing the hit.
+        float3 projected = entry + (along - flat * dot(along, flat)) * end;
+        ray.Origin = projected + near * flat;
+        ray.Direction = -flat;
+        ray.TMin = 0;
+        ray.TMax = 2 * near;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> adjacent;
+        adjacent.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+        adjacent.Proceed();
+        if (adjacent.CommittedStatus() != COMMITTED_TRIANGLE_HIT ||
+            abs(adjacent.CommittedRayT() - near) > 0.25 * near)
+            end = max(edge - small, 0);
     }
 };
 
@@ -142,28 +143,36 @@ struct Hit
         return { u * dot(side, toB) + v * dot(side, toC), u * dot(ahead, toB) + v * dot(ahead, toC) };
     }
 
-    // Goes on into what depth the surface has, to where the ray meets it there. False: before that it has left again, past
-    // an edge where nothing goes on beside it, and that is how far `distance` is then. No more than `most` places in its
-    // heights are looked at.
+    // Displace a hit without cutting a hole through its underlying surface.
     [mutating]
-    bool sink(Material m, float3 from, float3 along, float spread, float footprint, uint layers, uint most, out Dent dent)
+    void sink(Material m, float3 from, float3 along, float spread, float footprint, uint layers, uint most, out Dent dent, bool outside = false)
     {
         dent = Dent.none();
         Depth depth = Depth.of(m, surface, footprint);
         if (depth.deep <= 0 || surface.texelSpread <= 0)
-            return true;
+            return;
         float3 entry = from + along * distance;
         Corners corners = Corners.of(uint3(instance, part, triangle), toWorld, entry);
         // (the player may have them deeper or less deep, limits and all)
         float by = frame->deeper;
         float deep = min(depth.deep / surface.texelSpread, DEEPEST * frame->unitsPerMeter) * by;
-        deep = min(deep, OF_TRIANGLES * corners.wide * by);
-        deep *= smoothstep(TOO_FINE, PLAIN_TO_SEE, deep / max(distance * spread, 1e-9));
-        if (deep <= 0)
-            return true;
-        // How the texture changes along a way on the triangle
+        // A long thin triangle cannot support displacement proportional to
+        // its longest edge. The reciprocal of the largest barycentric
+        // gradient is the shortest altitude. On smoothly curved meshes
+        // the normals already describe the shape across that distance.
         Instance* placed = frame->instances + instance;
         uint* index = placed.indices + placed.parts[part].firstIndex + triangle * 3;
+        float3 a = unpackDirection(placed.vertices[index[0]].normal);
+        float3 b = unpackDirection(placed.vertices[index[1]].normal);
+        float3 c = unpackDirection(placed.vertices[index[2]].normal);
+        float bend = max(length(a - b), max(length(a - c), length(b - c)));
+        float flatness = 1 - smoothstep(0.01, 0.08, bend);
+        float shortest = rcp(max(length(corners.ways[0]), max(length(corners.ways[1]), length(corners.ways[2]))));
+        deep = min(deep, OF_TRIANGLES * min(corners.wide, 2 * shortest) * by) * flatness;
+        deep *= smoothstep(TOO_FINE, PLAIN_TO_SEE, deep / max(distance * spread, 1e-9));
+        if (deep <= 0)
+            return;
+        // How the texture changes along a way on the triangle
         float2 first = placed.vertices[index[0]].uv;
         float2 ofB = placed.vertices[index[1]].uv - first, ofC = placed.vertices[index[2]].uv - first;
 
@@ -175,26 +184,60 @@ struct Hit
         textures[NonUniformResourceIndex(depth.which())].GetDimensions(width, height);
         float level = max(log2(max(footprint * sqrt(float(width) * height), 1e-6)), 0);
         float places = length(far * float2(width, height)) * exp2(-level);
-        float end = depth.meets(surface.uv, far, level, places, most) * whole;
-        bool stays = corners.keep(entry, along, surface.flat, layers, end);
+        // Put part of the virtual slab above the mesh. Clip its ray interval
+        // against the candidate triangle before sampling, so a wrapping UV
+        // cannot drag texels over a corner from outside the face.
+        float lift = 0.4 * smoothstep(0.04, 0.18, upright);
+        float start = -lift * whole;
+        float finish = 0;
+        if (outside)
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                if (abs(grows[k]) < 1e-10)
+                {
+                    if (corners.shares[k] < 0) return;
+                }
+                else
+                {
+                    float edge = -corners.shares[k] / grows[k];
+                    if (grows[k] > 0) start = max(start, edge);
+                    else finish = min(finish, edge);
+                }
+            }
+            if (start >= finish) return;
+        }
+        float low = outside ? saturate(start / whole + lift) : 0;
+        float high = outside ? saturate(finish / whole + lift) : 1;
+        float part = depth.meets(surface.uv - lift * far, far, level, places, most, low, high);
+        float end = (part - lift) * whole;
+        if (outside)
+        {
+            if (part > high || end >= 0 || distance + end <= 0) return;
+        }
+        else if (end > 0)
+            corners.keep(entry, along, surface.flat, layers, end);
+        else if (::any(corners.shares + grows * end < 0))
+        {
+            float rise = -end;
+            corners.keep(entry, -along, surface.flat, layers, rise);
+            end = -rise;
+        }
         distance += end;
-        if (!stays)
-            return false;
         corner += grows.yz * end;
         surface.uv += far * (end / whole);
 
         dent.heights = depth.which();
         dent.level = level;
-        dent.high = 1 - end / whole;
+        dent.high = saturate(1 - lift - end / whole);
         dent.at = surface.uv;
-        dent.under = end * upright;
+        dent.under = max(0, end * upright);
         dent.deep = deep;
         // (by the side as it is when it was packed)
         float3x3 axes = around(unpackDirection(packDirection(surface.flat)));
         float3 right = mul(corners.ways, axes[0]), up = mul(corners.ways, axes[1]);
         dent.right = (ofB * right.y + ofC * right.z) * deep;
         dent.up = (ofB * up.y + ofC * up.z) * deep;
-        return true;
     }
 };
 
@@ -307,6 +350,134 @@ Hit find<P : Passing>(float3 from, float3 along, float nearest, uint layers, flo
     hit.corner = query.CommittedTriangleBarycentrics();
     hit.toWorld = query.CommittedObjectToWorld3x4();
     return hit;
+}
+
+// Opaque pixels end the list, negative ranges continue it through glass.
+// Never read the next layer without checking that sign (it can be stale).
+static const uint VISIBLE_LAYERS = 3;
+uint* visibleAt(uint number, uint layer)
+{
+    uint count = frame->size.x * frame->size.y;
+    return (uint*)frame->depths + 31 * count + 6 * (layer * count + number);
+}
+
+// Exactly the barycentrics returned by the primary intersection. Rebuilding
+// them from a distant world-space point wastes three transformed vertex
+// fetches, and can send texture coordinates across a triangle edge.
+float* cameraCorner(uint pixel)
+{
+    return frame->depths + 49 * frame->size.x * frame->size.y + 2 * pixel;
+}
+
+Hit cameraSurface(uint* record, uint pixel)
+{
+    Hit hit = {};
+    hit.any = true;
+    hit.distance = asfloat(record[0]);
+    hit.instance = record[3];
+    hit.part = record[4];
+    hit.triangle = record[5];
+    hit.toWorld = frame->instances[hit.instance].now;
+    float* corner = cameraCorner(pixel);
+    hit.corner = float2(corner[0],corner[1]);
+    hit.look();
+    return hit;
+}
+
+Hit visibleSurface(uint* record, float3 place, float distance, bool reverse = false)
+{
+    Hit hit = {};
+    hit.any = true;
+    hit.distance = distance;
+    hit.instance = record[3];
+    hit.part = record[4];
+    // Every medium has an adjacent triangle with the opposite winding.
+    // The light can meet a stored boundary on the side away from the eye.
+    hit.triangle = record[5] ^ uint(reverse);
+    hit.toWorld = frame->instances[hit.instance].now;
+    Corners corner = Corners.of(uint3(hit.instance, hit.part, hit.triangle), hit.toWorld, place);
+    hit.corner = corner.shares.yz;
+    hit.look();
+    return hit;
+}
+
+bool projectedPixel(float3 relative, out uint number)
+{
+    number = 0;
+    float2 size = float2(frame->size);
+    float2 p;
+    if (frame->lens == 2)
+    {
+        // Panini: 1 + (x/(h+z))^2 = 2h/(h+z). Both coordinates share
+        // one reciprocal. The ray length cancels, including past 90 degrees.
+        float x = dot(relative, normalize(frame->eye.right));
+        float y = -dot(relative, normalize(frame->eye.up));
+        float z = dot(relative, frame->eye.forward);
+        float denom = length(float2(x,z)) + z;
+        if (denom <= 0)
+            return false;
+        p = size * 0.5 + float2(x,y) * (size.x / (frame->lensWidth * denom)) - frame->jitter;
+    }
+    else
+        p = frame->eye.findAlong(relative, size) - frame->jitter;
+    if (!all(p >= 0 && p < size))
+        return false;
+    number = uint(p.y) * frame->size.x + uint(p.x);
+    return true;
+}
+
+// Advance in camera-relative steps, intersect each visible plane analytically,
+// then verify coverage at the projected crossing. A step may span a large
+// surface without missing it. Re-check the actual triangle at silhouettes.
+Hit screenHit(float3 from, float3 along, float nearest, float until, uint steps)
+{
+    Hit miss = {};
+    float3 relative = from - frame->eye.position;
+    float initial = max(0.007 * length(relative), 0.006 * frame->unitsPerMeter);
+    float lo = nearest + max(0.0008 * frame->unitsPerMeter, 0.04 * initial);
+    float step = initial;
+    float start = lo;
+    [loop]
+    for (uint i = 0; i < steps && start < until; ++i)
+    {
+        float end = min(start + step, until);
+        uint sample;
+        if (!projectedPixel(relative + along * (0.5 * (start + end)), sample))
+            break;
+        [loop]
+        for (uint layer = 0; layer < VISIBLE_LAYERS; ++layer)
+        {
+            uint* record = visibleAt(sample, layer);
+            float depth = asfloat(record[0]);
+            if (depth == 0)
+                break;
+            float3 normal = unpackDirection(record[1]);
+            float den = dot(normal, along);
+            float t = (asfloat(record[2]) - dot(normal, relative)) / den;
+            if ((den < -1e-4 || (depth < 0 && den > 1e-4)) && t >= lo && t < until && t <= end + step && t >= start - step * 0.75)
+            {
+                float3 crossing = relative + along * t;
+                uint q;
+                if (projectedPixel(crossing, q))
+                {
+                    uint* next = visibleAt(q, 0);
+                    [loop]
+                    for (uint j = 0; j < layer && asfloat(next[0]) < 0; ++j)
+                        next = visibleAt(q, j + 1);
+                    float d = abs(asfloat(next[0]));
+                    if (d > 0 && abs(d - length(crossing)) < d * 0.012 + initial * 0.25 &&
+                        dot(normal, unpackDirection(next[1])) > 0.96 &&
+                        (den < 0 || (frame->materials[materialOf(next[3], next[4])].flags & MATERIAL_MEDIUM) != 0))
+                        return visibleSurface(next, from + along * t, t, den > 0);
+                }
+            }
+            if (depth > 0)
+                break;
+        }
+        start = end;
+        step *= steps < 8 ? 2.8 : 2.05;
+    }
+    return miss;
 }
 
 // Of what lies in one plane, as far as numbers tell, the smallest is seen over the rest, whatever the rays meet first.
@@ -622,7 +793,10 @@ float mediumIndex(Material m, uint band)
     float eta = mediumEta(m);
     if (band == 4)
         return eta;
-    return (m.flags & MATERIAL_SOLID) != 0 ? solidIndex(eta, band) : waterIndex(band);
+    // Closed solids store spectral spread in the otherwise unused coverage slot.
+    // Scale the measured departure from the central index, never the light itself.
+    return (m.flags & MATERIAL_SOLID) != 0
+        ? max(1.0, eta + m.alpha * (solidIndex(eta, band) - eta)) : waterIndex(band);
 }
 
 // How wide a way from the eye is, in radians, where its colours part: as one shown pixel, or wider. How sharp textures
@@ -958,6 +1132,61 @@ void thins(inout float through, float3 from, float3 along)
 }
 
 // How much light gets from one place to another: walls stop it from either side, see-through surfaces let some by.
+// A screen-space visibility query can prove a blocker, never the absence
+// of one behind it or outside the view. Reject projected plane extensions
+// and silhouettes by testing the actual triangle at the crossing. Leave
+// cutouts, layered glass and missed intervals to ordinary visibility.
+bool screenBlocked(float3 from, float3 along, float until, uint layers)
+{
+    if ((layers & LAYER_WORLD) == 0)
+        return false;
+    float3 relative = from - frame->eye.position;
+    float step = max(0.012 * length(relative), 0.02 * frame->unitsPerMeter);
+    float start = step * 0.18;
+    [loop]
+    for (uint i = 0; i < 6 && start < until; ++i)
+    {
+        float end = min(start + step, until);
+        uint pixel;
+        if (!projectedPixel(relative + along * (0.5 * (start + end)), pixel))
+            break;
+        uint* record = visibleAt(pixel, 0);
+        if (asfloat(record[0]) > 0)
+        {
+            float3 normal = unpackDirection(record[1]);
+            float den = dot(normal, along);
+            float t = (asfloat(record[2]) - dot(normal, relative)) / den;
+            if (abs(den) > 1e-4 && t >= start && t < end)
+            {
+                uint q;
+                if (projectedPixel(relative + along * t, q))
+                {
+                    uint* next = visibleAt(q, 0);
+                    if (asfloat(next[0]) > 0 && (frame->materials[materialOf(next[3], next[4])].flags & MATERIAL_CUTOUT) == 0)
+                    {
+                        Instance* inst = frame->instances + next[3];
+                        uint* indices = inst.indices + inst.parts[next[4]].firstIndex + next[5] * 3;
+                        float3 a = mul(inst.now, float4(inst.vertices[indices[0]].position, 1));
+                        float3 ab = mul(inst.now, float4(inst.vertices[indices[1]].position, 1)) - a;
+                        float3 ac = mul(inst.now, float4(inst.vertices[indices[2]].position, 1)) - a;
+                        float3 p = cross(along, ac);
+                        float det = dot(ab, p);
+                        float3 r = from - a;
+                        float3 v = cross(r, ab);
+                        float3 hit = float3(dot(r,p), dot(along,v), dot(ac,v)) / det;
+                        if (abs(det) > 1e-8 && min(hit.x, hit.y) > 0 && hit.x + hit.y < 1 &&
+                            hit.z > start && hit.z < end)
+                            return true;
+                    }
+                }
+            }
+        }
+        start = end;
+        step *= 2.8;
+    }
+    return false;
+}
+
 float passage(float3 from, float3 along, float distance, uint layers)
 {
     Wet wet = Wet.dry();
@@ -965,9 +1194,11 @@ float passage(float3 from, float3 along, float distance, uint layers)
 }
 
 // The same, and what of each wavelength the water on the way lets by: as much as `wet` says, if this is not 0.
-float passage(float3 from, float3 along, float distance, uint layers, out Wet wet)
+float passage(float3 from, float3 along, float distance, uint layers, out Wet wet, bool worldOnly = false)
 {
     wet = Wet.dry();
+    if (!worldOnly && (frame->flags & FRAME_SCREEN_PATHS) != 0 && screenBlocked(from, along, distance, layers))
+        return 0;
     RayDesc ray;
     ray.Origin = from;
     ray.Direction = along;
@@ -1000,11 +1231,13 @@ float passageOfSky(float3 from, float3 along, uint layers)
 }
 
 // The same, and the water on the way, as `passage` has it.
-float passageOfSky(float3 from, float3 along, uint layers, out Wet wet)
+float passageOfSky(float3 from, float3 along, uint layers, out Wet wet, bool worldOnly = false)
 {
     if ((frame->flags & FRAME_CLOSED) == 0)
-        return passage(from, along, 1e7, layers, wet);
+        return passage(from, along, 1e7, layers, wet, worldOnly);
     wet = Wet.dry();
+    if (!worldOnly && (frame->flags & FRAME_SCREEN_PATHS) != 0 && screenBlocked(from, along, 1e7, layers))
+        return 0;
     RayDesc ray;
     ray.Origin = from;
     ray.Direction = along;
@@ -1143,6 +1376,13 @@ float3 glanced(Skin skin, float3 flat, float2 random, out float share)
     return above(skin.glance(random, share), flat);
 }
 
+// Keep the direct sun, cached surface lighting and shafts on the same visibility
+// rule. Other sky samples, lamp shadows, reflections and caustics retain their paths.
+float sunlightPassage(float3 from, float3 along, uint layers, out Wet wet)
+{
+    return passageOfSky(from, along, layers, wet, (frame->flags & FRAME_WORLD_SUN) != 0);
+}
+
 // The sun's light on a surface straight from it, coming `along`; `wet`: the water or clear solid on the way.
 Bands sunStraight(Lit lit, float3 along, out Wet wet)
 {
@@ -1154,7 +1394,7 @@ Bands sunStraight(Lit lit, float3 along, out Wet wet)
     float open = lit.dent.lets(along, lit.flat);
     if (open <= 0)
         return Bands(0);
-    float through = lit.far ? passage(from, along, 1e7, LAYER_FAR, wet) : passageOfSky(from, along, lit.layers(), wet);
+    float through = lit.far ? passage(from, along, 1e7, LAYER_FAR, wet) : sunlightPassage(from, along, lit.layers(), wet);
     if (through <= 0)
         return Bands(0);
     return frame->sun * wet.kept(1e7) * (open * through * upright);
@@ -1399,6 +1639,80 @@ Bands skyBands(float3 along)
     return plain > 0 ? picture * (1 - plain) + air * plain : picture;
 }
 
+// Only reflection rays may call this. A visible sky sample remains live,
+// just like visible geometry. At the viewport edge only the portion of a
+// reflected footprint outside the available buffer is missing.
+float reflectionGap(Hit hit, float3 from, float3 along, float cone)
+{
+    if (frame->probeCount == 0)
+        return 0;
+    if (!hit.any)
+    {
+        uint p;
+        if (along.z > 0 && projectedPixel(along, p) && asfloat(visibleAt(p, 0)[0]) == 0)
+            return 0;
+        return 1;
+    }
+    float3 relative = from + hit.distance * along - frame->eye.position;
+    float2 size = float2(frame->size);
+    float2 pixel = frame->eye.findAlong(relative, size) - frame->jitter;
+    float2 edge = min(pixel, size - pixel);
+    float radius = clamp(cone * hit.distance / max(frame->spread * length(relative), 1e-5), 1.0, 6.0);
+    return 1 - smoothstep(0.0, radius, min(edge.x, edge.y));
+}
+
+// Compact inverse-distance interpolation. Fade the second sample to zero
+// at the third one's distance, avoiding a step when neighbours exchange.
+Bands probeLight(float3 place, float3 along)
+{
+    float3 d = 1e30;
+    uint2 slots = 0;
+    [loop]
+    for (uint i = 0; i < frame->probeCount; ++i)
+    {
+        uint4 record = frame->probes[i];
+        float3 delta = place - asfloat(record.xyz);
+        float r = dot(delta, delta);
+        if (r < d.x)
+        {
+            d = float3(r, d.xy);
+            slots = uint2(record.w, slots.x);
+        }
+        else if (r < d.y)
+        {
+            d.zy = float2(d.y, r);
+            slots.y = record.w;
+        }
+        else
+            d.z = min(d.z, r);
+    }
+    float3 color = environmentAt(slots.x, along);
+    if (frame->probeCount > 1)
+    {
+        float2 weight = saturate(1 - d.xy / max(d.z, 1e-6));
+        weight = weight * weight / max(d.xy, 1e-5);
+        float blend = weight.y / max(weight.x + weight.y, 1e-20);
+        if (blend > 0)
+            color = lerp(color, environmentAt(slots.y, along), blend);
+    }
+    return lightBands(color * frame->probeWhite);
+}
+
+// A black placeholder cannot replace a visible footprint, including
+// the partial footprint at a screen edge. Retain the source radiance.
+float filledGap(Hit hit, float3 from, float3 along, float cone, out Bands fill)
+{
+    fill = Bands(0);
+    float gap = reflectionGap(hit, from, along, cone);
+    if (gap > 0)
+    {
+        fill = probeLight(from, along);
+        if (!(fill.most() > 0))
+            return 0;
+    }
+    return gap;
+}
+
 // How much of the sky is the air's own light: where there is a table of it and the game's picture of the sky is plain.
 // (Where there is no picture, the sky is as even as it is told to be: made scenes keep what they say)
 float airPlain()
@@ -1456,27 +1770,13 @@ float milkyWay(float3 along)
     return exp(-abs(asin(clamp(across, -1, 1))) / 0.12) * (0.7 + 1.3 * pow(saturate(0.5 + 0.5 * middle), 4));
 }
 
-static const uint STAR_CELLS = 16; // specter_core::stars::CELLS
-
-// The cell of the sky a way among the stars lies in, as specter_core::stars::cell.
-uint starCell(float3 way)
-{
-    float3 size = abs(way);
-    uint axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
-    uint face = axis * 2 + (way[axis] < 0 ? 1 : 0);
-    float u = way[(axis + 1) % 3] / size[axis], v = way[(axis + 2) % 3] / size[axis];
-    uint x = min(uint((u + 1) * 0.5 * STAR_CELLS), STAR_CELLS - 1);
-    uint y = min(uint((v + 1) * 0.5 * STAR_CELLS), STAR_CELLS - 1);
-    return (face * STAR_CELLS + y) * STAR_CELLS + x;
-}
-
 // The stars where the eye looks, as much as the sky is the air's (in a painted sky's stead): each a small blur as wide
 // as the eye sees it, with all its light, through the air there (Kasten and Young's air mass, 1989).
 Bands starsSeen(float3 along)
 {
     float plain = airPlain();
     float high = dot(along, frame->airUp);
-    if (frame->starsOn <= 0 || plain <= 0 || high < 0)
+    if (frame->starsOn <= 0 || plain <= 0 || high < 0 || (frame->flags & FRAME_NIGHT_STARS) != 0)
         return Bands(0);
     float3 way = float3(dot(along, frame->starsX), dot(along, frame->starsY), dot(along, frame->starsZ));
     uint cell = frame->starCells[starCell(way)];
@@ -1502,6 +1802,9 @@ Bands starsSeen(float3 along)
 // that falls on a surface facing it, over the disc's solid angle.
 Bands sunSeen(float3 along)
 {
+    // Do not feed the night light into the solar disc, RR or the glare kernel.
+    if ((frame->flags & FRAME_MOON_LIGHT) != 0)
+        return Bands(0);
     float plain = airPlain();
     float radius = frame->sunRadius;
     if (plain <= 0 || radius <= 0 || dot(along, frame->sunTowards) < cos(radius))
@@ -1590,6 +1893,7 @@ struct Way
     Bands found;   // and what light already has been found
     bool glows;    // it comes straight from the eye, or a mirror: so it meets even what is looked for otherwise
     bool follows;  // it is kept where the first thing it met is, and was
+    bool missedScreen;  // first unoccluded miss, for the mixed glossy/diffuse estimator
     bool met;
     Places places;
     // The water it begins in, if this is not 0: its material, 1 more, as Lit.medium of where it begins says. Ways from
@@ -1609,6 +1913,7 @@ struct Way
         way.found = Bands(0);
         way.glows = false;
         way.follows = false;
+        way.missedScreen = false;
         way.met = false;
         way.places = {};
         way.within = 0;
@@ -1725,10 +2030,35 @@ struct Way
             }
             StopsByChance passing = { random };
             uint met = layers | (layers == LAYER_FAR ? 0 : own);
-            if (G.sharp())
-                foremost(from, along, nearest, met, spread, passing, plane, hit);
-            else
-                hit = trace(from, along, nearest, met, spread, passing);
+            bool onScreenRay = (frame->flags & (follows ? FRAME_SCREEN_REFLECTIONS : FRAME_SCREEN_PATHS)) != 0;
+            if (onScreenRay)
+            {
+                hit = screenHit(from, along, nearest, 1e7, follows ? 11 : 7);
+                if (G.sharp() && follows && frame->probeCount != 0)
+                {
+                    Bands fill;
+                    float gap = filledGap(hit, from, along, spread, fill);
+                    if (gap > 0)
+                    {
+                        found = found + carried * fill * gap;
+                        if (!hit.any)
+                            return false;
+                        carried = carried * (1 - gap);
+                    }
+                }
+                // A missing exit from glass must not leave the ray inside
+                // an absorbing medium. Resolve only the missing segment.
+                if (!hit.any && G.sharp() && (inWater != 0 || faces != 0 ||
+                    (follows && (frame->flags & FRAME_FILL) != 0 && along.z <= 0)))
+                    onScreenRay = false;
+            }
+            if (!onScreenRay)
+            {
+                if (G.sharp())
+                    foremost(from, along, nearest, met, spread, passing, plane, hit);
+                else
+                    hit = trace(from, along, nearest, met, spread, passing);
+            }
             random = passing.random;
             Material m = {};
             if (hit.any)
@@ -1784,6 +2114,13 @@ struct Way
             }
             if (!hit.any || (m.flags & MATERIAL_OPENING) != 0)
             {
+                if (onScreenRay)
+                {
+                    missedScreen = !hit.any && nearest == 0 && faces == 0 && inWater == 0;
+                    if (along.z > 0)
+                        found = found + carried * skyBands(along);
+                    return false;
+                }
                 bool through = hit.any || (frame->flags & FRAME_CLOSED) == 0;
                 if (layers == LAYER_HELD)
                 {
@@ -1805,10 +2142,20 @@ struct Way
             if (face)
             {
                 // (into the water it is in: another face of it in the same place)
+                float incidentIndex = 1;
                 if (!leaves && inWater != 0)
-                    continue;
+                {
+                    if ((m.flags & MATERIAL_SOLID) == 0 ||
+                        (frame->materials[inWater - 1].flags & MATERIAL_SOLID) != 0)
+                        continue;
+                    // The segment in the liquid ended at this vessel wall.
+                    incidentIndex = mediumEta(frame->materials[inWater - 1]);
+                    inWater = 0;
+                    surfaced = false;
+                    stuck = -1;
+                }
                 // Its waves: the way given back and the way bent through it go as they lean it
-                float eta = parts ? parting.index(m) : mediumEta(m);
+                float eta = (parts ? parting.index(m) : mediumEta(m)) / incidentIndex;
                 float3 smooth = s.normal;
                 hit.bend(m, along, footprint(s, along, hit.distance, spread));
                 s.normal = faceNormal(along, hit.surface.normal, smooth, s.flat, leaves ? 1 / eta : eta);
@@ -1880,12 +2227,7 @@ struct Way
             float wide = footprint(s, along, hit.distance, spread);
             if (G.sharp())
             {
-                if (!hit.sink(m, from, along, spread, wide, met, G.places(), here.dent))
-                {
-                    nearest = hit.distance * 1.000001 + 1e-4;
-                    plane = {};
-                    continue;
-                }
+                hit.sink(m, from, along, spread, wide, met, G.places(), here.dent);
                 s = hit.surface;
                 here.place = reached(from, along, hit.distance) + here.flat * here.dent.under;
             }

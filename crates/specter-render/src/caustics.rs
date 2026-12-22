@@ -22,7 +22,7 @@ const LAMPS_LIT: u64 = 1 << 14;
 const SOURCE: u64 = 32;
 /// How many bytes each of the lists in `Caustics` in shaders/scene.slang has for one place, and then for one tile (its
 /// 8 by 8 squares in the last).
-const EACH: [u64; 6] = [4, 32, 32, 4, 4, 4];
+const EACH: [u64; 6] = [4, 32, 80, 4, 4, 4];
 const EACH_TILE: [u64; 4] = [88, 4, 4, 4 * 64];
 const TILE_GROUPS: u32 = TILES.div_ceil(64) as u32;
 /// shaders/caustics_plan.slang picks the lamps with the whole group after the sun's tiles.
@@ -100,11 +100,13 @@ pub struct Lists {
 
 pub struct Caustics {
     buffer: Buffer,
-    work: Buffer,
+    pub(crate) work: Buffer,
     pub plan: Kernel,
     pub list: Kernel,
     pub cast: Kernel,
+    pub screen: Kernel,
     pub keep: Kernel,
+    pub resolve: Kernel,
     /// The way to the sun the tiles are laid out for: the last frame's.
     towards: Option<[f32; 3]>,
     /// Nothing in it is of use any more.
@@ -120,13 +122,13 @@ pub struct Caustics {
 }
 
 impl Caustics {
-    /// With the kernels made from those four shaders, in that order.
-    pub fn new(gpu: &Gpu, [plan, list, cast, keep]: [Kernel; 4]) -> Result<Self> {
+    /// Plan, list, world transport, camera transport keep and resolve kernels, in order.
+    pub fn new(gpu: &Gpu, [plan, list, cast, screen, keep, resolve]: [Kernel; 6]) -> Result<Self> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let size = EACH.iter().sum::<u64>() * SLOTS
             + EACH_TILE.iter().sum::<u64>() * TILES
             + SOURCE * LAMP_SOURCES
-            + 4 * LAMPS_LIT;
+            + 4 * (LAMPS_LIT + SLOTS); // lamp grid, then receiver block timestamps
         let buffer = gpu.buffer("caustics", size, usage, MemoryLocation::GpuOnly)?;
         let usage =
             usage | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
@@ -141,7 +143,9 @@ impl Caustics {
             plan,
             list,
             cast,
+            screen,
             keep,
+            resolve,
             towards: None,
             stale: true,
             heard,
@@ -178,7 +182,7 @@ impl Caustics {
         let [keys, sums, held, states, reached, squared] = EACH.map(|each| take(each, SLOTS));
         let [tiles, send, list, squares] = EACH_TILE.map(|each| take(each, TILES));
         let sources = take(SOURCE, LAMP_SOURCES);
-        let lamps_lit = take(4, LAMPS_LIT);
+        let lamps_lit = take(4, LAMPS_LIT + SLOTS);
         Lists {
             keys,
             sums,
@@ -232,7 +236,7 @@ impl Caustics {
         &mut self,
         device: &ash::Device,
         commands: vk::CommandBuffer,
-        (number, at): (u32, usize),
+        (number, at, screen): (u32, usize, bool),
         ready: impl Fn(&Kernel),
         mut done: impl FnMut(&'static str),
     ) {
@@ -240,16 +244,21 @@ impl Caustics {
         self.asked[at] = number;
         // SAFETY: the caller records `commands` now, with the frame's bindings.
         unsafe {
-            // (after what `begin` wrote)
-            gpu::full_barrier(device, commands);
+            // The caller has already made the tile list, carried lamps and
+            // optional visible surfaces available on every route here.
             for kernel in [&self.plan, &self.list] {
                 ready(kernel);
                 device.cmd_dispatch(commands, TILE_GROUPS, 1, 1);
                 gpu::full_barrier(device, commands);
             }
             done("caustic tiles");
+            let cast = if screen { &self.screen } else { &self.cast };
             for (kernel, offset, part) in
-                [(&self.cast, CAST, "caustic paths"), (&self.keep, KEEP, "caustic keep")]
+                [
+                    (cast, CAST, "caustic paths"),
+                    (&self.keep, KEEP, "caustic keep"),
+                    (&self.resolve, KEEP, "caustic resolve"),
+                ]
             {
                 ready(kernel);
                 device.cmd_dispatch_indirect(commands, self.work.raw, offset);
@@ -295,13 +304,15 @@ impl Caustics {
             "caustics_plan" => &mut self.plan.pipeline,
             "caustics_list" => &mut self.list.pipeline,
             "caustics" => &mut self.cast.pipeline,
+            "caustics_screen" => &mut self.screen.pipeline,
             "caustics_keep" => &mut self.keep.pipeline,
+            "caustics_resolve" => &mut self.resolve.pipeline,
             _ => return None,
         })
     }
 
-    pub fn pipelines(&self) -> [vk::Pipeline; 4] {
-        [&self.plan, &self.list, &self.cast, &self.keep].map(|kernel| kernel.pipeline)
+    pub fn pipelines(&self) -> [vk::Pipeline; 6] {
+        [&self.plan, &self.list, &self.cast, &self.screen, &self.keep, &self.resolve].map(|kernel| kernel.pipeline)
     }
 
     pub fn retire(&mut self) -> [Buffer; 3] {

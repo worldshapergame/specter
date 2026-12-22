@@ -61,6 +61,110 @@ struct Turn
 
 // What a ray has gathered, and how much of what lies further on still reaches the eye. All of this stays in the card's
 // registers on the way, and the fewer it needs the more rays go at once: so what can be packed or found again is.
+// A jittered coarse sample can see through a subpixel split in a solid
+// mesh. Only bridge it when both sides hit the same opaque draw at almost
+// the same depth. Reject cutouts, glass and open silhouettes.
+bool acrossSplit(float3 from, float3 along, float3 offset, float limit, uint layers)
+{
+    uint2 first = 0;
+    float depth = 0;
+    [loop]
+    for (uint i = 0; i < 2; i++)
+    {
+        RayDesc ray;
+        ray.Origin = from;
+        ray.Direction = normalize(along + (i == 0 ? offset : -offset));
+        ray.TMin = 0;
+        ray.TMax = limit;
+        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE> q;
+        q.TraceRayInline(scene, RAY_FLAG_NONE, layers, ray);
+        q.Proceed();
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            return false;
+        uint2 draw = uint2(q.CommittedInstanceID(), q.CommittedGeometryIndex());
+        if (i != 0)
+            return all(draw == first) && abs(q.CommittedRayT() - depth) < depth * 0.01;
+        uint flags = frame->materials[materialOf(draw.x, draw.y)].flags;
+        if ((flags & (MATERIAL_CUTOUT | MATERIAL_ALPHA | MATERIAL_MEDIUM | MATERIAL_ADD |
+            MATERIAL_MULTIPLY | MATERIAL_OPENING)) != 0)
+            return false;
+        first = draw;
+        depth = q.CommittedRayT();
+    }
+    return false;
+}
+
+// A subpixel crack can only be inside a projected mesh. Rule out empty
+// space and uninterrupted planes from the current depth neighbours, before
+// paying for the two exact coverage queries. Only test actual world pixels.
+bool splitCandidate(uint index, uint step, float limit)
+{
+    float a = asfloat(visibleAt(index - step, 0)[0]);
+    float b = asfloat(visibleAt(index + step, 0)[0]);
+    return a > 0 && b > 0 && min(a, b) < limit;
+}
+
+// Previous depth is only a cheap search hint. Coverage comes entirely
+// from this frame's geometry, material, and ray/heightfield intersection.
+bool raisedEdge(float3 from, float3 along, float spread, uint number, uint layer,
+    inout Hit base, out Dent relief)
+{
+    relief = Dent.none();
+    uint2 size = frame->size;
+    int2 p = int2(number % size.x, number / size.x);
+    uint previous = (1 - (frame->number & 1)) * size.x * size.y;
+    // Compare against the original hit, never the raised result from
+    // last frame. Otherwise a successful extension hides its own hint
+    // every other frame.
+    float nearest = base.any ? 1.04 / max(lensDepth(frame->eye, along * base.distance), 1) : 0;
+    int2 offset = 0;
+    int radius = max(1, int(ceil(3.0 * float(size.x) / frame->shown.x)));
+    [unroll] for (int side = 0; side < 4; side++)
+    {
+        int2 delta = (side < 2 ? int2(1, 0) : int2(0, 1)) * ((side & 1) != 0 ? radius : -radius);
+        int2 q = clamp(p + delta, 0, int2(size) - 1);
+        float depth = frame->depths[previous + q.y * size.x + q.x];
+        if (depth > nearest)
+        {
+            nearest = depth;
+            offset = delta;
+        }
+    }
+    if (all(offset == 0)) return false;
+    float2 at = (float2(p + offset) + 0.5 + frame->jitter) / float2(size) * 2 - 1;
+    float3 sideRay = normalize(cameraRay(frame->eye, at));
+    RayDesc ray;
+    ray.Origin = from;
+    ray.Direction = sideRay;
+    ray.TMin = 0;
+    ray.TMax = base.any ? base.distance : 1e7;
+    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, layer, ray);
+    q.Proceed();
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    Hit hit = {};
+    hit.any = true;
+    hit.instance = q.CommittedInstanceID();
+    hit.part = q.CommittedGeometryIndex();
+    hit.triangle = q.CommittedPrimitiveIndex();
+    hit.toWorld = q.CommittedObjectToWorld3x4();
+    float3 flat = hit.flat();
+    float den = dot(flat, along);
+    if (den >= -0.04) return false;
+    hit.distance = q.CommittedRayT() * dot(flat, sideRay) / den;
+    Corners corners = Corners.of(uint3(hit.instance, hit.part, hit.triangle), hit.toWorld, from + along * hit.distance);
+    if (all(corners.shares >= 0)) return false;
+    hit.corner = corners.shares.yz;
+    hit.look();
+    Material m = frame->materials[hit.surface.material];
+    float wide = hit.print(along, hit.distance * spread).even();
+    hit.sink(m, from, along, spread, wide, layer, 32, relief, true);
+    if (!relief.any() || (base.any && hit.distance >= base.distance)) return false;
+    hit.look();
+    base = hit;
+    return true;
+}
+
 struct Sight
 {
     uint number; // of the pixel
@@ -69,6 +173,7 @@ struct Sight
     float spread;
     float grown; // how wide the ray was where it was last turned or bent, as wide as `spread` says it grows from there
     Bands found;
+    uint ownLight; // RGB10 held emitter, camera (bit 30), or live UV and gain (bit 31).
     Bands clear;
     // What comes from flames, and how bright that is on the game's screen
     Bands flamed;
@@ -99,12 +204,13 @@ struct Sight
     Turn turn;
     float gone; // how far it had come when it was turned back last
     Guide guide;
+    bool frontGlass; // Keep reconstruction on the first boundary, independent of the exit path.
 
     [mutating]
     void see(Hit hit, float3 shown, float mirrors, Bands sheen, float rough, float share, bool held)
     {
         float weight = clear.brightness() * share;
-        if (weight <= guide.weight)
+        if (frontGlass || weight <= guide.weight)
             return;
         guide.weight = weight;
         guide.any = true;
@@ -234,10 +340,84 @@ struct Sight
         Plane plane = {};
         Hit hit = {};
         uint faces = 0;
+        float3 paneNormal = 0;
         while (true)
         {
             StopsAtAll passing = {};
-            foremost(from, along, nearest, layer | own, spread, passing, plane, hit);
+            bool reflected = own != 0 && (frame->flags & FRAME_SCREEN_REFLECTIONS) != 0;
+            bool refracted = own == 0 && faces != 0 && (frame->flags & FRAME_SCREEN_PATHS) != 0;
+            bool cache = (frame->flags & (FRAME_SCREEN_PATHS | FRAME_SCREEN_REFLECTIONS)) != 0
+                && (layer & LAYER_WORLD) != 0 && nearest == 0 && own == 0 && faces == 0 && gone == 0;
+            if (reflected || refracted)
+            {
+                hit = screenHit(from, along, nearest, 1e7, 11);
+                if (reflected && frame->probeCount != 0)
+                {
+                    Bands fill;
+                    float gap = filledGap(hit, from, along, spread, fill);
+                    if (gap > 0)
+                    {
+                        found = found + clear * fill * gap;
+                        if (!hit.any)
+                            return false;
+                        clear = clear * (1 - gap);
+                    }
+                }
+                if (!hit.any)
+                {
+                    // Trace only a missing transmission segment or the
+                    // below-horizon hole left by a missing reflection probe.
+                    if (!refracted && medium == 0 && ((frame->flags & FRAME_FILL) == 0 || along.z > 0))
+                        return true;
+                    foremost(from, along, nearest, layer | own, spread, passing, plane, hit);
+                }
+            }
+            // The depth buffer stores no geometry for either empty space
+            // or sky openings. Only opaque hits can replace this query:
+            // foremost distinguishes those cases and orders alpha layers.
+            else if (cache && asfloat(visibleAt(number, 0)[0]) > 0)
+            {
+                hit = cameraSurface(visibleAt(number, 0), number);
+            }
+            else
+                foremost(from, along, nearest, layer | own, spread, passing, plane, hit);
+            if (frame->size.x * 2 <= frame->shown.x && nearest == 0 && medium == 0 && own == 0 &&
+                (layer & (LAYER_WORLD | LAYER_HELD)) != 0)
+            {
+                float limit = hit.any ? hit.distance * 0.97 : 1e7;
+                // Less than half a display pixel either side. Trace the repaired
+                // sample normally so colour, motion and depth all agree.
+                float scale = 0.9 * lensDepth(frame->eye, along);
+                float3 dx = frame->eye.right * (scale / frame->shown.x);
+                float3 dy = frame->eye.up * (scale / frame->shown.y);
+                float3 offset = 0;
+                bool tryX = true, tryY = true;
+                if (cache && hit.any && (frame->flags & FRAME_SCREEN_PATHS) != 0
+                    && (frame->materials[hit.surface.material].flags & MATERIAL_OPENING) == 0)
+                {
+                    uint2 p = uint2(number % frame->size.x, number / frame->size.x);
+                    if (p.x > 0 && p.x + 1 < frame->size.x)
+                        tryX = splitCandidate(number, 1, limit);
+                    if (p.y > 0 && p.y + 1 < frame->size.y)
+                        tryY = splitCandidate(number, frame->size.x, limit);
+                }
+                if (tryX && acrossSplit(from, along, dx, limit, layer))
+                    offset = dx;
+                else if (tryY && acrossSplit(from, along, dy, limit, layer))
+                    offset = dy;
+                if (any(offset != 0))
+                {
+                    along = normalize(along + offset);
+                    parting = Parting.all(along);
+                    plane = {};
+                    foremost(from, along, nearest, layer, spread, passing, plane, hit);
+                }
+            }
+            Dent protruding = Dent.none();
+            bool raised = false;
+            if (frame->deeper > 0 && (frame->flags & FRAME_CUT) == 0 && nearest == 0 &&
+                own == 0 && medium == 0 && (layer & LAYER_WORLD) != 0)
+                raised = raisedEdge(from, along, spread, number, layer, hit, protruding);
             Material m = {};
             if (hit.any)
                 m = frame->materials[hit.surface.material];
@@ -274,8 +454,18 @@ struct Sight
                 return hit.any || (layer & LAYER_WORLD) == 0 || (frame->flags & FRAME_CLOSED) == 0;
             nearest = hit.distance * 1.000001 + 1e-4;
             // (into the water it is in: another face of it in the same place)
+            float incidentIndex = 1;
             if (face && !leaves && wet)
-                continue;
+            {
+                // A liquid drawn only at the free surface ends against a
+                // closed transparent wall. It is not a second water face.
+                if ((m.flags & MATERIAL_SOLID) == 0 ||
+                    (frame->materials[medium - 1].flags & MATERIAL_SOLID) != 0)
+                    continue;
+                incidentIndex = mediumEta(frame->materials[medium - 1]);
+                medium = hit.surface.material + 1;
+                paneNormal = 0;
+            }
             Seen here;
             here.place = reached(from, along, hit.distance);
             here.flat = packDirection(s.flat);
@@ -289,7 +479,7 @@ struct Sight
             if (face)
             {
                 bool parts = SEEN_PARTS && (frame->flags & FRAME_PARTS) != 0 && frame->view == VIEW_COLOR;
-                float eta = parts ? parting.index(m) : mediumEta(m);
+                float eta = (parts ? parting.index(m) : mediumEta(m)) / incidentIndex;
                 // (its waves, as Way.follow has them)
                 float3 smooth = s.normal;
                 hit.bend(m, along, hit.print(along, grown + hit.distance * spread));
@@ -305,7 +495,22 @@ struct Sight
                     // From within, the face gives back more the more aslant it is met, and beyond a cone round its
                     // normal all of it: by chance the ray is the one or the other, as much of the time as each is
                     float on;
-                    bool back = random.next() < dielectric(upright, 1 / eta, on);
+                    float reflection = dielectric(upright, 1 / eta, on);
+                    // Parallel faces send every internal round trip in the same
+                    // two directions. Sum them per wavelength instead of randomly
+                    // replacing the background and its reconstruction guides.
+                    bool pane = abs(dot(paneNormal, s.normal)) > 0.99999 && reflection < 1;
+                    bool back = random.next() < reflection && !pane;
+                    if (pane)
+                    {
+                        Bands a = keptOver(mediumTakes(m), hit.distance);
+                        float r = reflection;
+                        Bands t = Bands((1-r) / (1-r*r*a.low*a.low), (1-r) / (1-r*r*a.high*a.high));
+                        clear = clear * t;
+                        if (all(shine.place == water.place))
+                            shineClear = shineClear * (Bands(1) + a * a * t * (1-r));
+                    }
+                    paneNormal = 0;
                     if (!back)
                     {
                         bent(was, s.normal, 1 / eta, along);
@@ -342,8 +547,21 @@ struct Sight
                         Gloss gloss = faceOfMedium(m, s);
                         here.gloss = gloss.pack();
                         float mirrors = givenBack(gloss, upright);
-                        see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors, (layer & LAYER_HELD) != 0);
+                        if (!frontGlass && !guide.any && own == 0 && (m.flags & MATERIAL_SOLID) != 0
+                            && (frame->flags & 512) != 0)
+                        {
+                            // The colour and depth behind the glass can change at
+                            // each internal reflection. Reproject the actual surface
+                            // with its mesh motion. This segment is already in gone.
+                            see(hit, float3(0.5), mirrors, Bands(1), gloss.rough, 1, (layer & LAYER_HELD) != 0);
+                            guide.away = gone;
+                            frontGlass = true;
+                        }
+                        else
+                            see(hit, m.glow, mirrors, Bands(1), gloss.rough, mirrors, (layer & LAYER_HELD) != 0);
                         mirror(here, Dent.none(), mirrors, mirrors, Bands(1), gloss.rough, true);
+                        if ((m.flags & MATERIAL_SOLID) != 0 && incidentIndex == 1)
+                            paneNormal = s.normal;
                         here.gloss = 0;
                     }
                     // What gets in goes on bent towards the normal, and spreads less; and light from there is
@@ -374,12 +592,8 @@ struct Sight
             }
             Slant wide = hit.print(along, grown + hit.distance * spread);
             Dent dent;
-            if (!hit.sink(m, from, along, spread, wide.even(), layer | own, 32, dent))
-            {
-                nearest = hit.distance * 1.000001 + 1e-4;
-                plane = {};
-                continue;
-            }
+            if (raised) dent = protruding;
+            else hit.sink(m, from, along, spread, wide.even(), layer | own, 32, dent);
             if (dent.any())
             {
                 s = hit.surface;
@@ -452,6 +666,24 @@ struct Sight
                 goesThrough = surfaceBands(saturate(shown.color));
                 shown.color = 0;
             }
+            // The source can move independently of the physical screen.
+            // Reconstruct its cover normally but add the exact source in finish.
+            if ((m.flags & MATERIAL_DISPLAY) != 0 && frame->view == VIEW_COLOR && (frame->flags & 512) != 0)
+            {
+                float gain = clear.most() * letsOut(gloss, pane, upright) * amount * frame->exposure;
+                if ((m.flags & MATERIAL_FEEDBACK) != 0)
+                {
+                    uint2 uv = uint2(round(frac(s.uv) * 4095));
+                    uint power = uint(round(saturate(gain * m.bright) * 127));
+                    ownLight = 0x80000000u | uv.x | (uv.y << 12) | (power << 24);
+                }
+                else
+                {
+                    uint3 rgb = uint3(round(saturate(shown.glow * (0.25 * gain)) * 1023));
+                    ownLight = 0x40000000u | rgb.x | (rgb.y << 10) | (rgb.z << 20);
+                }
+                shown.glow = 0;
+            }
             if (any(shown.glow > 0))
             {
                 float through = amount * letsOut(gloss, pane, upright);
@@ -462,6 +694,13 @@ struct Sight
                     through *= eta * eta;
                 }
                 Bands glow = clear * lightBands(shown.glow) * through;
+                // Keep the material's own light separate from reflected light,
+                // the background and flashes. Reconstruction can lose tiny sources.
+                if ((layer & LAYER_HELD) != 0 && any(m.glowByAlpha != 0) && !flames(m))
+                {
+                    uint3 rgb = uint3(round(saturate(glow.color() * (0.25 * frame->exposure)) * 1023));
+                    ownLight = rgb.x | (rgb.y << 10) | (rgb.z << 20);
+                }
                 if (flames(m) && frame->view == VIEW_COLOR)
                 {
                     flamed = flamed + glow;
@@ -490,7 +729,10 @@ struct Sight
             if (!add)
                 see(hit, shown.color, mirrors, sheen, gloss.rough, mirrors + (1 - mirrors) * a,
                     (layer & LAYER_HELD) != 0);
-            if (mirrors > 0 && gloss.rough < POLISHED && frame->view == VIEW_COLOR)
+            // Rough metals normally get their reflections in the indirect pass.
+            // Send these to the reflection pass as well when that pass is off.
+            bool specular = (frame->flags & FRAME_DIRECT_ONLY) != 0 && (gloss.metal > 0.1 || gloss.rough < 0.5);
+            if (mirrors > 0 && (gloss.rough < POLISHED || specular) && frame->view == VIEW_COLOR)
             {
                 mirror(here, dent, mirrors, once, sheen, gloss.rough, false);
                 here.gloss = 0;
@@ -552,7 +794,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Eye eye = frame->eye;
     float2 size = float2(frame->size);
     float2 at = (pixel + 0.5 + frame->jitter) / size * 2 - 1;
-    float3 along = normalize(eye.forward + at.x * eye.right - at.y * eye.up);
+    float3 along = normalize(cameraRay(eye, at));
 
     Sight sight = {};
     sight.number = pixel.y * frame->size.x + pixel.x;
@@ -584,24 +826,40 @@ void main(uint3 id : SV_DispatchThreadID)
     bool through = true;
     [loop]
     for (uint step = 0; step < 3 && through; step++)
+    {
+        uint layers = frame->flags >> 24;
+        // An empty held layer also means both silhouette repair rays
+        // would miss. A reflection can still need the own layer, and
+        // leaving a medium can still require the far extinction step.
+        if (step == 0 && (layers & LAYER_HELD) == 0)
+            continue;
+        if (step == 2 && (layers & LAYER_FAR) == 0 && sight.own == 0 && sight.medium == 0)
+            break;
         through = sight.look(step == 0 ? LAYER_HELD : step == 1 ? LAYER_WORLD | LAYER_OPENING : LAYER_FAR);
+    }
     if (through)
     {
         sight.found = sight.found + sight.clear
             * (frame->view == VIEW_COLOR ? skyBands(sight.along) + sunSeen(sight.along) + starsSeen(sight.along) : lightBands(skyAt(sight.along)));
-        if (sight.clear.brightness() > sight.guide.weight)
+        if (!sight.frontGlass && sight.clear.brightness() > sight.guide.weight)
             sight.guide.any = false;
     }
     if (sight.onScreen > 0)
         sight.found = sight.found + sight.flamed * frame->flaming(sight.onScreen);
     showFound(pixel, sight.found);
     uint number = sight.number;
+    if ((frame->flags & 512) != 0)
+        ((uint*)frame->depths)[22 * frame->size.x * frame->size.y + number] = sight.ownLight;
     sight.lit.color = pack(sight.share * sight.weights, sight.random.next());
     sight.lit.clear = pack(sight.shareClear * sight.weights, sight.random.next());
     frame->seen[number] = sight.lit;
     if (sight.shineWeights > 0)
     {
         sight.shine.clear = pack(sight.shineClear * sight.shineWeights, sight.random.next());
+        // Bit zero identifies the sampled surface. Bit one identifies
+        // a ray that crossed glass even when it sampled another reflector.
+        if (sight.frontGlass)
+            sight.shine.color.y |= 2;
         sight.shine.layer |= number << 8;
         frame->shines[Count.add(frame->counts + 2)] = sight.shine;
     }
@@ -632,13 +890,13 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 before = now - guide.step;
     diffuseGuide[pixel] = wide(guide.color);
     // (what one that is not the one shown most of mirrors, too)
-    bool rather = luminance(sight.shineMost) > guide.weight * luminance(guide.mirrors);
+    bool rather = !sight.frontGlass && luminance(sight.shineMost) > guide.weight * luminance(guide.mirrors);
     specularGuide[pixel] = max(wide(rather ? sight.shineMost : guide.mirrors), 0);
     normalGuide[pixel] = float4(unpackDirection(guide.normal), rather ? sight.shineRough : guide.rough);
     // 1 a unit away from the eye, 0 at no end
-    float depth = 1 / max(dot(now - eye.position, eye.forward), 1);
+    float depth = 1 / max(lensDepth(eye, now - eye.position), 1);
     depthGuide[pixel] = depth;
-    remember(number, depth, 1 / max(dot(before - frame->before.position, frame->before.forward), 1));
+    remember(number, depth, 1 / max(lensDepth(frame->before, before - frame->before.position), 1));
     float2 motion = frame->before.find(before, size) - eye.find(now, size);
     motionGuide[pixel] = motion;
     mirroredGuide[pixel] = motion;

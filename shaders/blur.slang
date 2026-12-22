@@ -18,9 +18,6 @@ struct Then
     float nearest; // 1 over how far it is, the nearer the more
     uint2 shows;
     bool found;
-    float farthest; // and the one furthest away that was looked at, which was behind there
-    uint2 behind;
-
     [mutating]
     void look(float2 here, float2 at, float share)
     {
@@ -36,16 +33,13 @@ struct Then
             return;
         float2 went = backOn(pathOf(uint2(p)), share);
         float depth = depthGuide[tracedAt(uint2(p))];
+        // An inverse path that jumped across a silhouette can land on an
+        // unrelated object. Accept it only if it projects back onto this pixel.
         if (length(float2(p) + went - here) <= NEAR && depth > nearest)
         {
             nearest = depth;
             shows = uint2(p);
             found = true;
-        }
-        if (depth < farthest)
-        {
-            farthest = depth;
-            behind = uint2(p);
         }
     }
 };
@@ -67,15 +61,22 @@ void main(uint3 id : SV_DispatchThreadID)
     float shift = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
     float2 here = float2(pixel);
     float3 sum = 0;
+    float accepted = 0;
     for (uint i = 0; i < count; i++)
     {
         float share = (i + shift) / count;
-        Then then = { -1, pixel, false, 1e30, pixel };
+        Then then = { -1, pixel, false };
         // What is here now, where it was then; and what went furthest around here
         then.look(here, here - backOn(own, share), share);
         then.look(here, here - backOn(around, share), share);
-        // Where nothing that is seen now was here then, what was is hidden now: what is behind next to it
-        sum += pictureAt(then.found ? then.shows : then.behind);
+        if (then.found)
+        {
+            sum += pictureAt(then.shows);
+            accepted += 1;
+        }
     }
+    // A hole has no reliable background sample. Use the actual centre
+    // colour in proportion to missing coverage, never a distant failed tap.
+    sum += (float(count) - accepted) * pictureAt(pixel);
     frame->blurred[pixel.y * frame->shown.x + pixel.x] = float4(sum / count, 1);
 }

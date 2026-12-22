@@ -318,8 +318,11 @@ Place look(uint2 at)
     }
     float polished = job.polished;
     if (job.powers >= 0)
-        polished = min(pow(2 / (lerp(job.least, job.most, read(job.powers, at).r) + 2), 0.25), job.rough);
-    float rough = lerp(job.rough, polished, polish), metal = job.metal, lift = 1;
+        polished = min(pow(2 / (4 * lerp(job.least, job.most, read(job.powers, at).r) + 2), 0.25), polished);
+    // A specular map controls reflected energy. Mixing perceptual roughness
+    // directly makes even moderately masked highlights almost disappear.
+    float coat = polished < job.rough ? sqrt(polish) : polish;
+    float rough = lerp(job.rough, polished, coat), metal = job.metal, lift = 1;
     if (job.learned_ != 0)
     {
         float4 first, second;
@@ -343,6 +346,14 @@ Place look(uint2 at)
         rough = max(rough, lerp(rough, CEILING, ceiling));
         lift = exp(verdict->light - second.y) * verdict->brighter;
         gaps = gapsAt(at) * (1 - saturate(metal));
+    }
+    // An explicit specular mask describes coverage. Keep the dielectric
+    // base on the uncoated part. The stored occlusion is squared by glossAt.
+    if (job.mask >= 0 && job.says != SAYS_THROUGH && job.polished < job.rough)
+    {
+        float open = sqrt(lerp(0.35, 1.0, polish));
+        gaps.x = 1 - (1 - gaps.x) * open;
+        gaps.y *= 1 - polish;
     }
     rough *= rough;
     // Leaves and twigs that are cut out of something flat are round, or curl: they lean every way, and never shine as one

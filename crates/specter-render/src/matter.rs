@@ -156,6 +156,7 @@ pub struct Made {
 
 /// What was made, where the CPU can read it.
 pub struct Kept {
+    acoustic: Option<(Arc<[std::sync::atomic::AtomicU8]>, Vec<(u32, usize)>)>,
     /// What its file begins with.
     head: &'static [u8; 8],
     /// How large the pictures are, and how large that of the grain is; then how large the texture was that was drawn finer,
@@ -216,7 +217,7 @@ pub fn finest(
         // SAFETY: both are as large as that, and held until the commands have run.
         unsafe { work.gpu.device.cmd_copy_buffer(work.commands, thought.raw, to.raw, &copy) };
         let sizes = [fine.size, [how(&fine, thought.linear), 0], [0; 2], [0; 2]];
-        Kept { head: FINEST, sizes, blocks: to }
+        Kept { acoustic: None, head: FINEST, sizes, blocks: to }
     });
     Ok(((made, fine), kept))
 }
@@ -242,12 +243,40 @@ pub fn restore_finest(work: &mut Work, kept: &[u8]) -> Result<(Image, Fine)> {
     Ok((made, fine))
 }
 
+/// The first byte of each four-byte grain cell holds the network's class / 15.
+/// Sample the existing readback, including cache hits. Never wait for a GPU query.
+pub(crate) fn classify(bytes: &[u8], kinds: &[std::sync::atomic::AtomicU8], places: &[(u32,usize)]) {
+    if !bytes.starts_with(HEAD) || bytes.len() < HEADED { return }
+    let side = |i| u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+    let size = [side(8),side(12)];
+    let cells = [side(16),side(20)];
+    if size.into_iter().chain(cells).any(|x| x == 0 || x > MOST) { return }
+    let (levels,_,blocks) = levels(size);
+    let at = HEADED + (2 * blocks * BLOCK + whole(high_levels(&levels)) + WHOLE) as usize;
+    let n = (cells[0] * cells[1]) as usize;
+    let Some(data) = bytes.get(at..at+n*4) else {return};
+    let mut votes = [0u32;16];
+    for cell in data.chunks_exact(4).step_by((n/512).max(1)) {
+        votes[(cell[0] / 17) as usize] += 1;
+    }
+    let best = votes.iter().enumerate().max_by_key(|(_,v)| *v).unwrap().0;
+    for &(mat, layer) in places {
+        if layer==0 && let Some(v)=kinds.get(mat as usize) {
+            v.store(best as u8, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl Kept {
     /// As `restore` takes it.
     pub fn bytes(&mut self) -> Option<Vec<u8>> {
         let sizes = self.sizes.map(|size| size.map(u32::to_le_bytes));
         let blocks = self.blocks.bytes()?;
-        Some([self.head, sizes.as_flattened().as_flattened(), blocks].concat())
+        let bytes = [self.head, sizes.as_flattened().as_flattened(), blocks].concat();
+        if let Some((table, places)) = self.acoustic.take() {
+            classify(&bytes, &table, &places);
+        }
+        Some(bytes)
     }
 
     pub fn buffer(self) -> Buffer {
@@ -546,7 +575,7 @@ impl Matter {
                 let (size, how) = fine
                     .as_ref()
                     .map_or(([0; 2], 0), |(_, fine, _)| (fine.size, how(fine, linear)));
-                Some(Kept { head: HEAD, sizes: [from.size, small, size, [how, 0]], blocks: to })
+                Some(Kept { acoustic: None, head: HEAD, sizes: [from.size, small, size, [how, 0]], blocks: to })
             }
             _ => None,
         };
@@ -1091,6 +1120,7 @@ impl Cache {
         slot: u32,
         mut still: Option<&mut Still>,
         (most, spare, finest): (u64, u64, bool),
+        paced: bool,
     ) -> Result<u64> {
         let (mut jobs, mut places) = (0, 0);
         let open = still.as_ref().map_or(0, |still| still.open());
@@ -1124,7 +1154,9 @@ impl Cache {
             self.known.insert(*from, known);
         }
         if let Some(shelf) = &store.shelf {
-            self.recall(work, store, shelf, slot, &wishes)?;
+            // Do not upload a burst of four large cached textures after turning
+            // a corner. The others stay queued with their existing full data.
+            self.recall(work, store, shelf, slot, &wishes, if paced { 1 } else { BROUGHT })?;
         }
         if let Some(net) = &store.net {
             // (while DAT draws one finer still, what is new gets three quarters: there is always something new to think
@@ -1170,6 +1202,8 @@ impl Cache {
                  {drawn} drawn finer still, {kept} of those from the shelf"
             );
         }
+        // begin() clears this list. Keep the allocation across draws.
+        self.wishes = wishes;
         Ok(self.spent)
     }
 
@@ -1194,6 +1228,7 @@ impl Cache {
         shelf: &Shelf,
         slot: u32,
         wishes: &[Wish],
+        bring_limit: usize,
     ) -> Result<()> {
         let frame = self.frame;
         let done = |made: u32| frame.wrapping_sub(made) >= SLOTS as u32;
@@ -1216,7 +1251,7 @@ impl Cache {
         }
         let (mut brought, mut left) = (0, self.left());
         while let Some(at) = self.coming.iter().position(|(.., coming)| coming.came())
-            && brought < BROUGHT
+            && brought < bring_limit
         {
             brought += 1;
             let (from, name, coming) = self.coming.swap_remove(at);
@@ -1409,6 +1444,10 @@ impl Cache {
                 Ok(((maps, images), kept)) => {
                     self.counts[0] += 1;
                     self.counts[1] += u32::from(maps.drawn_finer());
+                    let mut kept = kept;
+                    if let (Some(k),Some(s)) = (&mut kept, still.as_ref()) {
+                        k.acoustic = Some((s.acoustic_kinds.clone(), want.places.clone()));
+                    }
                     keep(&mut self.keeping, self.frame, want.name, kept, work.held);
                     if let Some(still) = still {
                         still.later(want, maps);

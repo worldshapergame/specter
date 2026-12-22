@@ -51,7 +51,8 @@ void main(uint3 id : SV_DispatchThreadID)
     Lit lit = litAt(seen);
     // (and what primary says over its colour: the water it lies in, or that it is water's own surface)
     lit.medium = seen.color.x;
-    lit.depths = seen.color.y != 0;
+    lit.depths = (seen.color.y & 1) != 0;
+    bool glass = (seen.color.y & 2) != 0;
     uint dents = number + frame->size.x * frame->size.y;
     if ((seen.layer & SEEN_DENTED) != 0)
         lit.dent = Dent.unpack(frame->dents[dents]);
@@ -94,11 +95,44 @@ void main(uint3 id : SV_DispatchThreadID)
         if (any(later.color != 0) || gloss.reflects > 0)
             frame->later[frame->size.x * frame->size.y + Count.add(frame->counts + 3)] = later;
     }
-    lighten(pixel, exposed(found + way.found));
+    float3 glint = exposed(found + way.found);
+    if ((frame->flags & 512) != 0)
+    {
+        uint count = frame->size.x * frame->size.y;
+        float* pending = frame->depths + 5 * (count + number);
+        // Match the visible boundary, not the stochastic hit behind it.
+        ((uint*)frame->depths)[20 * count + (frame->number & 1) * count + number] =
+            glass ? packDirection(normalGuide[pixel].xyz) : seen.normal;
+        pending[0] = glint.x;
+        pending[1] = glint.y;
+        pending[2] = glint.z;
+        pending[3] = glass ? -1 / max(depthGuide[pixel], 1e-8)
+            : distance(frame->eye.position, lit.place) * (lit.depths ? -1 : 1);
+        // A reflected object can leave the pane without the pane moving.
+        // Match the virtual hit as well as the front boundary in the resolve.
+        if (pending[3] < 0)
+        {
+            float* record = frame->depths + 23 * count + 4 * ((frame->number & 1) * count + number);
+            record[3] = way.met ? distance(way.places.now, lit.place) : 0;
+        }
+        // Negative ranges mark glass and water. Include rays that missed.
+        ((uint*)pending)[4] = 0x80000000u | (frame->number << 5);
+    }
+    else
+        lighten(pixel, glint);
 
     // Where what is mirrored seems to be, behind the surface, and was a frame ago
     if ((seen.layer & SEEN_TURNED) != 0)
         return;
+    // A window can transmit empty sky. Its reflection still needs a
+    // specular albedo and surface normal for the reconstruction pass.
+    if (lit.depths && depthGuide[pixel] == 0)
+    {
+        float amount = givenBack(Gloss.unpack(seen.gloss), saturate(dot(lit.normal, view)));
+        specularGuide[pixel] = saturate(wide(unpackBands(seen.clear).color()) * amount);
+        depthGuide[pixel] = 1 / max(lensDepth(frame->eye, lit.place - frame->eye.position), 1);
+        normalGuide[pixel] = float4(lit.normal, Gloss.unpack(seen.gloss).rough);
+    }
     float2 size = float2(frame->size);
     if (way.met)
     {

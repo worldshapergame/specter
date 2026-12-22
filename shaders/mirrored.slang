@@ -28,5 +28,18 @@ void main(uint3 id : SV_DispatchThreadID)
     float away = distance(lit.place, frame->seen[number].place);
     Given given = giving(lit, unpackDirection(later.view), Gloss.unpack(later.gloss), unpackBands(later.color),
         unpackBands(later.clear), away, true, false, 0, random);
-    lighten(pixel, exposed(given.all));
+    float3 reflection = exposed(given.all);
+    if ((frame->flags & 512) != 0)
+    {
+        // A pending sample already contains the direct glint. Combine
+        // in full precision and bound the whole result before reconstruction.
+        float* pending = frame->depths + 5 * (pixels + number);
+        float3 glint = float3(pending[0], pending[1], pending[2]);
+        float3 combined = heldOf(glint + reflection);
+        pending[0] = combined.x;
+        pending[1] = combined.y;
+        pending[2] = combined.z;
+    }
+    else
+        lighten(pixel, reflection);
 }

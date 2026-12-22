@@ -50,7 +50,12 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             uint most = max(a.x, a.y), least = min(a.x, a.y);
             if (most > 0)
-                k = o->inner[most * (most + 1) / 2 + least].rgb;
+            {
+                float4 core = o->inner[most * (most + 1) / 2 + least];
+                float angle = r * o->cellAngle;
+                core.a = spreadTable(angle).a;
+                k = shaped(core, angle, atan2(float(off.y), float(off.x)), o->cellAngle);
+            }
         }
         else if (r < NEAR_REACH)
             k = inSquare(float2(off), 1, r < 16 ? 4 : 2, false);

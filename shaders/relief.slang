@@ -163,22 +163,23 @@ struct Depth
 
     // Where a way that begins at the top and goes as `far` in the texture until it is at the bottom meets the surface:
     // after which part of it. No more than `most` places are looked at.
-    float meets(float2 uv, float2 far, float level, float places, uint most)
+    float meets(float2 uv, float2 far, float level, float places, uint most, float firstStep, float lastStep)
     {
-        uint steps = uint(clamp(ceil(places) + 1, 2, most));
-        float before = 0, less = highAt(uv, level) - 1;
+        uint steps = uint(clamp(ceil(places * (lastStep - firstStep)) + 1, 2, most));
+        float before = firstStep, less = highAt(uv + far * firstStep, level) - (1 - firstStep);
         if (less >= 0)
-            return 0;
+            return firstStep;
         float part = 1, past = 0;
         for (uint i = 1; i <= steps; i++)
         {
-            part = float(i) / steps;
+            part = lerp(firstStep, lastStep, float(i) / steps);
             past = highAt(uv + far * part, level) - (1 - part);
             if (past >= 0)
                 break;
             before = part;
             less = past;
         }
+        if (past < 0) return 1;
         // Between the last place over it and the first one under it, as if it was even there, and once more
         for (uint i = 0; i < 2; i++)
         {

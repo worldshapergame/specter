@@ -26,6 +26,14 @@ import optics;
 import rays;
 import caustic_cells;
 
+// Specialize the transport loop at compile time. Only shadow visibility can need
+// geometry in the screen kernel. Transport still follows the visible layers.
+#ifdef CAMERA_CAUSTICS
+static const bool CAMERA_PATH = true;
+#else
+static const bool CAMERA_PATH = false;
+#endif
+
 // Paths begin so many metres towards the sun from the plane through the eye: beyond all that a scene has. (So far off,
 // where a path gets to by its distance is some hundredths of a unit out: where it first meets something is found from
 // the corners of what it met, `metAt`.)
@@ -64,6 +72,7 @@ struct Path
                    // of what came through where it was first turned (Schjøth's photon differentials, of the light's
                    // source): so that what a lens gathers sharp, behind another one, stays sharp
     float3 bu, bv; // and how their ways go apart from its own
+    uint seedPixel; // Screen-space source surface, plus one, until the first hit.
     uint slot;     // the tile it was sent from
     uint square;   // and the square of it
     bool marked;   // that square is said to have something under it that turns the sun's light
@@ -237,15 +246,17 @@ void lay(float3 at, float3 flat, Path path, inout Random random)
     else if (rest < CELL_BOTH && size > 0)
         seen = layAt(at, flat, path.along, path.flux, path.du, path.dv, path.su, path.sv, path.spread, size - 1,
             path.moving, dense, origin, random) || seen;
-    // (a square of a lamp's ways whose light lands anywhere on a patch the eye looked at of late is sent many paths:
-    // all its footprint counts, not only where its middle lands, or the edges of what is seen would get few)
-    if (origin == FROM_LAMPS && seen)
+    // A stationary optical path is worth retaining even before its receiver
+    // enters the view. Moving paths keep the footprint test for fast expiry.
+    if (!CAMERA_PATH && origin == FROM_LAMPS && (seen || (path.turned && !path.moving)))
         causticsMark(path.slot, path.square);
     // (counted for tests, a wave at a time)
     uint laid = WaveActiveCountBits(true);
     if (WaveIsFirstLane())
         InterlockedAdd(frame->caustics.work->laid, laid);
     uint slot, square;
+    // Both kernels must mark receivers. causticAt checks lit and
+    // landedOfLate even when the camera supplied the launch points.
     if (origin == FROM_SUN && squareOf(at, slot, square))
     {
         if (frame->caustics.tiles[slot].lit != frame->number)
@@ -254,7 +265,9 @@ void lay(float3 at, float3 flat, Path path, inout Random random)
     }
     // (nothing asks for the light a face bent where it falls, unless its way to the sun goes through that face: what a
     // prism or a lens throws aside, as what a mirror does)
-    if (path.mirrored || (origin == FROM_SUN && path.turned && seen))
+    // Keep a sun tile active on an actual landing, even when nobody has
+    // requested the receiver yet. Lamp tiles have a different address space.
+    if (!CAMERA_PATH && origin == FROM_SUN && path.turned)
         causticsMirror(path.slot);
 }
 
@@ -337,13 +350,26 @@ bool follow(inout Path path, bool forks, inout Random random, out Path other)
             path.flux = path.flux * (1 / keeps);
         }
         StopsByChance passing = { random };
-        Hit hit = trace(path.from, path.along, 0, LAYER_WORLD | LAYER_OWN, 0, passing);
+        Hit hit;
+        if (CAMERA_PATH && path.seedPixel != 0)
+        {
+            uint index = path.seedPixel - 1;
+            uint* record = visibleAt(index >> 1, index & 1);
+            hit = visibleSurface(record, path.from, 0, (index & 1) != 0);
+            path.seedPixel = 0;
+        }
+        else if (CAMERA_PATH)
+            hit = screenHit(path.from, path.along, 0, 1e7, 10);
+        else
+            hit = trace(path.from, path.along, 0, LAYER_WORLD | LAYER_OWN, 0, passing);
         random = passing.random;
         if (!hit.any)
             return forked;
         Surface s = hit.surface;
         Material m = frame->materials[s.material];
-        float3 at = metAt(path, hit, event == 0 && !path.turned);
+        // Camera seeds already start at the measured intersection. Only
+        // distant world launches need to recover it from the vertices.
+        float3 at = metAt(path, hit, !CAMERA_PATH && event == 0 && !path.turned);
         if (!path.turned)
             path.went += hit.distance;
         float facing = min(dot(path.along, s.flat), -1e-3);
@@ -429,7 +455,7 @@ bool follow(inout Path path, bool forks, inout Random random, out Path other)
         }
         // (a lamp's ways are all round it, most of them to where no one looks: those of its squares are marked where
         // their light lands where the eye looks, in `lay`)
-        if (!path.marked && path.origin != FROM_LAMPS && (!polish || gloss.rough < SHARP_POLISH))
+        if (!CAMERA_PATH && !path.marked && path.origin != FROM_LAMPS && (!polish || gloss.rough < SHARP_POLISH))
         {
             path.marked = true;
             causticsMark(path.slot, path.square);
@@ -595,6 +621,7 @@ Path begin(uint slot, uint square, float2 on, float step, float3x3 axes)
     path.sv = 0;
     path.bu = 0;
     path.bv = 0;
+    path.seedPixel = 0;
     path.slot = slot;
     path.square = square;
     path.marked = false;
@@ -741,41 +768,37 @@ void cast(uint entry, uint k, uint across, float2 shift, float2 eye, float3x3 ax
 {
     uint slot = entry / SQUARES, square = entry % SQUARES;
     uint seed = frame->caustics.truth != 0 ? frame->summed : frame->number;
+    // Keep a single transport loop for lamp and solar paths. Duplicating
+    // follow() after inlining puts the same large ray query in four branches.
+    Path path;
+    Random random;
     if (slot >= TILE_SLOTS)
     {
-        Random random = Random(uint2(k, Random.mix(entry)), seed, 23);
-        Path path;
+        random = Random(uint2(k, Random.mix(entry)), seed, 23);
         if (!beginLamp(slot, square, k, across, shift, path))
             return;
-        path.explores = explores;
         // (one of those sent in turn stands for the frames its square is not sent one in)
         if (explores && lampExploresInTurn(frame->caustics.sources[(slot - TILE_SLOTS) / LAMP_TILES]))
         {
             path.flux = path.flux * float(LAMP_EXPLORE_EVERY);
             path.began *= LAMP_EXPLORE_EVERY;
         }
-        [loop]
-        for (uint round = 0; round <= FORKS; round++)
-        {
-            Path other;
-            if (!follow(path, round < FORKS, random, other))
-                return;
-            path = other;
-        }
-        return;
     }
-    int2 tile = frame->caustics.tiles[slot].at;
-    uint level = slot / (TILES_ACROSS * TILES_ACROSS);
-    // (the slow way sends the same paths again after each new beginning)
-    Random random = Random(uint2(k, Random.mix(uint(tile.x) + Random.mix(uint(tile.y) + entry))), seed, 21);
-    float width;
-    float2 corner = squareAt(tile, level, square, width);
-    float step = width / across;
-    float2 on = corner + (float2(k % across, k / across) + shift) * step;
-    if (tileLevel(on, eye) != level)
-        return;
-    Path path = begin(slot, square, on, step, axes);
-    path.off = 0.5 - shift;
+    else
+    {
+        int2 tile = frame->caustics.tiles[slot].at;
+        uint level = slot / (TILES_ACROSS * TILES_ACROSS);
+        // (the slow way sends the same paths again after each new beginning)
+        random = Random(uint2(k, Random.mix(uint(tile.x) + Random.mix(uint(tile.y) + entry))), seed, 21);
+        float width;
+        float2 corner = squareAt(tile, level, square, width);
+        float step = width / across;
+        float2 on = corner + (float2(k % across, k / across) + shift) * step;
+        if (tileLevel(on, eye) != level)
+            return;
+        path = begin(slot, square, on, step, axes);
+        path.off = 0.5 - shift;
+    }
     path.explores = explores;
     [loop]
     for (uint round = 0; round <= FORKS; round++)
@@ -861,6 +884,112 @@ void look(uint slot, uint k, float2 eye, float3x3 axes)
     }
 }
 
+// Sample the image of the optical surfaces, instead of the full emission
+// spheres of the lamps and an unbounded solar plane. Convert the camera
+// footprint to area on the surface and project it onto the incident beam.
+// The same follow(), dispersion, differentials, forks and landing cache
+// then trace the selected wavelength through the visible depth layers.
+void castVisible(uint number)
+{
+    uint* record = visibleAt(number, 0);
+    float depth = asfloat(record[0]);
+    Material m = frame->materials[materialOf(record[3], record[4])];
+    uint2 pixel = uint2(number % frame->size.x, number / frame->size.x);
+    Random random = Random(pixel, frame->number, 23);
+    // Spend a small user budget on the optical candidates, not on all
+    // output pixels. The projected area below corrects for selection.
+    float chance = min(1.0, float(frame->caustics.paths) / frame->caustics.work->squares);
+    if (random.next() >= chance)
+        return;
+    // Either face can receive light. A light behind the glass illuminates
+    // the back boundary first, including when we see the bottom of a lens.
+    uint entry = 0;
+    if ((m.flags & MATERIAL_MEDIUM) != 0 && depth < 0)
+    {
+        uint* rear = visibleAt(number, 1);
+        if (asfloat(rear[0]) < 0 && rear[3] == record[3] && rear[4] == record[4]
+            && turnedCopy(rear[5]) != turnedCopy(record[5]))
+        {
+            chance *= 0.5;
+            if (random.next() < 0.5)
+            {
+                entry = 1;
+                record = rear;
+                depth = asfloat(record[0]);
+            }
+        }
+    }
+    float2 step = 2.0 / float2(frame->size);
+    float2 uv = (pixel + 0.5 + frame->jitter) * step - 1;
+    float3 ray = normalize(cameraRay(frame->eye, uv));
+    float3 point = frame->state->eyeFrom + abs(depth) * ray;
+    float3 normal = unpackDirection(record[1]) * (entry == 0 ? 1 : -1);
+    float3 dx = normalize(cameraRay(frame->eye, uv + float2(step.x, 0))) - ray;
+    float3 dy = normalize(cameraRay(frame->eye, uv + float2(0, step.y))) - ray;
+    float area = length(cross(dx, dy)) * depth * depth / (max(0.035, abs(dot(ray, normal))) * chance);
+    Path path = {};
+    path.sun = frame->sunTowards;
+    path.flux = frame->sun * max(0.0, dot(path.sun, normal));
+    path.wide = frame->sunRadius;
+    path.origin = FROM_SUN;
+    float total = path.flux.brightness();
+    // One light per footprint, chosen in proportion to incident light.
+    [loop]
+    for (uint i = 0; i < LAMP_SOURCES; ++i)
+    {
+        CausticLamp source = frame->caustics.sources[i];
+        if (source.lamp == 0 || source.since < TRUSTED_AFTER)
+            continue;
+        Lamp lamp = frame->lamps[source.lamp - 1];
+        float3 towards = lamp.place - point;
+        // Reject light behind a face before evaluating any spectral bands.
+        if (dot(towards, normal) <= 0)
+            continue;
+        float d = max(length(towards), 1e-4);
+        towards /= d;
+        float facing = dot(towards, normal);
+        if (d <= lamp.holder || (lamp.power > 0 && lamp.throws == 0 && -dot(towards, lamp.along) <= lamp.outer))
+            continue;
+        Bands flux = lamp.strength * lampSends(lamp, -towards) * (facing / (d * d));
+        float w = flux.brightness();
+        total += w;
+        if (w > 0 && random.next() * total < w)
+        {
+            path.origin = FROM_LAMPS;
+            path.sun = towards;
+            path.flux = flux;
+            path.radius = lamp.radius;
+            path.bulb = lamp.place;
+            path.holder = lamp.holder;
+            path.went = d;
+            path.wide = lamp.radius / d;
+        }
+    }
+    if (total <= 0)
+        return;
+    path.flux = path.flux * (area * total / max(path.flux.brightness(), 1e-25));
+    path.began = path.flux.most();
+    path.along = -path.sun;
+    path.from = point;
+    float3x3 axes = around(path.along);
+    float projected = sqrt(area * max(dot(normal, path.sun), 0));
+    path.du = axes[0] * projected;
+    path.dv = axes[1] * projected;
+    path.marked = true;
+    path.lays = true;
+    path.parting = Parting.all(path.along);
+    path.seedPixel = 2 * number + entry + 1;
+    [loop]
+    for (uint round = 0; round <= FORKS; ++round)
+    {
+        Path other;
+        if (!follow(path, round < FORKS, random, other))
+            break;
+        path = other;
+    }
+}
+
+#ifndef CAMERA_CAUSTICS
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -884,10 +1013,13 @@ void main(uint3 id : SV_DispatchThreadID)
     uint last = ALL_TILE_SLOTS * SQUARES - 1;
     for (uint g = id.x; g < paths + explored + looks; g += threads)
     {
-        if (g < paths)
-            cast(frame->caustics.squares[g / each], g % each, across, shift, eye, axes, false);
-        else if (g < paths + explored)
-            cast(frame->caustics.squares[last - (g - paths)], 0, 1, other, eye, axes, true);
+        if (g < paths + explored)
+        {
+            bool explore = g >= paths;
+            uint index = explore ? last - (g - paths) : g / each;
+            cast(frame->caustics.squares[index], explore ? 0 : g % each, explore ? 1 : across,
+                explore ? other : shift, eye, axes, explore);
+        }
         else
         {
             uint k = g - paths - explored;
@@ -897,3 +1029,4 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 }
+#endif

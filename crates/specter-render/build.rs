@@ -34,7 +34,10 @@ fn main() {
     ];
     for (folder, name) in learned {
         let learned = shaders.join("../data").join(folder).join(name);
-        println!("cargo:rerun-if-changed={}", learned.display());
+        // An absent optional model would invalidate the entire shader build
+        // every time. Watch its directory for the file to appear instead.
+        let watch = learned.ancestors().find(|p| p.exists()).unwrap_or(&learned);
+        println!("cargo:rerun-if-changed={}", watch.display());
         let learned = std::fs::read(learned).unwrap_or_default();
         std::fs::write(out.join(name), learned).expect("a place for what is learned");
     }

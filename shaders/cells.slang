@@ -353,6 +353,21 @@ float glances(Gist gist, float part, Bands clear, Bands known)
     return clear.brightness() * part > 0 ? max(much / max(much + known.brightness(), 1e-20), SELDOM * part) : 0;
 }
 
+// A cosine-weighted sky visibility sample. Shadowed areas keep their
+// skylight in direct mode, without evaluating another surface's radiance.
+Bands visibleSky(Lit lit, Bands matt, inout Random random)
+{
+    float3 along = leaving(lit.normal, random.both());
+    if (dot(along, lit.flat) <= 0 || matt.most() <= 0)
+        return Bands(0);
+    Wet wet;
+    float open = lit.far ? passage(lit.start(), along, 1e7, LAYER_FAR, wet)
+        : passageOfSky(lit.start(), along, lit.layers(), wet);
+    if (open <= 0)
+        return Bands(0);
+    return skyBands(along) * wet.kept(1e7) * matt * (PI * open * lit.dent.lets(along, lit.flat));
+}
+
 // What goes on from a place.
 struct Given
 {
@@ -417,6 +432,11 @@ Given giving(Lit lit, float3 view, Gloss gloss, Bands even, Bands clear, float d
         given.all = given.all + lamps;
         if (moves)
             given.moving = given.moving + lamps;
+        if ((frame->flags & FRAME_DIRECT_ONLY) != 0)
+        {
+            given.all = given.all + visibleSky(lit, matt, random);
+            return given;
+        }
         // On to where the rest comes from: as from a mirror, or from anywhere
         if (counted)
             often = looks;

@@ -90,13 +90,14 @@ float3 unlook(Viewing viewing, Looks looks)
     return unanswer(viewing.lit, sent);
 }
 
-// Lightness above what a screen holds comes ever nearer to its white.
+// A finite shoulder with a continuous slope at the knee and at display white.
 float rolled(float lightness, float knee)
 {
     if (lightness <= knee)
         return lightness;
     float room = 100 - knee;
-    return knee + room * (1 - exp(-(lightness - knee) / room));
+    float t = saturate((lightness - knee) / (2.5 * room));
+    return knee + room * t * (2.5 + t * (0.5 * t - 2));
 }
 
 // A colour brighter in one of the three than the screen can show loses as much of how intense it is as it has to, as light
@@ -121,11 +122,29 @@ float3 appearance(float3 c, uint2 pixel)
     // From light where the screen's white is 1 to light where the white the eye is used to is
     c = rods(c / seeing.shown);
     Looks looks = look(seeing.scene, times(seeing.toCones, c));
+    // CAM16 s = 100 sqrt(M/Q). Scale M at fixed brightness and hue.
+    looks.colourful *= frame->saturation * frame->saturation;
+    // A small chroma lift in the gamut-mapped path before the display
+    // shoulder. Leave neutral tones, saturated colours and white alone.
+    if ((frame->flags & FRAME_NO_TABLES) == 0)
+    {
+        float mid = smoothstep(5, 35, looks.lightness) * (1 - smoothstep(70, 100, looks.lightness));
+        float chroma = smoothstep(1, 8, looks.colourful) * (1 - smoothstep(28, 62, looks.colourful));
+        looks.colourful *= 1 + 0.12 * mid * chroma;
+    }
     float lightness = looks.lightness;
     looks.lightness = rolled(lightness, seeing.knee);
     // (as saturated as it was: what the screen cannot show of how bright it is, it does not make up for by colour)
     if (looks.lightness < lightness)
         looks.colourful *= sqrt(looks.lightness / lightness);
     c = times(seeing.fromCones, unlook(seeing.screen, looks)) * seeing.shown;
-    return fitted(c);
+    // Keep dark adaptation below diffuse white. Above it, release the
+    // brightness limit smoothly so a bright light can use every screen code.
+    // Give bright diffuse neutrals access to paper white without
+    // lifting blacks or bleaching coloured light below the shoulder.
+    float neutral = smoothstep(0.5, 1.0, seeing.shown) * (1 - smoothstep(3, 21, looks.colourful));
+    float shoulder = 100 - seeing.knee;
+    float peak = smoothstep(100 - 0.32 * neutral * shoulder,
+        100 + (1.5 - 0.85 * neutral) * shoulder, lightness);
+    return lerp(fitted(c), float3(1), peak);
 }
