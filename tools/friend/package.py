@@ -34,11 +34,12 @@ def main():
     ap.add_argument("build", nargs="?", default=str(ROOT / "runs/play/landed"))
     ap.add_argument("--out", default=str(ROOT / "runs/friend/specter-gmod.zip"))
     ap.add_argument("--anorix", default=os.environ.get("SPECTER_ANORIX_DIR") or str(ROOT / "runs/anorix"))
+    ap.add_argument("--map", type=pathlib.Path, default=MAP, help="Showcase BSP prepared for distribution")
     args = ap.parse_args()
     build, out = pathlib.Path(args.build), pathlib.Path(args.out)
     files = {f"bin/win64/{name}": build / name for name in ("d3d9.dll", "specter_dxvk.dll")}
     files["bin/win64/specter_net.bin"] = NET
-    files["garrysmod/maps/specter_showcase.bsp"] = MAP
+    files["garrysmod/maps/specter_showcase.bsp"] = args.map
     if (ROOT / "crates/gmod-audio/Cargo.toml").is_file():
         # The same v2 adapter is loaded into the client and the local listen server.
         audio = build / "gmcl_specter_audio_win64.dll"
@@ -46,6 +47,14 @@ def main():
             files[f"garrysmod/lua/bin/{side}_specter_audio_win64.dll"] = audio
         files["garrysmod/lua/autorun/client/specter_audio.lua"] = ROOT / "tools/gmod/audio.lua"
         files["garrysmod/lua/autorun/server/specter_audio.lua"] = ROOT / "tools/gmod/audio_server.lua"
+    files["bin/win64/specter_release.txt"] = ROOT / "VERSION"
+    for name in ("LICENSE", "THIRD-PARTY.md"):
+        files["bin/win64/specter_" + name] = ROOT / name
+    files["bin/win64/specter_gui_OFL.txt"] = ROOT / "crates/specter-ui/fonts/OFL.txt"
+    if (ROOT / "tools/maps/assets/README.md").is_file():
+        files["bin/win64/specter_assets.md"] = ROOT / "tools/maps/assets/README.md"
+    if (ROOT / "crates/specter-render/assets/README.md").is_file():
+        files["bin/win64/specter_moon.md"] = ROOT / "crates/specter-render/assets/README.md"
     files["bin/win64/specter_update.ps1"] = FRIEND / "get_specter.ps1"
     files["bin/win64/specter_update.sh"] = FRIEND / "get_specter.sh"
     # Anorix: what Specter loads when it runs, from bin/win64/anorix beside it. (A package without it leaves the one a
