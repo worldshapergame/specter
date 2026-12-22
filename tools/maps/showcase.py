@@ -1,11 +1,13 @@
 """Makes specter_showcase, a small Garry's Mod map that shows what Specter does with light, glass, water and sound.
 
 It writes the map's source (a VMF) and its few own textures, then compiles it with the game's own tools and packs the
-textures into the map, so the one .bsp is all that is needed.
+textures and static exhibit labels into the map. The sign builder needs fontTools, Shapely 2.1 or later and Inter Bold.
+The map includes scanned finishes and a recorded radio loop from tools/maps/assets.
+The gallery uses mounted GMod props and a small script installed alongside the BSP.
 
     python tools/maps/showcase.py                 # writes runs/maps/showcase/specter_showcase.vmf and the textures
     python tools/maps/showcase.py --compile       # also compiles runs/maps/showcase/specter_showcase.bsp
-    python tools/maps/showcase.py --compile --install DIR   # and copies it into DIR/garrysmod/maps
+    python tools/maps/showcase.py --reuse-materials --compile --install DIR   # reuse finishes and install map + gallery
 
 What stands where (the sun is up 45 degrees in the south-south-west, its light going north-north-east):
 - North, the glass garden on light stone before a white wall: a thick glass slab and a glass cube, each before a checker
@@ -16,6 +18,11 @@ What stands where (the sun is up 45 degrees in the south-south-west, its light g
   (dive in to see the water from below). Steps lead in at the south-east corner.
 - West, a room with a red and a green wall and two white blocks, open to the sun: light that bounces takes colour.
 - South, behind the start, a long concrete hall with slots of sky in its roof: walk in and shoot to hear its echo.
+- Past that hall, a brick walk between speaker arches leads to the sound gallery. Turn west for the rooms and
+  comparison walls, south for the travelling speaker, east for the submerged speaker.
+- Continue south under the rail for Echo Yard. Switch between the two facing curves, then try the timber
+  screens, split stone and barrel vault at the ends of the crosswalk.
+- For Slipstream Rail, go directly behind the moving speaker to the listening cross at (0, -3090).
 - North of the garden, Newton's dark room: a beam of sun through a hole in the roof, parted by a prism into a band.
 - Before the garden, a bench of Specter glass (tools/gmod/specter_glass): prisms of glass that bend ever more, balls, a
   lens, cubes, to pick up and change.
@@ -28,8 +35,7 @@ What stands where (the sun is up 45 degrees in the south-south-west, its light g
 - South-east, two mirrors facing each other with a glass gem between; and a room lit through a window of coloured glass.
 - South-west, a dark room with two lamps: one over a glass ball, one shining through a prism onto the wall.
 
-Every texture is made here from noise, with the brightness real surfaces have. Nothing in it is for Specter alone:
-the stock game shows the same map.
+The original optical exhibits have their own packed finishes. The stock game shows the same map.
 """
 
 import argparse
@@ -42,11 +48,38 @@ from pathlib import Path
 
 import numpy as np
 
+if __package__:
+    from . import showcase_signs, showcase_quay, showcase_echo, showcase_flight
+else:
+    import showcase_signs, showcase_quay, showcase_echo, showcase_flight
+
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "runs/maps/showcase"
 NAME = "specter_showcase"
 GAME = ROOT / "testbed/GarrysMod"
 OWN = "specter_showcase"
+ASSETS = Path(__file__).with_name("assets")
+
+# Premade albedos. Scale is world units per texel, so adjacent pieces of
+# wall share one continuous projection, including the cutouts in the fronts.
+FINISHES = {
+    "granular_concrete": ("concrete", 0.25),      # 512 units across the plaza
+    "stone_tile_wall": ("concrete", 0.25),       # staggered 102 x 51 garden slabs
+    "concrete_wall_004": ("concrete", 0.375),
+    "concrete_wall_005": ("concrete", 0.34375),
+    "japanese_cedar_planks": ("wood", 0.25),
+    "wood_plank_wall": ("wood", 0.25),
+    "corrugated_iron_02": ("metal", 0.25),
+    "brick_pavement_04": ("concrete", 0.1875),
+    "blue_metal_plate": ("metal", 0.375),
+    "long_white_tiles": ("tile", 0.25),
+    "hinoki_planks": ("wood", None),             # model UVs only
+    "velour_velvet": ("carpet", None),
+}
+SCALES = {f"{OWN}/{name}": scale for name, (_, scale) in FINISHES.items() if scale}
+SCALES.update(showcase_quay.SCALES)
+SCALES.update({f"{OWN}/pooltile": 0.5, "metal/metal_emergencystripe01a": 0.5,
+               "metal/metalfloor001a": 0.625, "props/carpetfloor003a": 0.875})
 
 # The sun: up from the horizon and the way its light goes (degrees, the engine's yaw)
 SUN_UP = 45
@@ -194,18 +227,6 @@ def textures():
     """Name: (linear colour, alpha or None). Brightness as measured for such surfaces."""
     n = 512
     out = {}
-    fine, coarse = noise(n, 1.2, 1), noise(n, 3.0, 2)
-    tint = np.array([1.0, 0.975, 0.94])
-    out["concrete"] = (np.clip(0.36 * (1 + 0.07 * fine + 0.10 * coarse), 0, 1)[:, :, None] * tint, None)
-
-    # Light limestone slabs, 128 texels (32 units) each, with thin joints
-    y, x = np.mgrid[0:n, 0:n]
-    joint = ((x % 128) < 2) | ((y % 128) < 2)
-    slab = noise(n, 2.2, 3)
-    stone = 0.58 * (1 + 0.05 * noise(n, 1.0, 4) + 0.04 * slab)
-    stone = np.where(joint, 0.30, stone)
-    out["stone"] = (np.clip(stone, 0, 1)[:, :, None] * np.array([1.0, 0.97, 0.91]), None)
-
     plaster = 0.80 * (1 + 0.025 * noise(n, 1.5, 5) + 0.02 * noise(n, 3.0, 6))
     out["plaster"] = (np.clip(plaster, 0, 1)[:, :, None] * np.array([1.0, 0.99, 0.97]), None)
 
@@ -264,8 +285,6 @@ def materials():
         f'\t"$translucent" "1"\n\t"$envmap" "env_cubemap"\n\t"$envmaptint" "[.25 .25 .25]"\n}}\n'
     )
     out = {
-        "concrete": brush("concrete", "concrete"),
-        "stone": brush("stone", "concrete"),
         "plaster": brush("plaster", "plaster"),
         "red": brush("red", "plaster"),
         "green": brush("green", "plaster"),
@@ -349,7 +368,7 @@ class Vmf:
         self.next += 1
         return self.next
 
-    def solid(self, faces, material):
+    def solid(self, faces, material, *, projection=None):
         """A convex solid from its faces (each a list of corners); `material` is one name or a function of the face's
         outward normal."""
         corners = np.array([p for face in faces for p in face], dtype=float)
@@ -365,12 +384,15 @@ class Vmf:
             name = material(normal) if callable(material) else material
             ax = int(np.argmax(np.abs(normal)))
             u, v = {2: ("1 0 0", "0 -1 0"), 0: ("0 1 0", "0 0 -1"), 1: ("1 0 0", "0 0 -1")}[ax]
-            scale = 0.5 if name.endswith("pooltile") else 0.25
-            light = 8 if name.startswith(OWN) and not name.endswith(("concrete", "pooltile")) else 16
+            scale = SCALES.get(name, 0.25)
+            su, sv, du, dv = showcase_quay.UV.get(name, (scale, scale, 0, 0))
+            if projection and tuple(normal) in projection:
+                u, v, su, sv, du, dv = projection[tuple(normal)]
+            light = 8 if name.startswith(OWN) and name not in SCALES else 16
             point = lambda p: "(" + " ".join(f"{x:g}" for x in np.round(p, 3)) + ")"
             sides.append(
                 f'\tside\n\t{{\n\t\t"id" "{self.id()}"\n\t\t"plane" "{point(a)} {point(b)} {point(c)}"\n'
-                f'\t\t"material" "{name.upper()}"\n\t\t"uaxis" "[{u} 0] {scale}"\n\t\t"vaxis" "[{v} 0] {scale}"\n'
+                f'\t\t"material" "{name.upper()}"\n\t\t"uaxis" "[{u} {du}] {su}"\n\t\t"vaxis" "[{v} {dv}] {sv}"\n'
                 f'\t\t"rotation" "0"\n\t\t"lightmapscale" "{light}"\n\t\t"smoothing_groups" "0"\n\t}}\n'
             )
         return f'solid\n{{\n\t"id" "{self.id()}"\n' + "".join(sides) + "}\n"
@@ -499,23 +521,199 @@ def own(name):
     return f"{OWN}/{name}"
 
 
+def stage_finishes(stage):
+    """Keep the original scans independent of the optical texture generator."""
+    for name, (surface, scale) in FINISHES.items():
+        file = ASSETS / f"{name}.vtf"
+        shutil.copyfile(file, stage / file.name)
+        if scale:
+            (stage / f"{name}.vmt").write_text(
+                f'"LightmappedGeneric"\n{{\n\t"$basetexture" "{own(name)}"\n\t"$surfaceprop" "{surface}"\n}}\n')
+    for tag, name in (("wood", "hinoki_planks"), ("metal", "blue_metal_plate"), ("lining", "velour_velvet")):
+        surface = FINISHES[name][0]
+        (stage / f"sheet_{tag}.vmt").write_text(
+            f'"VertexLitGeneric"\n{{\n\t"$basetexture" "{own(name)}"\n\t"$surfaceprop" "{surface}"\n}}\n')
+
+
+def sound_gallery(m, edge, south, bottom, water):
+    """The south courtyard. Each radio has a physical switch and a named emitter."""
+    wall = own("concrete_wall_004")
+    casing = own("concrete_wall_005")
+    floor = own("granular_concrete")
+    timber = own("wood_plank_wall")
+    beam = own("blue_metal_plate")
+    steel = own("corrugated_iron_02")
+    stripe = "metal/metal_emergencystripe01a"
+    carpet = "props/carpetfloor003a"
+    tile = own("long_white_tiles")
+    pa = "props_wasteland/speakercluster01a"
+    lamp = "props_c17/light_domelight02_on"
+
+    def brush(material, *bounds):
+        m.world.append(m.solid(box(*bounds), material))
+
+    def model(path, x, y, z, angles="0 90 0", tag=None, solid=False):
+        keys = {"classname": "prop_dynamic_override", "model": f"models/{path}.mdl",
+                "origin": f"{x} {y} {z}", "angles": angles, "solid": "6" if solid else "0",
+                "fademindist": "-1", "fadescale": "1", "disableshadows": "0"}
+        if tag:
+            keys["targetname"] = "gallery_" + tag
+        m.entity(keys)
+
+    def switch(tag, x, y, post=False, label="music", *, z=56, yaw=90):
+        # Front faces normally point north. The backing plate is also usable, so
+        # aiming at the state label works as well as hitting the pushbutton.
+        dx, dy = round(math.cos(math.radians(yaw)), 6), round(math.sin(math.radians(yaw)), 6)
+        if post:
+            model("props_trainstation/trainstation_post001", x - 4.65*dx, y - 4.65*dy, 0)
+        model("hunter/plates/plate05x1", x, y, z, f"0 {yaw-90} -90", "plate_" + tag, True)
+        model("specter_showcase/signs/" + label + "_off", x, y, z, f"0 {yaw-90} 0", "state_" + tag)
+        model("maxofs2d/button_02", x + 2.4*dx, y + 2.4*dy, z, f"90 {yaw} 0", "button_" + tag, True)
+
+    def pendant(x, y, z, intensity=180):
+        model(lamp, x, y, z)
+        m.entity({"classname": "light", "origin": f"{x} {y} {z - 14}", "_light": f"255 224 185 {intensity}",
+                  "_lightHDR": "-1 -1 -1 1", "_lightscaleHDR": "1", "_quadratic_attn": "1"})
+
+    # A separate sunken listening pool at the same water level as the original.
+    deck = faced(up=floor, down="tools/toolsnodraw", other=tile)
+    brush(deck, -edge, south, bottom, 864, -edge, 0)
+    brush(deck, 1376, south, bottom, edge, -edge, 0)
+    brush(deck, 864, south, bottom, 1376, -2848, 0)
+    brush(deck, 864, -2208, bottom, 1376, -edge, 0)
+    brush(tile, 864, -2848, bottom, 1376, -2208, -152)
+    brush(water, 864, -2848, -152, 1376, -2208, -8)
+    for i in range(12):
+        brush(tile, 864, -2224 - 16 * i, -152, 1376, -2208 - 16 * i, -12 * (i + 1))
+    for x in (852, 1376):
+        brush(stripe, x, -2848, 0, x + 12, -2208, 3)
+    brush(tile, 864, -2848, 0, 1376, -2832, 12)
+    model(pa, 1120, -2830, -80, tag="speaker_pool")
+    switch("pool", 1048, -2178, post=True)
+    for x in (928, 1312):
+        model("props_c17/light_cagelight02_on", x, -2847, -54)
+        m.entity({"classname": "light", "origin": f"{x} -2825 -62", "_light": "134 209 255 125",
+                  "_lightHDR": "-1 -1 -1 1", "_lightscaleHDR": "1"})
+
+    # Follow the inlaid approach past the east mouth of the original echo hall.
+    brush(own("brick_pavement_04"), 552, -1680, 0, 728, -860, 2)
+    brush(own("brick_pavement_04"), -1384, -1824, 0, 1376, -1680, 2)
+    for tag, y in (("arch1", -1072), ("arch2", -1520)):
+        brush(beam, 552, y, 2, 560, y + 12, 144)
+        brush(beam, 720, y, 2, 728, y + 12, 144)
+        brush(beam, 552, y, 144, 728, y + 12, 156)
+        model(pa, 640, y + 6, 128, tag="speaker_" + tag)
+        switch(tag, 744, y + 14, post=True)
+
+    # Six bays of hard concrete. The slits light the floor, leaving most of
+    # the ceiling and the solid far end available for reflected paths.
+    brush(wall, -1368, -3376, 0, -1352, -1936, 224)
+    brush(wall, -1048, -3376, 0, -1032, -1936, 224)
+    brush(wall, -1352, -3376, 0, -1048, -3360, 224)
+    for i in range(6):
+        y = -1936 - 240 * i
+        brush(wall, -1368, y - 214, 224, -1032, y, 240)
+        brush(beam, -1352, y - 14, 212, -1048, y, 224)
+        pendant(-1200, y - 116, 224, 340)
+    model(pa, -1336, -2064, 84, "0 0 0", "speaker_hall")
+    switch("hall", -1292, -1914, post=True)
+    for x in (-1352, -1060):
+        brush(stripe, x, -3360, 0, x + 12, -1936, 2)
+
+    # Short listening room with soft coverings over all three walls.
+    brush(timber, -976, -2144, 0, -960, -1936, 148)
+    brush(timber, -768, -2144, 0, -752, -1936, 148)
+    brush(timber, -960, -2144, 0, -768, -2128, 148)
+    brush(carpet, -960, -2128, 0, -768, -1936, 4)
+    brush(faced(down=carpet, other=timber), -976, -2144, 148, -752, -1936, 164)
+    for x in (-958, -770):
+        model("hunter/plates/plate1x1", x, -2032, 76, "90 0 0", "lining", True)
+    model("hunter/plates/plate1x1", -864, -2126, 76, "90 90 0", "lining", True)
+    model(pa, -940, -2064, 84, "0 0 0", "speaker_booth")
+    switch("booth", -934, -1922, post=True)
+    model("props_c17/furniturearmchair001a", -782, -2116, 5, "0 90 0", solid=True)
+    pendant(-864, -2032, 148)
+
+    # Matched sealed listening cabinets. The opening is filled by a single
+    # physical sheet or a sliding door. No backing brush crosses the opening.
+    for x, tag, finish in [(-512, "metal", steel), (-208, "wood", own("japanese_cedar_planks")), (96, "door", casing)]:
+        door = tag == "door"
+        w, low, high = (23, 0, 108) if door else (48, 16, 112)
+        for a, b in [(-112, -96), (96, 112)]:
+            brush(casing, x + a, -2112, 0, x + b, -1936, 144)
+        brush(casing, x - 96, -2112, 0, x + 96, -2096, 144)
+        brush(casing, x - 112, -2112, 144, x + 112, -1936, 160)
+        for a, b in [(-96, -w), (w, 96)]:
+            brush(finish, x + a, -1952, 0, x + b, -1936, 144)
+        if low:
+            brush(finish, x - w, -1952, 0, x + w, -1936, low)
+        brush(finish, x - w, -1952, high, x + w, -1936, 144)
+        brush(beam, x - 112, -1936, 144, x + 112, -1904, 156)
+        brush(stripe, x - w, -1912, 0, x + w, -1872, 2)
+        if door:
+            model("props_c17/door01_left", x + 23, -1944, 54, tag=tag, solid=True)
+            model(pa, x, -2080, 68, tag="speaker_door")
+            pendant(x, -2024, 144, 140)
+        else:
+            # One UV square over the whole sheet. Lua fits the centred plate
+            # and its thin collision hull to the 96 x 96 aperture.
+            model("hunter/plates/plate1x1", x, -1944, 64, "90 90 0", tag, True)
+            model(pa, x, -1972, 64, tag="speaker_" + tag)
+        switch(tag, x + 72, -1934.5)
+        model("props_c17/light_cagelight01_on", x, -1935, 134)
+
+    # Recess a horn behind the strikeable disc. Leave an open sound path
+    # through the centre of the pier, with only the blade in front of it.
+    brush(casing, 372, -1992, 0, 484, -1984, 124)
+    for a, b in ((372, 400), (456, 484)):
+        brush(casing, a, -1984, 0, b, -1944, 124)
+    for low, high in ((0, 48), (80, 124)):
+        brush(casing, 400, -1984, low, 456, -1944, high)
+    model(pa, 428, -1965, 64, tag="speaker_disc")
+    switch("disc", 470, -1942.5)
+    brush(stripe, 372, -1944, 116, 484, -1938, 124)
+    model("props_junk/sawblade001a", 428, -1938, 64, "90 90 0", "disc", True)
+
+    # A suspended speaker can cross the listener's entire field of view.
+    model(pa, 0, -2800, 100, tag="speaker_rail")
+    switch("rail", 186, -2614, post=True)
+    for x in (-816, 784):
+        brush(steel, x, -2816, 0, x + 32, -2784, 116)
+        brush(stripe, x, -2816, 32, x + 32, -2784, 48)
+    brush(beam, -816, -2816, 116, 816, -2784, 132)
+    brush("metal/metalfloor001a", -816, -2784, 0, 816, -2688, 2)
+    brush(stripe, -816, -2688, 0, 816, -2672, 2)
+    for x in (-512, 512):
+        model("props_c17/bench01a", x, -2496, 20, "0 -90 0", solid=True)
+
+    for where in ("640 -1540 64", "-1200 -2380 96", "-864 -2016 72", "-208 -1800 64", "0 -2656 64",
+                  "1120 -2528 64", "1120 -2672 -80"):
+        m.entity({"classname": "env_cubemap", "origin": where, "cubemapsize": "0"})
+    showcase_echo.build(m, box, faced, model, switch)
+    showcase_flight.build(m, box, model, switch)
+
+
 def build():
     m = Vmf()
     W = m.world.append
     sky, nodraw = "tools/toolsskybox", "tools/toolsnodraw"
 
     # The sky around all, and the ground beneath, with the pool cut out of it
-    E, TOP, LOW = 1536, 1024, -256
+    E, S, TOP, LOW = 1536, -3536, 1024, -256
     for b in [
-        (-E - 16, -E - 16, LOW - 16, -E, E + 16, TOP + 16),
-        (E, -E - 16, LOW - 16, E + 16, E + 16, TOP + 16),
-        (-E, -E - 16, LOW - 16, E, -E, TOP + 16),
+        (-E - 16, S - 16, LOW - 16, -E, E + 16, TOP + 16),
+        (E, S - 16, LOW - 16, E + 16, -824, TOP + 16),
+        (E, -680, LOW - 16, E + 16, E + 16, TOP + 16),
+        (E, -824, 176, E + 16, -680, TOP + 16),
+        (-E, S - 16, LOW - 16, 528, S, TOP + 16),
+        (752, S - 16, LOW - 16, E, S, TOP + 16),
+        (528, S - 16, 176, 752, S, TOP + 16),
         (-E, E, LOW - 16, E, E + 16, TOP + 16),
-        (-E, -E, TOP, E, E, TOP + 16),
+        (-E, S, TOP, E, E, TOP + 16),
     ]:
         W(m.solid(box(*b), sky))
-    W(m.solid(box(-E, -E, LOW - 16, E, E, LOW), nodraw))
-    ground = faced(up=own("concrete"), down=nodraw, other=own("pooltile"))
+    W(m.solid(box(-E, S, LOW - 16, E, E, LOW), nodraw))
+    ground = faced(up=own("granular_concrete"), down=nodraw, other=own("pooltile"))
     PX0, PX1, PY0, PYS, PY1 = 768, 1280, -256, 256, 640
     for b in [
         (-E, -E, LOW, PX0, E, 0),
@@ -535,8 +733,13 @@ def build():
     W(m.solid(box(PX0, PY0, -40, PX1, PYS, -8), water))
     W(m.solid(box(PX0, PYS, -168, PX1, PY1, -8), water))
 
+    sound_gallery(m, E, S, LOW, water)
+    showcase_quay.build(m, box, faced)
+
+    showcase_signs.place(m)
+
     # The glass garden: light stone, a white wall behind
-    plaster, stone = own("plaster"), own("stone")
+    plaster, stone = own("plaster"), own("stone_tile_wall")
     W(m.solid(box(-640, 0, 0, 640, 672, 4), faced(up=stone, down=nodraw, other=plaster)))
     W(m.solid(box(-640, 672, 0, 640, 704, 288), plaster))
 
@@ -589,7 +792,7 @@ def build():
     W(m.solid(box(-1040, 20, 4, -952, 108, 92), plaster))
 
     # The echo hall, with slots of sky in its roof
-    concrete = own("concrete")
+    concrete = own("concrete_wall_004")
     HX0, HX1, HY0, HY1, HH = -1024, 512, -1400, -1208, 192
     W(m.solid(box(HX0, HY0 - 16, 0, HX1, HY0, HH), concrete))
     W(m.solid(box(HX0, HY1, 0, HX1, HY1 + 16, HH), concrete))
@@ -841,11 +1044,13 @@ def build():
         ("models/props_phx/construct/glass/glass_dome180.mdl", "-380 560 56"),
         ("models/props_phx/construct/glass/glass_curve360x2.mdl", "-200 560 80"),
         ("models/props_phx/construct/glass/glass_curve180x1.mdl", "-40 560 56"),
-        ("models/props_junk/glassbottle01a.mdl", "440 100 56"),
-        ("models/props_junk/garbage_glassbottle001a.mdl", "470 86 56"),
-        ("models/props_junk/garbage_glassbottle002a.mdl", "500 112 56"),
-        ("models/props_junk/garbage_glassbottle003a.mdl", "530 92 56"),
-        ("models/props_junk/glassjug01.mdl", "560 108 60"),
+        # Clear the z=40 counter by less than half a unit at spawn. The jug's
+        # origin is at its foot. Dropping it from bottle height shatters it.
+        ("models/props_junk/glassbottle01a.mdl", "440 100 47.2"),
+        ("models/props_junk/garbage_glassbottle001a.mdl", "470 86 49.2"),
+        ("models/props_junk/garbage_glassbottle002a.mdl", "500 112 49.2"),
+        ("models/props_junk/garbage_glassbottle003a.mdl", "530 92 48.8"),
+        ("models/props_junk/glassjug01.mdl", "560 108 40.7"),
     ]
     for model, where in props:
         m.entity({"classname": "prop_physics", "model": model, "origin": where, "angles": "0 0 0",
@@ -871,17 +1076,29 @@ def run(tool, *args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compile", action="store_true", help="compile with the game's vbsp, vvis and vrad")
+    parser.add_argument("--preview", action="store_true", help="fast visibility and light bake for layout reviews")
     parser.add_argument("--threads", type=int, default=2, help="threads for vvis and vrad (default 2)")
     parser.add_argument("--install", type=Path, help="a game folder (with garrysmod/ in it) to copy the map into")
+    parser.add_argument("--reuse-materials", action="store_true", help="reuse the original staged optical finishes")
+    parser.add_argument("--sign-font", type=Path, help="Inter Bold TTF for physical signs (defaults to the game copy)")
+    parser.add_argument("--radio", type=Path, default=ASSETS / "showcase_radio.wav",
+                        help="local looped mono PCM WAV for the sound gallery (at most 30 seconds)")
     args = parser.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
     stage = OUT / "materials" / OWN
     stage.mkdir(parents=True, exist_ok=True)
-    for name, (color, alpha) in textures().items():
-        write_vtf(stage / f"{name}.vtf", color, alpha)
-    for name, text in materials().items():
-        (stage / f"{name}.vmt").write_text(text, newline="\n")
+    if args.reuse_materials:
+        for name in materials():
+            if not (stage / f"{name}.vmt").is_file():
+                sys.exit("Missing original showcase materials. Run once without --reuse-materials.")
+    else:
+        for name, (color, alpha) in textures().items():
+            write_vtf(stage / f"{name}.vtf", color, alpha)
+        for name, text in materials().items():
+            (stage / f"{name}.vmt").write_text(text, newline="\n")
+    stage_finishes(stage)
+    showcase_quay.materials(stage, materials())
     vmf = OUT / f"{NAME}.vmf"
     vmf.write_text(build(), newline="\n")
     print("wrote", vmf)
@@ -890,17 +1107,24 @@ def main():
 
     # The tools find materials only in the game, so they are put there while it compiles
     seen = GAME / "garrysmod/materials" / OWN
-    if seen.exists():
-        shutil.rmtree(seen)
-    shutil.copytree(stage, seen)
+    if not args.reuse_materials or any(not (seen / f.name).is_file() or
+                                       (seen / f.name).read_bytes() != f.read_bytes() for f in stage.iterdir()):
+        shutil.copytree(stage, seen, dirs_exist_ok=True)
+    sign_files = showcase_signs.compile_signs(GAME, OUT, args.sign_font)
     threads = str(args.threads)
     run("vbsp.exe", str(vmf))
-    run("vvis.exe", "-threads", threads, str(vmf.with_suffix("")))
-    run("vrad.exe", "-both", "-final", "-threads", threads, str(vmf.with_suffix("")))
+    run("vvis.exe", *(["-fast"] if args.preview else []), "-threads", threads, str(vmf.with_suffix("")))
+    bake = ["-fast", "-bounce", "1", "-ldr"] if args.preview else ["-both", "-final"]
+    run("vrad.exe", *bake, "-threads", threads, str(vmf.with_suffix("")))
     listing = OUT / "pack.txt"
     with open(listing, "w", newline="\n") as f:
+        f.write(f"sound/{OWN}/radio.wav\n{args.radio.resolve(strict=True)}\n")
         for file in sorted(stage.iterdir()):
+            if file.suffix not in (".vtf",".vmt") or file.stem in ("concrete", "stone"):
+                continue
             f.write(f"materials/{OWN}/{file.name}\n{file}\n")
+        for file in sorted(sign_files):
+            f.write(f"{file.relative_to(GAME / 'garrysmod').as_posix()}\n{file}\n")
     bsp, packed = vmf.with_suffix(".bsp"), OUT / f"{NAME}_packed.bsp"
     run("bspzip.exe", "-addlist", str(bsp), str(listing), str(packed))
     packed.replace(bsp)
@@ -909,6 +1133,13 @@ def main():
         maps = args.install / "garrysmod/maps"
         shutil.copy2(bsp, maps / bsp.name)
         print("installed", maps / bsp.name)
+        for name in ("autorun/specter_sound_gallery.lua", "autorun/specter_quay.lua",
+                     "specter/flight.lua", "specter/whisper.lua"):
+            source = Path("specter_glass/lua") / name
+            script = args.install / "garrysmod/addons" / source
+            script.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "tools/gmod" / source, script)
+            print("installed", script)
 
 
 if __name__ == "__main__":
