@@ -381,6 +381,8 @@ pub struct Scene {
     pub far: Far,
     pub textures: Vec<Texture>,
     pub materials: Vec<Material>,
+    /// Optional physical surface properties by material index, independent of the optical model.
+    pub acoustic_properties: std::collections::BTreeMap<u32, String>,
     pub meshes: Vec<Mesh>,
     pub instances: Vec<Instance>,
     pub lamps: Vec<Lamp>,

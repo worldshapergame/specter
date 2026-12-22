@@ -12,6 +12,7 @@ repository = "https://github.com/worldshapergame/specter"
 ash = "0.38"
 windows-sys = "0.61"
 specter-core = { path = "crates/specter-core" }
+specter-audio = { path = "crates/specter-audio" }
 specter-vk = { path = "crates/specter-vk" }
 specter-vendor = { path = "crates/specter-vendor" }
 specter-present = { path = "crates/specter-present" }
