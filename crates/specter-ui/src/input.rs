@@ -90,6 +90,11 @@ mod hooks {
     const PASS: LRESULT = 0;
     const KEEP: LRESULT = 1;
 
+    pub fn zoom_held() -> bool {
+        // SAFETY: only query the key while this window is in front.
+        in_front() && !is_open() && unsafe { GetAsyncKeyState(i32::from(b'B')) < 0 }
+    }
+
     fn in_front() -> bool {
         let window = WINDOW.load(Relaxed);
         // SAFETY: plain questions about windows, which may be gone: then they answer null.
@@ -227,7 +232,10 @@ mod hooks {
 }
 
 #[cfg(windows)]
-pub use hooks::listen;
+pub use hooks::{listen, zoom_held};
+
+#[cfg(not(windows))]
+pub fn zoom_held() -> bool { false }
 
 #[cfg(not(windows))]
 pub fn listen(_window: isize) {}

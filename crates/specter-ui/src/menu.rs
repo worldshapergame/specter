@@ -7,11 +7,14 @@
 //! after the pointer rests a third of a second, and a refusal is said in red for 2.5 s while the value stays as it was.
 //! Any number may be typed: one past what makes a difference is taken as the nearest that does, and that is said.
 
+mod catalog;
+
+use catalog::{Item, pages};
 use crate::canvas::{Canvas, Mark};
 use crate::input::Event;
 use crate::text::{Fonts, Style};
 use crate::times::{self, Times};
-use specter_settings::{self as settings, Effect, KNOBS, Kind, Knob, Values, knobs::short};
+use specter_settings::{self as settings, Effect, Kind, Knob, Values, knobs::short};
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
@@ -19,6 +22,7 @@ const REST: Duration = Duration::from_millis(330);
 const SAID_FOR: Duration = Duration::from_millis(2500);
 const SPRING: Duration = Duration::from_millis(340);
 const DOUBLE: Duration = Duration::from_millis(450);
+const SEARCH_HEIGHT: f32 = 41.0;
 const TIMES_EVERY: Duration = Duration::from_millis(100);
 
 // How much the ink covers, for each kind of mark
@@ -58,13 +62,15 @@ const KNOB_LEAN: f32 = 0.642_787_6;
 const PLAQUE_FACES: f32 = 2.0;
 const KNOB_FACES: f32 = 2.0;
 
-/// The section whose knobs are always shown, above the presets.
-const ALWAYS: &str = "Specter";
-
 /// What a place on the menu does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Section(&'static str),
+    Group(&'static str),
+    Back,
+    Search,
+    Clear,
+    Jump(&'static str),
     /// A knob's row: a toggle switches, a choice goes to the next one.
     Knob(&'static str),
     /// A number's track, to drag.
@@ -79,6 +85,7 @@ pub enum Hit {
     /// One knob back as if never set.
     Unset(&'static str),
     SaveAs,
+    ExportLogs,
 }
 
 impl Hit {
@@ -98,6 +105,7 @@ struct Spot {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Typed {
+    Search,
     Knob(&'static str),
     Preset,
 }
@@ -131,7 +139,12 @@ pub struct Ui {
     held: Option<Hit>,
     dragging: Option<&'static Knob>,
     last_click: Option<(Hit, Instant)>,
+    page: Option<&'static str>,
     unfolded: BTreeSet<&'static str>,
+    query: String,
+    matches: Vec<&'static Item>,
+    browse_scroll: f32,
+    highlight: Option<&'static str>,
     scroll: f32,
     /// How tall what scrolls is, and how tall the room for it.
     content: (f32, f32),
@@ -181,16 +194,6 @@ fn spring(since: Duration) -> f32 {
     1.0 + (back + 1.0) * x * x * x + back * x * x
 }
 
-fn sections() -> Vec<&'static str> {
-    let mut all: Vec<&'static str> = Vec::new();
-    for knob in KNOBS {
-        if knob.section != ALWAYS && !all.contains(&knob.section) {
-            all.push(knob.section);
-        }
-    }
-    all
-}
-
 impl Ui {
     pub fn new(screen: (u32, u32)) -> Result<Self, String> {
         let now = Instant::now();
@@ -206,7 +209,12 @@ impl Ui {
             held: None,
             dragging: None,
             last_click: None,
+            page: None,
             unfolded: BTreeSet::new(),
+            query: String::new(),
+            matches: Vec::new(),
+            browse_scroll: 0.0,
+            highlight: None,
             scroll: 0.0,
             content: (0.0, 0.0),
             editing: None,
@@ -234,7 +242,7 @@ impl Ui {
     pub fn panel(&self) -> [u32; 4] {
         let (width, height) = self.screen;
         let s = self.scale;
-        let wide = (width as f32 * 0.28).clamp(340.0 * s, 460.0 * s).min(width as f32 - 24.0 * s);
+        let wide = (width as f32 * 0.30).clamp(380.0 * s, 460.0 * s).min(width as f32 - 24.0 * s);
         let margin = (12.0 * s).round();
         [
             margin as u32,
@@ -260,9 +268,9 @@ impl Ui {
     /// The menu's own look (`SPECTER_MENU_LOOK`): 0 plain frosted glass, 1 liquid, 2 caustics.
     pub fn look(&self) -> u32 {
         match settings::knob("SPECTER_MENU_LOOK").and_then(|knob| self.value(knob)).as_deref() {
-            Some("plain") => 0,
+            Some("liquid") => 1,
             Some("caustics") => 2,
-            _ => 1,
+            _ => 0,
         }
     }
 
@@ -272,7 +280,8 @@ impl Ui {
     }
 
     pub fn typing(&self) -> bool {
-        self.editing.is_some()
+        // The menu key still closes search. It types a digit only in a value or preset.
+        self.editing.as_ref().is_some_and(|e| e.what != Typed::Search)
     }
 
     fn fit(&mut self, screen: (u32, u32)) {
@@ -303,19 +312,24 @@ impl Ui {
     /// `NAME slider` and `NAME default` on those of a knob, `save as` and `default` on those chips.
     pub fn point_at(&mut self, name: &str, now: Instant) -> bool {
         let (name, part) = match name.rsplit_once(' ') {
-            Some((name, part)) if ["value", "slider", "default", "as"].contains(&part) => {
+            Some((name, part)) if ["value", "slider", "default", "as", "open"].contains(&part) => {
                 (name, part)
             }
             _ => (name, ""),
         };
         let found = self.spots.iter().find(|spot| match (&spot.hit, part) {
-            (Hit::Knob(knob) | Hit::Section(knob), "") => *knob == name,
+            (Hit::Knob(knob) | Hit::Section(knob) | Hit::Group(knob), "") => *knob == name,
+            (Hit::Search, "") => name == "search",
+            (Hit::Clear, "") => name == "clear",
+            (Hit::Back, "") => name == "back",
+            (Hit::Jump(knob), "open") => *knob == name,
             (Hit::Value(knob), "value")
             | (Hit::Slider(knob), "slider")
             | (Hit::Unset(knob), "default") => *knob == name,
             (Hit::Preset(preset), "") => preset == name,
             (Hit::SaveAs, "as") => name == "save",
             (Hit::Default, "") => name == "default",
+            (Hit::ExportLogs, "") => name == "export logs",
             _ => false,
         });
         let Some(area) = found.map(|spot| spot.area) else { return false };
@@ -325,19 +339,69 @@ impl Ui {
         true
     }
 
-    /// Opens a section, as a test's script asks.
+    /// Scripted navigation also accepts the old section names.
     pub fn unfold(&mut self, name: &str) {
-        if let Some(section) = sections().into_iter().find(|section| *section == name) {
-            self.unfolded.insert(section);
-            self.dirty = true;
+        if let Some(page) = pages().iter().find(|p| p.title == name) {
+            self.browse(Some(page.title));
+            self.unfolded.extend(page.groups.iter().map(|g| g.title));
+        } else if let Some(item) = pages().iter().flat_map(|p| &p.groups).flat_map(|g| &g.items)
+            .find(|i| i.group == name || i.knob.section == name)
+        {
+            self.browse(Some(item.page));
+            self.unfolded.insert(item.group);
         }
+    }
+
+    fn browse(&mut self, page: Option<&'static str>) {
+        self.page = page;
+        self.unfolded.clear();
+        self.editing = None;
+        self.highlight = None;
+        self.query.clear();
+        self.matches.clear();
+        self.scroll = 0.0;
+        self.dirty = true;
+    }
+
+    fn focus_search(&mut self, now: Instant) {
+        self.editing = Some(Edit {
+            what: Typed::Search,
+            text: self.query.clone(),
+            caret: self.query.chars().count(),
+            since: now,
+        });
+        self.dirty = true;
+    }
+
+    // Search is a temporary view. Editing a match never loses the query or changes the tree.
+    fn filter(&mut self, text: String) {
+        if self.query == text {
+            return;
+        }
+        if self.query.is_empty() {
+            self.browse_scroll = self.scroll;
+        }
+        self.matches = catalog::search(&text);
+        self.scroll = if text.is_empty() { self.browse_scroll } else { 0.0 };
+        self.query = text;
+        self.highlight = None;
+        self.dirty = true;
+    }
+
+    fn jump(&mut self, item: &'static Item) {
+        self.browse(Some(item.page));
+        self.unfolded.insert(item.group);
+        self.highlight = Some(item.knob.name);
+        // Keep the selected group on screen even in short game windows.
+        let preceding = pages().iter().find(|p| p.title == item.page)
+            .and_then(|p| p.groups.iter().position(|g| g.title == item.group)).unwrap_or(0);
+        self.scroll = preceding as f32 * 34.0 * self.scale;
     }
 
     /// The menu was opened: it starts as it was first seen.
     pub fn opened(&mut self, now: Instant) {
-        self.unfolded.clear();
-        self.scroll = 0.0;
-        self.editing = None;
+        self.browse(None);
+        self.last_click = None;
         self.dragging = None;
         self.held = None;
         // (what was said is about the time before)
@@ -408,7 +472,7 @@ impl Ui {
                 let double = matches!(&self.last_click, Some((hit, when))
                     if Some(hit) == self.hover.as_ref() && now.duration_since(*when) < DOUBLE);
                 self.last_click = self.hover.clone().map(|hit| (hit, now));
-                if self.editing.is_some() && !matches!(self.hover, Some(Hit::Value(_))) {
+                if self.editing.is_some() && (!matches!(self.hover, Some(Hit::Value(_))) || self.searching()) {
                     self.commit(now);
                 }
                 match self.hover.clone() {
@@ -487,7 +551,14 @@ impl Ui {
         let inset = 6.0 * self.scale;
         let (left, right) = (track.area[0] + inset, track.area[2] - inset);
         let at = ((self.pointer.0 - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
-        let value = short(value_at(at, slider, log));
+        let value = if knob.name == "SPECTER_ANORIX_SCALE" {
+            let ratio = slider.0 + at * (slider.1 - slider.0);
+            settings::knobs::anorix_grid([self.screen.0, self.screen.1], ratio).0.to_string()
+        } else if knob.name == "SPECTER_ANORIX_STACK" {
+            value_at(at, slider, log).round().to_string()
+        } else {
+            short(value_at(at, slider, log))
+        };
         if self.value(knob).as_deref() != Some(&value) {
             self.set(knob, Some(&value), now);
         }
@@ -508,7 +579,20 @@ impl Ui {
 
     fn click(&mut self, hit: Hit, now: Instant) {
         match hit {
-            Hit::Section(name) => {
+            Hit::Section(name) => self.browse(Some(name)),
+            Hit::Back => self.browse(None),
+            Hit::Search => self.focus_search(now),
+            Hit::Clear => {
+                self.filter(String::new());
+                self.focus_search(now);
+            }
+            Hit::Jump(name) => {
+                if let Some(&item) = self.matches.iter().find(|item| item.knob.name == name) {
+                    self.jump(item);
+                }
+            }
+            Hit::Group(name) => {
+                self.highlight = None;
                 if !self.unfolded.remove(name) {
                     self.unfolded.insert(name);
                 }
@@ -561,6 +645,13 @@ impl Ui {
                 self.preset = None;
                 self.say("Everything back to default", false, now);
             }
+            Hit::ExportLogs => match specter_core::log::export() {
+                Ok(()) => self.say("Specter logs saved to Desktop", false, now),
+                Err(error) => {
+                    specter_core::say!("Could not export logs: {error}");
+                    self.say(format!("Could not save logs to Desktop: {error}"), true, now);
+                }
+            },
             Hit::SaveAs => {
                 self.editing =
                     Some(Edit { what: Typed::Preset, text: String::new(), caret: 0, since: now });
@@ -571,7 +662,12 @@ impl Ui {
 
     fn edit(&mut self, name: &'static str, now: Instant) {
         let Some(knob) = settings::knob(name).filter(|_| !settings::locked(name)) else { return };
-        let text = self.value(knob).unwrap_or_default();
+        let mut text = self.value(knob).unwrap_or_default();
+        if let Kind::Number { unit: "%", .. } = knob.kind {
+            if let Ok(value) = text.parse::<f32>() {
+                text = short(value * 100.0);
+            }
+        }
         let caret = text.chars().count();
         self.editing = Some(Edit { what: Typed::Knob(name), text, caret, since: now });
         self.dirty = true;
@@ -582,13 +678,27 @@ impl Ui {
         let Some(edit) = self.editing.take() else { return };
         self.dirty = true;
         match edit.what {
+            Typed::Search => {}
             Typed::Knob(name) => {
                 let Some(knob) = settings::knob(name) else { return };
                 let text = edit.text.trim();
+                // Percentage controls display whole percents but store ratios, including in presets.
+                let ratio = if let Kind::Number { unit: "%", .. } = knob.kind {
+                    text.trim_end_matches('%').trim().parse::<f32>().ok().map(|n| (n / 100.0).to_string())
+                } else {
+                    None
+                };
+                let text = ratio.as_deref().unwrap_or(text);
                 // Any number is taken: past what makes a difference, as the nearest that does, and the player is told
                 let fitted = knob.fit(text).ok().filter(|_| !text.is_empty());
                 let (text, said) =
                     fitted.map_or((text.to_owned(), None), |(kept, said)| (kept, said));
+                let text = if name == "SPECTER_ANORIX_SCALE" && !text.is_empty() {
+                    let ratio = text.parse().unwrap_or(knob.usual);
+                    settings::knobs::anorix_grid([self.screen.0, self.screen.1], ratio).0.to_string()
+                } else {
+                    text
+                };
                 let value = (!text.is_empty()).then_some(text.as_str());
                 let set = value == self.value(knob).as_deref() || self.set(knob, value, now);
                 if let Some(said) = said.filter(|_| set) {
@@ -607,6 +717,10 @@ impl Ui {
         }
     }
 
+    fn searching(&self) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.what == Typed::Search)
+    }
+
     fn key(&mut self, key: u16, letter: Option<char>, now: Instant) -> bool {
         const BACK: u16 = 0x08;
         const ENTER: u16 = 0x0D;
@@ -616,9 +730,34 @@ impl Ui {
         const LEFT: u16 = 0x25;
         const RIGHT: u16 = 0x27;
         const DELETE: u16 = 0x2E;
-        let Some(edit) = &mut self.editing else {
-            return key != ESCAPE;
-        };
+        if self.editing.is_none() {
+            if key == ESCAPE {
+                if !self.query.is_empty() {
+                    self.filter(String::new());
+                } else if self.page.is_some() {
+                    self.browse(None);
+                } else {
+                    return false;
+                }
+            } else if letter.is_some() || (!self.query.is_empty() && matches!(key, BACK | ENTER)) {
+                self.focus_search(now);
+            }
+        }
+        if self.searching() {
+            if key == ESCAPE {
+                self.editing = None;
+                self.filter(String::new());
+                self.dirty = true;
+                return true;
+            }
+            if key == ENTER {
+                if let Some(&first) = self.matches.first() {
+                    self.jump(first);
+                }
+                return true;
+            }
+        }
+        let Some(edit) = &mut self.editing else { return true };
         self.dirty = true;
         edit.since = now;
         let at = |text: &str, caret: usize| {
@@ -646,6 +785,11 @@ impl Ui {
                     edit.text.insert(from, letter);
                     edit.caret += 1;
                 }
+            }
+        }
+        if self.searching() {
+            if let Some(edit) = &self.editing {
+                self.filter(edit.text.clone());
             }
         }
         true
@@ -699,7 +843,8 @@ impl Ui {
 
     fn times_band(&self) -> (u32, u32) {
         let s = self.scale;
-        ((38.0 * s + self.head).floor() as u32, (114.0 * s + self.head).ceil() as u32)
+        let top = self.head + SEARCH_HEIGHT * s;
+        ((38.0 * s + top).floor() as u32, (114.0 * s + top).ceil() as u32)
     }
 
     fn spot(&mut self, area: [f32; 4], hit: Hit) {
@@ -777,33 +922,37 @@ impl Ui {
         // The head
         self.write("Specter", (pad, 25.0 * s + head), Style::new(15.0 * s).bold(), 1.0);
         self.write_right("numpad 8 closes", width - pad, 25.0 * s + head, small, QUIET);
+        let label = "Export logs";
+        let wide = self.fonts.width(label, small);
+        let x = (width - wide) * 0.5;
+        let area = [x - 8.0 * s, head + 10.0 * s, x + wide + 8.0 * s, head + 32.0 * s];
+        self.canvas.cut_stone(area, 4.0 * s, PLAQUE_FACES * s, PLAQUE_LEAN, 1.0);
+        self.wash(area, 4.0 * s, &Hit::ExportLogs);
+        self.canvas.cut_edge(area, 4.0 * s, 1.0, Mark::Ink, TOGGLE_EDGE);
+        self.spot(area, Hit::ExportLogs);
+        self.write(label, (x, 25.0 * s + head), small, 1.0);
+        self.paint_search(now);
         self.paint_times(times, parts, own, pad);
+        if !self.full {
+            return;
+        }
+        let head = head + SEARCH_HEIGHT * s;
         let divider = |canvas: &mut Canvas, y: f32| {
             canvas.rect([pad, y, width - pad, y + 1.0], Mark::Ink, DIVIDER);
         };
         divider(&mut self.canvas, (114.0 * s + head).round());
         // What scrolls
         let foot = height - 58.0 * s - tail;
-        let top = 118.0 * s + head;
-        self.content.1 = foot - top;
-        self.clamp_scroll();
+        let top = self.paint_heading(118.0 * s + head);
+        self.content.1 = (foot - top).max(0.0);
         let outer = self.canvas.clip([0.0, top, width, foot]);
-        let mut y = top - self.scroll;
-        for knob in KNOBS.iter().filter(|knob| knob.section == ALWAYS) {
-            y = self.paint_knob(knob, y, pad, now);
-        }
-        y = self.paint_presets(y + 6.0 * s, pad, now);
-        for section in sections() {
-            y = self.paint_section(section, y, pad, now);
-        }
-        let content = y + 8.0 * s - (top - self.scroll);
+        let start = top - self.scroll;
+        let y = self.paint_tree(start, now);
         self.canvas.unclip(outer);
-        if content != self.content.0 {
-            self.content.0 = content;
-            self.clamp_scroll();
-            // (the thumb and the fades were drawn for the length before)
-            self.dirty = true;
-        }
+        self.content.0 = y + 8.0 * s - start;
+        let previous = self.scroll;
+        self.clamp_scroll();
+        self.dirty |= self.scroll != previous;
         let (content, room) = self.content;
         // What goes on past an edge fades into it
         let soft = 14.0 * s;
@@ -837,10 +986,14 @@ impl Ui {
             None
         };
         let (text, refused) = help.unwrap_or_else(|| {
-            (
-                "Double-click a value to type it. Right-click: back to default. Esc closes.".into(),
-                false,
-            )
+            let hint = if !self.query.is_empty() {
+                "Edit a result here or click its path to open it. Esc clears the search."
+            } else if self.page.is_some() {
+                "Double-click a value to type. Right-click to reset. Esc goes back."
+            } else {
+                "Type to search all settings or choose a category. Esc closes the menu."
+            };
+            (hint.to_owned(), false)
         });
         let lines = self.fonts.wrap(&text, small, width - 2.0 * pad);
         let mark = if refused { Mark::Stated } else { Mark::Ink };
@@ -861,7 +1014,11 @@ impl Ui {
     fn help(&self) -> Option<String> {
         let knob = match self.hover.as_ref()? {
             Hit::Knob(name) | Hit::Slider(name) | Hit::Value(name) => settings::knob(name)?,
-            Hit::Section(_) => return None,
+            Hit::Section(_) | Hit::Group(_) => return None,
+            Hit::Search => return Some("Search by name or keyword. Enter opens the first match.".into()),
+            Hit::Clear => return Some("Clear the search and return to where you were.".into()),
+            Hit::Back => return Some("Return to all categories.".into()),
+            Hit::Jump(_) => return Some("Open this setting in its category.".into()),
             Hit::Preset(name) => {
                 return Some(format!("Loads preset {name}: its values replace all set now."));
             }
@@ -872,6 +1029,9 @@ impl Ui {
                     Kind::Number { unset: Some(meaning), .. } => {
                         format!("Back to the default: {meaning}.")
                     }
+                    Kind::Number { unit: "%", .. } => {
+                        format!("Back to the default, {}%.", short(knob.usual * 100.0))
+                    }
                     Kind::Number { unit, .. } => {
                         let usual = format!("{} {unit}", short(knob.usual));
                         format!("Back to the default, {}.", usual.trim_end())
@@ -880,14 +1040,17 @@ impl Ui {
                 });
             }
             Hit::Default => {
-                return Some("Unsets everything: Specter as it is without the menu.".into());
+                return Some("Restore the default picture, renderer and menu settings.".into());
+            }
+            Hit::ExportLogs => {
+                return Some("Saves this session's log to a new folder on your Desktop.".into());
             }
             Hit::SaveAs => return Some("Keeps what is set now under a name you type.".into()),
         };
         Some(if settings::locked(knob.name) {
             format!(
                 "Set by the environment ({}), which wins over the menu. {}",
-                knob.name, knob.help
+                if knob.name.starts_with("SPECTER_ANORIX") { knob.label } else { knob.name }, knob.help
             )
         } else {
             knob.help.to_owned()
@@ -899,7 +1062,7 @@ impl Ui {
         let width = self.canvas.width as f32;
         let number = Style::new(13.0 * s).bold().tabular();
         let small = Style::new(11.5 * s);
-        let head = self.head;
+        let head = self.head + SEARCH_HEIGHT * s;
         // (one plate for all of it, the graph too)
         let plates = self.plates;
         if plates {
@@ -915,7 +1078,7 @@ impl Ui {
             for (value, label) in [
                 (format!("{mean:.1}"), " ms mean    "),
                 (format!("{:.1}", times.slowest()), " ms slowest 1%    "),
-                (format!("{:.0}", 1000.0 / mean.max(0.01)), " fps"),
+                (format!("{:.0}", times.fps()), " fps"),
             ] {
                 x += self.write(&value, (x, y), number, 1.0);
                 x += self.write(label, (x, y), small, QUIET);
@@ -945,7 +1108,10 @@ impl Ui {
         if !parts.is_empty() {
             let all: f32 = parts.iter().map(|(_, ms)| ms).sum();
             let each: Vec<String> =
-                parts.iter().map(|(name, ms)| format!("{name} {ms:.2}")).collect();
+                parts.iter().map(|&(name, ms)| {
+                    let label = if name == "anorix" { "neural renderer" } else { name };
+                    format!("{label} {ms:.2}")
+                }).collect();
             line = format!("card {all:.2} ms: {}", each.join(", "));
         }
         let menu = format!("menu {own:.3} ms");
@@ -1004,7 +1170,7 @@ impl Ui {
             let area = [x, y, x + wide, y + tall];
             let chosen = match &hit {
                 Hit::Preset(name) => self.preset.as_ref() == Some(name),
-                Hit::Default => self.preset.is_none() && self.values.0.is_empty(),
+                Hit::Default => self.preset.is_none() && self.values == settings::defaults(),
                 _ => false,
             };
             self.canvas.cut_stone(area, 4.0 * s, PLAQUE_FACES * s, PLAQUE_LEAN, 1.0);
@@ -1055,47 +1221,159 @@ impl Ui {
         self.canvas.unclip(inner);
     }
 
-    fn paint_section(&mut self, section: &'static str, mut y: f32, pad: f32, now: Instant) -> f32 {
+    fn paint_search(&mut self, now: Instant) {
         let s = self.scale;
+        let x = self.pad;
+        let y = self.head + 40.0 * s;
+        let right = self.canvas.width as f32 - x;
+        let area = [x, y, right, y + 32.0 * s];
+        let focus = self.searching();
+        self.canvas.cut_stone(area, 5.0 * s, PLAQUE_FACES * s, PLAQUE_LEAN, 1.0);
+        self.canvas.cut_rect(area, 5.0 * s, Mark::Ink, HOVER);
+        self.canvas.cut_edge(area, 5.0 * s, 1.0, Mark::Ink, if focus { TRACK_SET } else { PANEL_EDGE });
+        self.wash(area, 5.0 * s, &Hit::Search);
+        self.spot(area, Hit::Search);
+        let baseline = y + 20.5 * s;
+        let body = Style::new(13.0 * s);
+        self.write("Search", (x + 10.0 * s, baseline), body.bold(), 1.0);
+        let split = x + 66.0 * s;
+        self.canvas.rect([split, y + 7.0 * s, split + 1.0, y + 25.0 * s], Mark::Ink, TOGGLE_EDGE);
+        let left = split + 4.0 * s;
+        let end = if self.query.is_empty() { right - 4.0 * s } else { right - 33.0 * s };
+        if focus {
+            self.paint_field([left, y + 3.0 * s, end, y + 29.0 * s], now);
+        } else {
+            let empty = self.query.is_empty();
+            let text = if empty { "Type a name or keyword" } else { &self.query };
+            let shown = self.fonts.fit(text, body, end - left - 12.0 * s);
+            self.write(&shown, (left + 6.0 * s, baseline), body, if empty { 0.72 } else { 1.0 });
+        }
+        if !self.query.is_empty() {
+            let clear = [end, y + 1.0, right - 1.0, area[3] - 1.0];
+            self.wash(clear, 4.0 * s, &Hit::Clear);
+            self.spot(clear, Hit::Clear);
+            self.write("\u{00d7}", (right - 22.0 * s, y + 22.0 * s), Style::new(17.0 * s), 1.0);
+        }
+    }
+
+    /// The back button and search controls stay still while the rows scroll.
+    fn paint_heading(&mut self, y: f32) -> f32 {
+        let (s, pad) = (self.scale, self.pad);
+        let right = self.canvas.width as f32 - pad;
+        let base = y + 21.0 * s;
+        let title = Style::new(14.0 * s).bold();
+        let small = Style::new(12.0 * s);
+        if !self.query.is_empty() {
+            let n = self.matches.len();
+            let heading = match n {
+                0 => "No matches".to_owned(),
+                1 => "1 result".to_owned(),
+                _ => format!("{n} results"),
+            };
+            self.write(&heading, (pad, base), title, 1.0);
+            if n > 0 {
+                self.write_right("Click a path to open", right, base, small, 0.72);
+            }
+        } else if let Some(page) = self.page {
+            let area = [pad, y + 1.0 * s, pad + 98.0 * s, y + 31.0 * s];
+            self.wash(area, 4.0 * s, &Hit::Back);
+            self.spot(area, Hit::Back);
+            self.write("\u{2039}  All settings", (pad + 5.0 * s, base), small.bold(), 0.9);
+            self.write_right(page, right, base, title, 1.0);
+        } else {
+            self.write("Settings", (pad, base), title, 1.0);
+            let count = settings::KNOBS.len();
+            self.write_right(&format!("{count} options"), right, base, small, 0.72);
+        }
+        y + 35.0 * s
+    }
+
+    fn paint_tree(&mut self, mut y: f32, now: Instant) -> f32 {
+        let (s, pad) = (self.scale, self.pad);
+        let right = self.canvas.width as f32 - pad;
+        let small = Style::new(11.5 * s);
+        if !self.query.is_empty() {
+            if self.matches.is_empty() {
+                self.write("Try a shorter word, like FPS or glare.", (pad, y + 23.0 * s), Style::new(13.0 * s), 0.8);
+                return y + 40.0 * s;
+            }
+            for index in 0..self.matches.len() {
+                let item = self.matches[index];
+                let hit = Hit::Jump(item.knob.name);
+                let path = [pad, y, right, y + 24.0 * s];
+                if self.canvas.visible(path) {
+                    self.wash(path, 3.0 * s, &hit);
+                    self.spot(path, hit);
+                    self.write(&item.path, (pad + 4.0 * s, y + 16.0 * s), small.bold(), 0.76);
+                    self.write_right("Open  \u{203a}", right - 4.0 * s, y + 16.0 * s, small, 0.76);
+                }
+                y = self.paint_knob(item.knob, path[3], pad + 4.0 * s, now);
+                self.canvas.rect([pad, y, right, y + 1.0], Mark::Ink, DIVIDER);
+                y += 5.0 * s;
+            }
+        } else if let Some(page) = self.page.and_then(|name| pages().iter().find(|p| p.title == name)) {
+            for group in &page.groups {
+                let flat = group.title.is_empty();
+                if !flat {
+                    let set = group.items.iter().filter(|item| self.values.0.contains_key(item.knob.name)).count();
+                    y = self.paint_group(group.title, y, set);
+                    if !self.unfolded.contains(group.title) {
+                        continue;
+                    }
+                }
+                let left = pad + if flat { 0.0 } else { 14.0 * s };
+                for item in &group.items {
+                    y = self.paint_knob(item.knob, y, left, now);
+                }
+                y += 6.0 * s;
+            }
+        } else {
+            for page in pages() {
+                let tall = 51.0 * s;
+                let hit = Hit::Section(page.title);
+                let inside = self.frame + s;
+                let area = [inside, y + s, self.canvas.width as f32 - inside, y + tall - 2.0 * s];
+                self.canvas.cut_stone(area, 4.0 * s, PLAQUE_FACES * s, PLAQUE_LEAN, 1.0);
+                self.wash(area, 4.0 * s, &hit);
+                self.spot(area, hit);
+                let x = pad + 6.0 * s;
+                self.write(page.title, (x, y + 20.0 * s), Style::new(14.0 * s).bold(), 1.0);
+                self.write(page.summary, (x, y + 37.0 * s), small, 0.76);
+                let set = page.groups.iter().flat_map(|g| &g.items)
+                    .filter(|item| self.values.0.contains_key(item.knob.name)).count();
+                if set != 0 {
+                    self.write_right(&format!("{set} set"), right - 26.0 * s, y + 20.0 * s, small, 0.7);
+                }
+                self.write_right("\u{203a}", right - 5.0 * s, y + 31.0 * s, Style::new(19.0 * s), 0.88);
+                y += tall;
+            }
+            y = self.paint_presets(y + 12.0 * s, pad, now);
+        }
+        y
+    }
+
+    fn paint_group(&mut self, group: &'static str, y: f32, set: usize) -> f32 {
+        let (s, pad) = (self.scale, self.pad);
         let width = self.canvas.width as f32;
-        let tall = 30.0 * s;
-        let open = self.unfolded.contains(section);
-        let hit = Hit::Section(section);
-        let inside = self.frame + 1.0 * s;
-        let area = [inside, y + 1.0 * s, width - inside, y + tall - 1.0 * s];
+        let tall = 34.0 * s;
+        let open = self.unfolded.contains(group);
+        let hit = Hit::Group(group);
+        let inside = self.frame + s;
+        let area = [inside, y + s, width - inside, y + tall - s];
         self.canvas.cut_stone(area, 4.0 * s, PLAQUE_FACES * s, PLAQUE_LEAN, 1.0);
         if open {
             self.canvas.cut_rect(area, 4.0 * s, Mark::Ink, HEADER);
         }
         self.wash(area, 4.0 * s, &hit);
         self.spot([area[0], y, area[2], y + tall], hit);
-        let baseline = y + 19.5 * s;
-        let bold = Style::new(13.0 * s).bold();
-        let fold = Style::new(8.0 * s);
-        self.write(if open { "▼" } else { "▶" }, (pad + 1.0 * s, baseline - 1.5 * s), fold, QUIET);
-        self.write(section, (pad + 16.0 * s, baseline), bold, 1.0);
-        let set = KNOBS
-            .iter()
-            .filter(|knob| knob.section == section && self.values.0.contains_key(knob.name))
-            .count();
+        let baseline = y + 22.0 * s;
+        let fold = if open { "\u{25bc}" } else { "\u{25b6}" };
+        self.write(fold, (pad + s, baseline - 1.5 * s), Style::new(8.0 * s), QUIET);
+        self.write(group, (pad + 16.0 * s, baseline), Style::new(13.0 * s).bold(), 1.0);
         if set > 0 {
-            self.write_right(
-                &format!("{set} set"),
-                width - pad,
-                baseline,
-                Style::new(11.5 * s),
-                QUIET,
-            );
+            self.write_right(&format!("{set} set"), width - pad, baseline, Style::new(11.5 * s), QUIET);
         }
-        y += tall;
-        if open {
-            y += 2.0 * s;
-            for knob in KNOBS.iter().filter(|knob| knob.section == section) {
-                y = self.paint_knob(knob, y, pad + 16.0 * s, now);
-            }
-            y += 6.0 * s;
-        }
-        y
+        y + tall
     }
 
     fn paint_knob(&mut self, knob: &'static Knob, y: f32, left: f32, now: Instant) -> f32 {
@@ -1118,6 +1396,10 @@ impl Ui {
         let inside = self.frame + 1.0 * s;
         let row = [inside, y, width - inside, y + tall];
         let hit = Hit::Knob(knob.name);
+        if self.highlight == Some(knob.name) {
+            self.canvas.cut_rect(row, 4.0 * s, Mark::Ink, HEADER);
+            self.canvas.rect([row[0], y + s, row[0] + 3.0 * s, row[3] - s], Mark::Ink, TRACK_SET);
+        }
         if !locked {
             self.wash(row, 4.0 * s, &hit);
         }
@@ -1197,13 +1479,23 @@ impl Ui {
             }
             Kind::Number { slider, log, unit, unset, .. } => {
                 let number = value.as_deref().and_then(|text| text.parse::<f32>().ok());
+                let grid = (knob.name == "SPECTER_ANORIX_SCALE").then(|| {
+                    settings::knobs::anorix_grid([self.screen.0, self.screen.1], number.unwrap_or(knob.usual))
+                });
+                let number = grid.map(|(ratio, _)| ratio).or(number);
                 if editing {
                     self.paint_field(field(room.clamp(80.0 * s, 140.0 * s)), now);
                 } else {
-                    let shown = match (&value, unset) {
-                        (Some(text), _) => format!("{text} {unit}"),
-                        (None, Some(meaning)) => meaning.to_owned(),
-                        (None, None) => format!("{} {unit}", short(knob.usual)),
+                    let shown = match (grid, &value, unset) {
+                        (Some((ratio, [w, h])), _, _) => format!("{}%  {w}x{h}", short(ratio * 100.0)),
+                        (_, _, _) if knob.name == "SPECTER_ANORIX_STACK" => {
+                            let count = number.unwrap_or(knob.usual).round()
+                                .clamp(slider.0, slider.1) as u32;
+                            if count == 0 { "0 (off)".to_owned() } else { count.to_string() }
+                        }
+                        (_, Some(text), _) => format!("{text} {unit}"),
+                        (_, None, Some(meaning)) => meaning.to_owned(),
+                        (_, None, None) => format!("{} {unit}", short(knob.usual)),
                     };
                     let back = set && !locked;
                     let chip =

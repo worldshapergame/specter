@@ -45,7 +45,7 @@ impl Settings {
     pub fn open(folder: PathBuf) -> (Self, Vec<String>) {
         let path = folder.join(FILE);
         let seen = stamp(&path);
-        let (values, left) = Values::read(&path);
+        let (values, left) = if stamp(&path).is_none() { (defaults(), Vec::new()) } else { Values::read(&path) };
         (Settings { folder, values, unsaved: None, seen }, left)
     }
 
@@ -125,7 +125,7 @@ impl Settings {
             return (false, Vec::new());
         }
         self.seen = now;
-        let (values, left) = Values::read(&path);
+        let (values, left) = if stamp(&path).is_none() { (defaults(), Vec::new()) } else { Values::read(&path) };
         let changed = values != self.values;
         self.values = values;
         (changed, left)
@@ -212,9 +212,37 @@ pub fn values() -> Values {
     settings().values().clone()
 }
 
-/// All back as if never set.
+/// The built-in preset. Keep resets and the first launch identical.
+pub fn defaults() -> Values {
+    Values::parse(concat!(
+        "SPECTER_ANORIX=on\n",
+        "SPECTER_ANORIX_DETAIL=1\n",
+        "SPECTER_ANORIX_MODE=1\n",
+        "SPECTER_ANORIX_SCALE=1\n",
+        "SPECTER_CAUSTICS=1048576\n",
+        "SPECTER_DEPTH=2\n",
+        "SPECTER_EYE_BRIGHTER=0.75\n",
+        "SPECTER_EYE_DARKER=1.5\n",
+        "SPECTER_FOV=150\n",
+        "SPECTER_FRAMECAP=off\n",
+        "SPECTER_FRAMEGEN=2x\n",
+        "SPECTER_LENS=panini\n",
+        "SPECTER_MENU_LOOK=plain\n",
+        "SPECTER_NIGHT_COLOUR=1\n",
+        "SPECTER_NOISE_MAX=0.0075\n",
+        "SPECTER_PUPIL_CLOSES=0.5\n",
+        "SPECTER_PUPIL_OPENS=1.5\n",
+        "SPECTER_ROOM=dim\n",
+        "SPECTER_SATURATION=1\n",
+        "SPECTER_SCALE=1\n",
+        "SPECTER_SHARPNESS=1\n",
+        "SPECTER_VIEWER=both\n",
+    )).0
+}
+
+/// Restore the built-in preset.
 pub fn usual() {
-    if settings().replace(Values::default(), Instant::now()) {
+    if settings().replace(defaults(), Instant::now()) {
         GENERATION.fetch_add(1, Relaxed);
     }
 }
@@ -267,7 +295,11 @@ mod tests {
     fn set_save_look() {
         let folder = folder("lib");
         let (mut settings, left) = Settings::open(folder.clone());
-        assert!(left.is_empty() && settings.values().0.is_empty());
+        assert!(left.is_empty());
+        assert_eq!(settings.values(), &defaults());
+        assert_eq!(settings.get("SPECTER_ANORIX"), Some("on"));
+        assert_eq!(settings.get("SPECTER_ANORIX_STACK"), None); // two passes
+        assert_eq!(settings.get("SPECTER_MENU_LOOK"), Some("plain"));
         let none = |_: &str| false;
         let start = Instant::now();
         assert_eq!(settings.set("SPECTER_SCALE", Some("0.5"), none, start), Ok(true));

@@ -672,21 +672,14 @@ impl Painter {
             device.cmd_copy_image(commands, image, general, images.shot.raw, general, &[whole]);
             let corner = vk::Offset3D { x: job.corner.0 as i32, y: job.corner.1 as i32, z: 0 };
             let panel = vk::Extent3D { width: job.panel.0, height: job.panel.1, depth: 1 };
-            if job.look != 0 {
-                let under = vk::ImageCopy::default()
-                    .src_subresource(LAYERS)
-                    .src_offset(corner)
-                    .dst_subresource(LAYERS)
-                    .extent(panel);
-                device.cmd_copy_image(
-                    commands,
-                    image,
-                    general,
-                    images.still.raw,
-                    general,
-                    &[under],
-                );
-            }
+            // Every glass style samples the unmodified panel. The plain
+            // bevels also read it, even when the centre is fully frosted.
+            let under = vk::ImageCopy::default()
+                .src_subresource(LAYERS)
+                .src_offset(corner)
+                .dst_subresource(LAYERS)
+                .extent(panel);
+            device.cmd_copy_image(commands, image, general, images.still.raw, general, &[under]);
             barrier(device, commands);
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             let sets = [images.set];

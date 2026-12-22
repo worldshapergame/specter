@@ -261,7 +261,9 @@ Passage passage(float2 lean, float thick, float eta)
 // first and the last land more than a pixel apart.
 float3 throughFace(float2 point, float2 lean, float thick, float3 around)
 {
-    return throughBands(point, lean, thick, around).color();
+    // The bevels move with the flat centre of the plain panel.
+    float z = sqrt(saturate(1 - dot(lean, lean)));
+    return throughBands(point, tilted(float3(lean, z)).xy, thick, around).color();
 }
 
 Bands throughBands(float2 point, float2 lean, float thick, float3 around)
@@ -805,7 +807,26 @@ void main(uint3 thread: SV_DispatchThreadID) {
     float3 frost = frosted(place);
     float3 glassy;
     if (lookAsked() == 0)
-        glassy = surface(at, place, glass(frost));
+    {
+        float3 body = frost;
+        if ((partsDrawn() & 2) != 0)
+        {
+            float2 point = float2(place) + 0.5;
+            float3 view = normalize(push.eye - float3(point, 0));
+            float3 normal = tilted(float3(0, 0, 1));
+            // An uncoated dielectric. Keep the centre frosted, the bevel
+            // polished and the text on top of both. No liquid film.
+            float ignored;
+            float r = dielectric(saturate(dot(view, normal)), CRYSTAL_ETA, ignored);
+            Passage way = passage(normal.xy, THICK, CRYSTAL_ETA);
+            float3 diffuse = lightOf(frosted(int2(floor(point + way.aside))));
+            Bands reflected = lightFrom(reflect(-view, normal), spectrum(diffuse));
+            Bands clear = throughBands(point, normal.xy, THICK, diffuse);
+            Bands transmitted = spectrum(diffuse) * 0.79 + clear * 0.21;
+            body = shownOf((transmitted * (1 - r) + reflected * r).color());
+        }
+        glassy = surface(at, place, glass(body));
+    }
     else
         glassy = looked(at, place, frost);
     float3 backdrop = lerp(sharp, glassy, cover);

@@ -34,6 +34,11 @@ impl Values {
                 left.push(format!("line {}: {name:?} is no name", number + 1));
                 continue;
             }
+            // Older presets wrote 2 for Anorix's usual two passes. It now means an unset knob.
+            if name == "SPECTER_ANORIX_STACK" && value.trim() == "2" {
+                values.remove(name);
+                continue;
+            }
             // A knob this build does not know is kept as it is, for a build that does
             let value = match knob(name) {
                 Some(knob) => match knob.accept(value) {
@@ -193,5 +198,33 @@ mod tests {
         presets.delete("another").unwrap();
         assert_eq!(presets.names(), ["Fast one"]);
         let _ = std::fs::remove_dir_all(&presets.folder);
+    }
+
+    #[test]
+    fn preset_keeps_specter_and_anorix() {
+        let folder = folder("anorix-presets");
+        let (mut settings, left) = crate::Settings::open(folder.clone());
+        assert!(left.is_empty());
+        let presets = settings.presets();
+        let now = std::time::Instant::now();
+        let (values, left) = Values::parse("SPECTER_SCALE=0.75\nSPECTER_MENU_LOOK=plain\n\
+            SPECTER_ANORIX=on\nSPECTER_ANORIX_STACK=1\nSPECTER_ANORIX_DETAIL=0.5\n\
+            SPECTER_ANORIX_COLOUR=1.5\nSPECTER_ANORIX_MODE=4\n");
+        assert!(left.is_empty(), "{left:?}");
+        assert!(settings.replace(values.clone(), now));
+        presets.save("Both", settings.values()).unwrap();
+        assert!(settings.replace(Values::default(), now));
+        let (loaded, left) = presets.load("Both").unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(settings.replace(loaded, now));
+        assert_eq!(settings.values(), &values);
+
+        // A preset from before Anorix, and the old way of writing two passes, still load.
+        let (old, left) = Values::parse("SPECTER_SCALE=0.5\nSPECTER_ANORIX_STACK=2\n");
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(old.0.get("SPECTER_SCALE").map(String::as_str), Some("0.5"));
+        assert!(!old.0.contains_key("SPECTER_ANORIX_STACK"));
+        assert!(!old.0.contains_key("SPECTER_ANORIX"));
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

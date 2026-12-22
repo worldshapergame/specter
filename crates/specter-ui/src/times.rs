@@ -35,6 +35,11 @@ impl Times {
         self.frames.len()
     }
 
+    /// Current presentation rate, independent of the long-term statistics.
+    pub fn fps(&self) -> f32 {
+        self.frames.back().map_or(0.0, |ms| 1000.0 / ms.max(0.01))
+    }
+
     pub fn mean(&self) -> f32 {
         self.frames.iter().sum::<f32>() / self.frames.len().max(1) as f32
     }
