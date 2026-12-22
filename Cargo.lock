@@ -416,6 +416,7 @@ name = "specter-present"
 version = "0.1.9"
 dependencies = [
  "ash",
+ "specter-audio",
  "specter-core",
  "specter-settings",
  "specter-vendor",

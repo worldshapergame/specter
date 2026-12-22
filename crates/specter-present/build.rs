@@ -20,24 +20,17 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
-    // (one kernel now; each further one is compiled the same way)
-    let kernels = ["warp"];
-    for name in kernels.iter().copied() {
-        let file = here.join("shaders").join(name).with_extension("slang");
+    for (name, source, entry, stage) in [
+        ("warp", "shaders/warp.slang", "main", "compute"),
+        ("sound-v", "src/sound.slang", "surface", "vertex"),
+        ("sound-f", "src/sound.slang", "light", "fragment"),
+    ] {
+        let file = here.join(source);
         println!("cargo:rerun-if-changed={}", file.display());
         let spirv = out.join(name).with_extension("spv");
         let result = Command::new(slangc())
             .arg(&file)
-            .args([
-                "-target",
-                "spirv",
-                "-profile",
-                "spirv_1_5",
-                "-entry",
-                "main",
-                "-stage",
-                "compute",
-            ])
+            .args(["-target", "spirv", "-profile", "spirv_1_5", "-entry", entry, "-stage", stage])
             .args(["-O2", "-fvk-use-entrypoint-name", "-o"])
             .arg(&spirv)
             .output();

@@ -217,6 +217,7 @@ pub(crate) struct Kept {
     /// The number the renderer writes once it has filled them; nought until it is handed out.
     pub number: u32,
     pub camera: Camera,
+    pub zoom: [f32; 2],
     /// The camera of the picture before, which its motion is counted from.
     pub before: Option<Camera>,
     pub anchor: Option<Anchor>,

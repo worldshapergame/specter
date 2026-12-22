@@ -14,6 +14,7 @@ mod latency;
 mod mouse;
 pub mod pace;
 pub mod screen;
+mod sound;
 mod timer;
 mod warp;
 
@@ -240,7 +241,18 @@ pub fn keep(
     camera: &specter_core::scene::Camera,
     input: Option<[f64; 2]>,
 ) -> Option<Keep> {
-    chain::keep(shown, traced, *camera, input)
+    keep_with_zoom(shown, traced, camera, input, false)
+}
+
+/// Retain the optical zoom with the image so world overlays use its projection.
+pub fn keep_with_zoom(
+    shown: [u32; 2],
+    traced: [u32; 2],
+    camera: &specter_core::scene::Camera,
+    input: Option<[f64; 2]>,
+    zoom: bool,
+) -> Option<Keep> {
+    chain::keep(shown, traced, *camera, input, zoom)
 }
 
 /// The mouse as it was when the game's frame now being made began: hand it to [`keep`] with the frame's camera.

@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 ash = { workspace = true }
 specter-core = { workspace = true }
+specter-audio = { workspace = true }
 specter-settings = { workspace = true }
 specter-vendor = { workspace = true }
 

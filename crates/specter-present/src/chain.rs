@@ -323,6 +323,7 @@ pub(crate) struct Presenter {
     anti_lag: Option<AntiLag>,
     present_id: bool,
     memory: vk::PhysicalDeviceMemoryProperties,
+    sound_stamp: (f32, u32),
     family: u32,
     /// The families the stand-in images are shared by: DXVK's, and the presenter's where it is another.
     sharing: Vec<u32>,
@@ -369,6 +370,7 @@ struct Ring {
     numbers: u32,
     before: Option<Camera>,
     follow: Follow,
+    base_fov: f32,
 }
 
 /// What the present thread takes of a kept picture for one warp.
@@ -380,6 +382,7 @@ struct Taken {
     shown: [u32; 2],
     traced: [u32; 2],
     camera: Camera,
+    zoom: [f32; 2],
     before: Option<Camera>,
     anchor: Option<Anchor>,
     fit: Option<Fit>,
@@ -506,6 +509,10 @@ impl Presenter {
                 anti_lag,
                 present_id: have.present_id,
                 memory,
+                sound_stamp: (
+                    instance.get_physical_device_properties(made.physical).limits.timestamp_period,
+                    families.get(family as usize).map_or(0, |f| f.timestamp_valid_bits),
+                ),
                 physical: made.physical,
                 family,
                 sharing,
@@ -868,6 +875,7 @@ impl Presenter {
         traced: [u32; 2],
         camera: Camera,
         mouse: Option<[f64; 2]>,
+        held: bool,
     ) -> Result<Option<Keep>, vk::Result> {
         // The oldest is taken: no warp is begun on it from now on, and the card finishes those that are
         let (at, until) = {
@@ -963,6 +971,7 @@ impl Presenter {
                     traced,
                     number: 0,
                     camera,
+                    zoom: [1.; 2],
                     before: None,
                     anchor: None,
                     fit: None,
@@ -976,7 +985,14 @@ impl Presenter {
         let before = ring.before.replace(camera);
         let anchor = mouse.and_then(|mouse| ring.follow.add(camera, mouse));
         let (fit, up) = (ring.follow.fit(), ring.follow.up());
+        let tan = camera.tangent[0].abs().max(0.001);
+        if ring.base_fov == 0. || (!held && tan > ring.base_fov) {
+            ring.base_fov = tan;
+        }
+        let game_zoom = (tan / ring.base_fov).clamp(0.03, 1.);
+        let zoom = if held { game_zoom.min(0.35) } else { game_zoom };
         let Some(kept) = ring.kept[at].as_mut() else { return Ok(None) };
+        kept.zoom = [zoom, zoom / game_zoom];
         kept.number = number;
         kept.camera = camera;
         kept.before = before;
@@ -1020,6 +1036,7 @@ impl Presenter {
             shown: kept.shown,
             traced: kept.traced,
             camera: kept.camera,
+            zoom: kept.zoom,
             before: kept.before,
             anchor: kept.anchor,
             fit: kept.fit,
@@ -1435,6 +1452,7 @@ struct Screenful {
     stale: bool,
     /// Its images can be copied from, for `SPECTER_FILM_SHOWN`.
     filmable: bool,
+    sound: crate::sound::Overlay,
 }
 
 /// What the present thread uses for one frame at a time.
@@ -1661,7 +1679,7 @@ impl Shower {
 
     fn drop_screen(&mut self, at: usize) {
         self.settle();
-        let screen = self.screens.remove(at);
+        let mut screen = self.screens.remove(at);
         let presenter = &self.presenter;
         let mut shown = lock(&presenter.shown);
         if shown.swapchain == screen.swapchain {
@@ -1675,6 +1693,7 @@ impl Shower {
         // reaches the swapchain only through `shown`, held here.
         unsafe {
             presenter.wait_idle();
+            screen.sound.free(&presenter.device);
             for semaphore in screen.ready {
                 presenter.device.destroy_semaphore(semaphore, None);
             }
@@ -1828,6 +1847,10 @@ impl Shower {
                 mode,
                 vsync,
                 stale: false,
+                sound: crate::sound::Overlay::new(
+                    presenter.graphics && usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
+                    presenter.sound_stamp,
+                ),
                 filmable,
             });
             Some(self.screens.len() - 1)
@@ -2119,7 +2142,7 @@ impl Shower {
         along: f32,
         warp_on: bool,
         source: Source,
-    ) -> Option<(Params, u32)> {
+    ) -> Option<(Params, u32, Camera)> {
         self.warper.as_ref()?;
         let (swap, encode) = warp::screen_bytes(chain.format)?;
         let taken = self.presenter.peek(number)?;
@@ -2172,7 +2195,7 @@ impl Shower {
             flags,
             pad: [0; 2],
         };
-        Some((params, number))
+        Some((params, number, shown))
     }
 
     /// Shows one frame: the game's (`made` `None`) or one made between with that index: by Specter's own way after it,
@@ -2224,10 +2247,30 @@ impl Shower {
         };
         let planned = self.plan(&chain, number, along, choices.warp, source);
         // (what the warp reads of the renderer's picture is kept from it until the card is done)
-        let reserved = planned.and_then(|(params, number)| {
-            presenter.reserve(number).map(|(taken, read)| (params, taken, read))
+        let reserved = planned.and_then(|(params, number, shown)| {
+            presenter.reserve(number).map(|(taken, read)| (params, taken, read, shown))
         });
-        let screen = &self.screens[at];
+        // A field read needs the same depth lifetime as a warp. Share its
+        // reservation when possible, and signal the read even on a silent frame.
+        let mut sound_view = None;
+        let mut sound_read = None;
+        if specter_audio::sight::enabled() {
+            let from_depth =
+                |t: &Taken, camera: Camera| (camera, t.camera, t.zoom, t.traced, t.images[2].1);
+            if let Some((_, taken, _, shown)) = &reserved {
+                sound_view = Some(from_depth(taken, *shown));
+            } else if let Some((taken, read)) = presenter.reserve(number) {
+                let displayed = match (source, taken.before) {
+                    (Source::Made(_, part), Some(prev)) => {
+                        camera_between(&prev, &taken.camera, part)
+                    }
+                    _ => taken.camera,
+                };
+                sound_view = Some(from_depth(&taken, displayed));
+                sound_read = Some(read);
+            }
+        }
+        let screen = &mut self.screens[at];
         let (target, ready) = (screen.images[index as usize], screen.ready[index as usize]);
         let game = &chain.images[frame.index as usize];
         let (from, real) = match source {
@@ -2236,7 +2279,7 @@ impl Shower {
         };
         let slot = &mut self.slots[slot_at];
         let device = &presenter.device;
-        let mut read_value = None;
+        let mut read_value = sound_read;
         let mut warper = self.warper.take();
         let mut film = self.film.take();
         let filmable = screen.filmable;
@@ -2256,7 +2299,7 @@ impl Shower {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
                 match (reserved, warper.as_mut()) {
-                    (Some((mut params, taken, read)), Some(warper)) => {
+                    (Some((mut params, taken, read, _)), Some(warper)) => {
                         params.sizes[0] = extent.width as f32;
                         params.sizes[1] = extent.height as f32;
                         let inputs = Inputs {
@@ -2279,6 +2322,24 @@ impl Shower {
                         (target, extent),
                         presenter.graphics,
                     ),
+                }
+                if let Some((camera, recorded, zoom, traced, depth)) = sound_view {
+                    screen.sound.record(
+                        device,
+                        &presenter.memory,
+                        slot.commands,
+                        slot_at,
+                        SLOTS,
+                        &screen.images,
+                        index as usize,
+                        chain.format,
+                        extent,
+                        camera,
+                        recorded,
+                        zoom,
+                        traced,
+                        depth,
+                    );
                 }
                 if let Some(film) = film.as_mut()
                     && filmable
@@ -2355,6 +2416,14 @@ impl Shower {
             // SAFETY: the queue is the presenter's, held here; the image was acquired above.
             unsafe { presenter.swapchain.queue_present(*queue, &info) }
         };
+        if result.is_ok() && specter_audio::sight::enabled() {
+            // SAFETY: feedback waits only on submitted IDs and joins before screen destruction.
+            unsafe {
+                self.screens[at].sound.timing.submitted(
+                    presenter.present_wait.as_ref(), swapchain, id,
+                );
+            }
+        }
         if real {
             marker(number - 1, vk::LatencyMarkerNV::PRESENT_END);
         }
@@ -2523,9 +2592,10 @@ pub(crate) fn keep(
     traced: [u32; 2],
     camera: Camera,
     input: Option<[f64; 2]>,
+    held: bool,
 ) -> Option<Keep> {
     let presenter = presenter().filter(|presenter| !presenter.broken.load(Relaxed))?;
-    match presenter.keep(shown, traced, camera, input) {
+    match presenter.keep(shown, traced, camera, input, held) {
         Ok(keep) => keep,
         Err(error) => {
             say!("no picture kept for the warp ({error})");
