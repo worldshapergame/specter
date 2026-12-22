@@ -39,6 +39,13 @@ def main():
     files = {f"bin/win64/{name}": build / name for name in ("d3d9.dll", "specter_dxvk.dll")}
     files["bin/win64/specter_net.bin"] = NET
     files["garrysmod/maps/specter_showcase.bsp"] = MAP
+    if (ROOT / "crates/gmod-audio/Cargo.toml").is_file():
+        # The same v2 adapter is loaded into the client and the local listen server.
+        audio = build / "gmcl_specter_audio_win64.dll"
+        for side in ("gmcl", "gmsv"):
+            files[f"garrysmod/lua/bin/{side}_specter_audio_win64.dll"] = audio
+        files["garrysmod/lua/autorun/client/specter_audio.lua"] = ROOT / "tools/gmod/audio.lua"
+        files["garrysmod/lua/autorun/server/specter_audio.lua"] = ROOT / "tools/gmod/audio_server.lua"
     files["bin/win64/specter_update.ps1"] = FRIEND / "get_specter.ps1"
     files["bin/win64/specter_update.sh"] = FRIEND / "get_specter.sh"
     # Anorix: what Specter loads when it runs, from bin/win64/anorix beside it. (A package without it leaves the one a
