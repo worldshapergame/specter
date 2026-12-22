@@ -49,9 +49,9 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from . import showcase_signs, showcase_quay, showcase_echo, showcase_flight
+    from . import showcase_signs, showcase_quay, showcase_echo, showcase_flight, showcase_materials
 else:
-    import showcase_signs, showcase_quay, showcase_echo, showcase_flight
+    import showcase_signs, showcase_quay, showcase_echo, showcase_flight, showcase_materials
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "runs/maps/showcase"
@@ -701,7 +701,10 @@ def build():
     # The sky around all, and the ground beneath, with the pool cut out of it
     E, S, TOP, LOW = 1536, -3536, 1024, -256
     for b in [
-        (-E - 16, S - 16, LOW - 16, -E, E + 16, TOP + 16),
+        (-E - 16, S - 16, LOW - 16, -E, showcase_materials.Y-90, TOP + 16),
+        (-E - 16, showcase_materials.Y+90, LOW - 16, -E, E + 16, TOP + 16),
+        (-E - 16, showcase_materials.Y-90, 156, -E, showcase_materials.Y+90, TOP + 16),
+        (-E - 16, showcase_materials.Y-90, LOW - 16, -E, showcase_materials.Y+90, -64),
         (E, S - 16, LOW - 16, E + 16, -824, TOP + 16),
         (E, -680, LOW - 16, E + 16, E + 16, TOP + 16),
         (E, -824, 176, E + 16, -680, TOP + 16),
@@ -735,6 +738,7 @@ def build():
 
     sound_gallery(m, E, S, LOW, water)
     showcase_quay.build(m, box, faced)
+    showcase_materials.build(m, box, faced, SCALES)
 
     showcase_signs.place(m)
 
@@ -1099,6 +1103,8 @@ def main():
             (stage / f"{name}.vmt").write_text(text, newline="\n")
     stage_finishes(stage)
     showcase_quay.materials(stage, materials())
+    catalogue = OUT / "paint_catalogue.lua"
+    catalogue.write_text(showcase_materials.materials(stage, SCALES), newline="\n")
     vmf = OUT / f"{NAME}.vmf"
     vmf.write_text(build(), newline="\n")
     print("wrote", vmf)
@@ -1111,6 +1117,7 @@ def main():
                                        (seen / f.name).read_bytes() != f.read_bytes() for f in stage.iterdir()):
         shutil.copytree(stage, seen, dirs_exist_ok=True)
     sign_files = showcase_signs.compile_signs(GAME, OUT, args.sign_font)
+    sign_files.extend(showcase_materials.compile_panels(GAME, OUT))
     threads = str(args.threads)
     run("vbsp.exe", str(vmf))
     run("vvis.exe", *(["-fast"] if args.preview else []), "-threads", threads, str(vmf.with_suffix("")))
@@ -1133,8 +1140,12 @@ def main():
         maps = args.install / "garrysmod/maps"
         shutil.copy2(bsp, maps / bsp.name)
         print("installed", maps / bsp.name)
+        paint_list = args.install / "garrysmod/addons/specter_glass/lua/specter" / catalogue.name
+        paint_list.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(catalogue, paint_list)
+        print("installed", paint_list)
         for name in ("autorun/specter_sound_gallery.lua", "autorun/specter_quay.lua",
-                     "specter/flight.lua", "specter/whisper.lua"):
+                     "specter/flight.lua", "specter/whisper.lua", "autorun/specter_materials.lua"):
             source = Path("specter_glass/lua") / name
             script = args.install / "garrysmod/addons" / source
             script.parent.mkdir(parents=True, exist_ok=True)

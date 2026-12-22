@@ -11,9 +11,9 @@ from pathlib import Path
 import subprocess
 
 if __package__:
-    from . import showcase_quay, showcase_echo, showcase_flight
+    from . import showcase_quay, showcase_echo, showcase_flight, showcase_materials
 else:
-    import showcase_quay, showcase_echo, showcase_flight
+    import showcase_quay, showcase_echo, showcase_flight, showcase_materials
 
 
 @dataclass(frozen=True)
@@ -76,6 +76,7 @@ SIGNS.extend(showcase_quay.signs(Sign))
 SIGNS.extend(showcase_echo.signs(Sign))
 SIGNS.extend(showcase_flight.signs(Sign))
 SIGNS.extend(showcase_echo.showcase_whisper.signs(Sign))
+SIGNS.extend(showcase_materials.signs(Sign))
 
 
 def place(m):
