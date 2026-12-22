@@ -1,10 +1,14 @@
 # Specter
 
+**[Download Specter 0.1.9](https://github.com/worldshapergame/specter/releases/tag/v0.1.9)** for 64-bit Garry's Mod. [Windows installer](https://github.com/worldshapergame/specter/releases/latest/download/Get.Specter.bat) · [Linux and Proton](https://github.com/worldshapergame/specter/releases/latest/download/get_specter.sh) · [Changes and setup](releases/v0.1.9.md)
+
+To build this release, use the [complete source ZIP](https://github.com/worldshapergame/specter/releases/download/v0.1.9/specter-source-v0.1.9.zip). The Git tree contains only part of the changes in the distributed build. From a clone, run `python releases/get_source.py` to verify and unpack the full source into `runs/source/specter-v0.1.9`.
+
 Specter replaces the light and sound of 3D games with a physical simulation, in real time: light traced by wavelength
 instead of red, green and blue, materials recognised from how they look and behave, and sound traced through the same
 scene. Garry's Mod comes first. The engine knows nothing about any one game, so others can follow.
 
-**State: being built. There is nothing to install yet.**
+See [For a friend](#for-a-friend) for automatic updates.
 
 | Step | What | State |
 |---|---|---|
@@ -163,7 +167,7 @@ needs neither.
   Specter, the showcase map and both add-ons into their Garry's Mod, keeping any Specter that was there aside. Then
   the *Garry's Mod with Specter* shortcut on the desktop starts the game, after taking any newer Specter.
 - Linux, through Proton (the game's 64-bit Windows build; Compatibility: Proton Experimental, Betas: x86-64):
-  `curl -fsSL https://raw.githubusercontent.com/worldshapergame/specter/main/tools/friend/get_specter.sh | bash`
+  `curl -fsSL https://github.com/worldshapergame/specter/releases/latest/download/get_specter.sh | bash`
   does the same with `specter-gmod.tar.gz`, then says what to put in the game's launch options once
   (`".../bin/win64/specter_update.sh" %command%`).
 

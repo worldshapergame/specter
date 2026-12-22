@@ -105,7 +105,19 @@ Say "Looking for the newest Specter..."
 try {
     $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=20" -Headers $Headers -TimeoutSec 15
 } catch {
-    Stop-Here "GitHub could not be reached: $($_.Exception.Message)"
+    # Direct release downloads stay available when the public API is rate limited.
+    try {
+        $base = "https://github.com/$Repo/releases"
+        $sums = (New-Object Net.WebClient).DownloadString("$base/latest/download/SHA256SUMS.txt")
+        if ($sums -notmatch '(?m)^# Specter (v[0-9]+\.[0-9]+\.[0-9]+)\r?$') { throw "No release tag" }
+        $tag = $Matches[1]
+        $pattern = '(?m)^([a-f0-9]{64})  ' + [regex]::Escape($Asset) + '\r?$'
+        if ($sums -notmatch $pattern) { throw "No package checksum" }
+        $entry = @{name=$Asset; digest="sha256:$($Matches[1])"; browser_download_url="$base/download/$tag/$Asset"}
+        $releases = @(@{tag_name=$tag; assets=@($entry)})
+    } catch {
+        Stop-Here "Could not read the Specter release or checksums. $($_.Exception.Message)"
+    }
 }
 $release = $null
 $found = $null
@@ -115,7 +127,8 @@ foreach ($r in $releases) {
 }
 if (-not $found) { Stop-Here "No Specter release with $Asset is out yet." }
 # (which release and which upload of its package: a package put up again is new too)
-$version = "{0} {1}" -f $release.tag_name, $found.id
+$revision = if ($found.digest) { $found.digest } else { $found.id }
+$version = "{0} {1}" -f $release.tag_name, $revision
 $versionFile = Join-Path $bin "specter_version.txt"
 $had = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { "" }
 if ($Play -and $had -eq $version) {
@@ -123,7 +136,7 @@ if ($Play -and $had -eq $version) {
     Start-Game
     exit 0
 }
-Say ("Specter {0}, {1:N0} MB" -f $release.tag_name, ($found.size / 1MB))
+Say "Specter $($release.tag_name)"
 
 $temp = Join-Path $env:TEMP ("specter-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $temp | Out-Null
@@ -185,6 +198,17 @@ try {
         if (Test-Path $settings) { $lines = @(Get-Content $settings | Where-Object { $_ -notmatch '^\s*SPECTER_NET\s*=' }) }
         $lines += "SPECTER_NET=$net"
         [IO.File]::WriteAllText($settings, (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+    }
+
+    # Install only the four files owned by the listener adapter.
+    foreach ($rel in "bin\gmcl_specter_audio_win64.dll", "bin\gmsv_specter_audio_win64.dll",
+                       "autorun\client\specter_audio.lua", "autorun\server\specter_audio.lua") {
+        $src = Join-Path $unpacked "garrysmod\lua\$rel"
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            $dst = Join-Path $game "garrysmod\lua\$rel"
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+        }
     }
 
     # The map

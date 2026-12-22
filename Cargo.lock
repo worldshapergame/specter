@@ -57,7 +57,7 @@ checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "capture-d3d9"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "ash",
  "game-gmod",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "game-gmod"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "lzma-rs",
  "memmap2",
@@ -318,14 +318,14 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "specter-core"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "specter-present"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "ash",
  "specter-core",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "specter-render"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "ash",
  "bytemuck",
@@ -348,14 +348,14 @@ dependencies = [
 
 [[package]]
 name = "specter-settings"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "specter-core",
 ]
 
 [[package]]
 name = "specter-testbed"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "ash",
  "game-gmod",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "specter-ui"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "ash",
  "fontdue",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "specter-vendor"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "ash",
  "cc",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "specter-vk"
-version = "0.0.1"
+version = "0.1.9"
 dependencies = [
  "ash",
  "specter-core",

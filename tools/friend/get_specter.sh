@@ -92,7 +92,7 @@ fi
 # The newest release that has the package (a test release too): its name, which upload, where, and its SHA-256
 say "Looking for the newest Specter..."
 JSON=$(curl -fsSL --max-time 15 -H "$UA" -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/$REPO/releases?per_page=20") || stop_here "GitHub could not be reached."
+    "https://api.github.com/repos/$REPO/releases?per_page=20") || JSON='[]'
 FOUND=$(printf '%s' "$JSON" | python3 -c '
 import json, sys
 for release in json.load(sys.stdin):
@@ -103,8 +103,16 @@ for release in json.load(sys.stdin):
             sys.exit()
 ' "$ASSET" 2>/dev/null)
 read -r TAG ID URL DIGEST <<< "$FOUND"
-[ -n "${URL:-}" ] || stop_here "No Specter release with $ASSET is out yet."
-VERSION="$TAG $ID"
+if [ -z "${URL:-}" ]; then
+    # Fall back to direct release downloads on API rate limits.
+    BASE="https://github.com/$REPO/releases"
+    SUMS=$(curl -fsSL --max-time 15 -H "$UA" "$BASE/latest/download/SHA256SUMS.txt") || stop_here "GitHub could not be reached."
+    TAG=$(printf '%s\n' "$SUMS" | sed -nE 's/^# Specter (v[0-9]+\.[0-9]+\.[0-9]+)$/\1/p')
+    DIGEST=$(printf '%s\n' "$SUMS" | awk -v file="$ASSET" '$2 == file { print $1 }')
+    [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || stop_here "Missing release tag or checksum."
+    URL="$BASE/download/$TAG/$ASSET"
+fi
+VERSION="$TAG ${DIGEST:-$ID}"
 HAD=$(cat "$BIN/specter_version.txt" 2>/dev/null | tr -d '\r\n')
 if [ $PLAY = 1 ] && [ "$HAD" = "$VERSION" ]; then
     say "Specter $TAG is the newest."
@@ -145,6 +153,13 @@ if [ -f "$BIN/specter_net.bin" ]; then
     { [ -f "$SETTINGS" ] && grep -v '^[[:space:]]*SPECTER_NET[[:space:]]*=' "$SETTINGS" | tr -d '\r'; echo "SPECTER_NET=$NET"; } \
         | sed 's/$/\r/' > "$SETTINGS.new" && mv "$SETTINGS.new" "$SETTINGS"
 fi
+
+# Only install the two Specter audio modules and their entry points.
+for rel in bin/gmcl_specter_audio_win64.dll bin/gmsv_specter_audio_win64.dll autorun/client/specter_audio.lua autorun/server/specter_audio.lua; do
+    [ -f "$U/garrysmod/lua/$rel" ] || continue
+    dest="$GAME/garrysmod/lua/$rel"
+    mkdir -p "$(dirname "$dest")" && cp "$U/garrysmod/lua/$rel" "$dest" || stop_here "Could not install $rel."
+done
 
 # The map, and the add-ons: each of these folders is replaced whole, no other is touched
 mkdir -p "$GAME/garrysmod/maps" "$GAME/garrysmod/addons"
