@@ -1,0 +1,10 @@
+"VertexLitGeneric"
+{
+    "$basetexture" "vgui/white"
+    "$envmap" "env_cubemap"
+    "$envmaptint" "[0.24 0.24 0.24]"
+    "$translucent" "1"
+    "$alpha" "0.12"
+    "$model" "1"
+    "$surfaceprop" "glass"
+}
